@@ -2,6 +2,10 @@
 
 const FORUM_ORIGIN = "https://linux.do";
 const isolatedAuthTabs = new Map();
+const sharedAuthTabs = new Map();
+const responseSyncTabs = new Set();
+const authOnlyTabs = new Set();
+const authRequestSessions = new Map();
 let latestHeaderCfClearance = "";
 
 function isForumUrl(value) {
@@ -18,6 +22,16 @@ function isAuthorizationRequest(details) {
   return isForumUrl(details.url) && (sameOriginDocument || topNavigation);
 }
 
+function isAuthTransitionRequest(details) {
+  const path = new URL(details.url).pathname.replace(/\.json$/, "");
+  if (/^\/(?:login|logout|auth)(?:\/|$)/.test(path) ||
+      /^\/u\/(?:admin-login|activate-account|email-login|password-reset)(?:\/|$)/.test(path) ||
+      /^\/admin\/users\/[^/]+\/impersonate(?:\/|$)/.test(path)) return true;
+  return (path === "/session" || path.startsWith("/session/")) &&
+    !(["GET", "HEAD"].includes(details.method) &&
+      ["/session/current", "/session/csrf", "/session/sso_provider"].includes(path));
+}
+
 function validCookieEntries(incoming) {
   if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return [];
   return Object.entries(incoming || {}).filter(([name, value]) =>
@@ -25,22 +39,78 @@ function validCookieEntries(incoming) {
     typeof value === "string" && value.length > 0 && !/[\x00-\x20\x7f;,]/.test(value));
 }
 
-// contextId 分区不由 cookies.storeId 表示；只在对应 tab 的主站请求头中单向提供授权。
-browser.webRequest.onBeforeSendHeaders.addListener(details => {
-  const authorization = isolatedAuthTabs.get(details.tabId);
-  // 只供主站顶层授权及其同源请求，外站 XHR、iframe 和跨站 POST 不能借用登录态。
-  if (!authorization || !isAuthorizationRequest(details)) return {};
-  const headers = details.requestHeaders || [];
-  const existing = headers.filter(header => header.name.toLowerCase() === "cookie")
+function requestCookieEntries(headers) {
+  return headers.filter(header => header.name.toLowerCase() === "cookie")
     .flatMap(header => (header.value || "").split(";")).map(entry => {
       const separator = entry.indexOf("=");
       return separator < 1 ? null : [entry.slice(0, separator).trim(), entry.slice(separator + 1).trim()];
     }).filter(Boolean);
-  const incoming = authorization.cookies;
-  const cookies = existing.filter(([name, value]) =>
-    !(name === "_t" && incoming.has("_t")) &&
-    !(name === "cf_clearance" && authorization.challenged.has(value)));
+}
+
+function withCookieEntries(headers, cookies) {
+  const result = headers.filter(header => header.name.toLowerCase() !== "cookie");
+  if (cookies.length) result.push({ name: "Cookie", value: cookies.map(([name, value]) => name + "=" + value).join("; ") });
+  return { requestHeaders: result };
+}
+
+function withoutAuthResponseCookies(headers) {
+  const responseHeaders = [];
+  for (const header of headers) {
+    if (header.name.toLowerCase() !== "set-cookie") {
+      responseHeaders.push(header);
+      continue;
+    }
+    const lines = String(header.value || "").split(/\r?\n/)
+      .filter(line => line.split(";", 1)[0].split("=", 1)[0].trim() !== "_t");
+    for (const line of lines) responseHeaders.push({ ...header, value: line });
+  }
+  return { responseHeaders };
+}
+
+// 每次发送前取宿主当代 _t；隔离分区仍只对原有的主站授权请求提供登录态。
+browser.webRequest.onBeforeSendHeaders.addListener(async details => {
+  authRequestSessions.delete(details.requestId);
+  const authorization = isolatedAuthTabs.get(details.tabId);
+  const headers = details.requestHeaders || [];
+  const existing = requestCookieEntries(headers);
+  if (!isForumUrl(details.url) || authOnlyTabs.has(details.tabId)) return {};
+  if (authorization && !isAuthorizationRequest(details)) {
+    return withCookieEntries(headers, existing.filter(([name]) => name !== "_t"));
+  }
+  if (isAuthTransitionRequest(details)) {
+    if (isAuthorizationRequest(details) && details.tabId >= 0) {
+      authOnlyTabs.add(details.tabId);
+      sharedAuthTabs.delete(details.tabId);
+      responseSyncTabs.delete(details.tabId);
+    }
+    return {};
+  }
+  // 普通容器只刷新浏览器原本携带的 _t，不能给 credentials:omit 等匿名请求补登录态。
+  if (!authorization && !existing.some(([name]) => name === "_t")) return {};
+  const generation = authorization ? authorization.generation : sharedAuthTabs.get(details.tabId);
+  let response;
+  try {
+    response = await requestNativeAuth({
+      command: "readAuthCookies", generation: generation || null,
+      mode: authorization ? "isolated" : "shared",
+      presentTokens: existing.filter(([name]) => name === "_t").map(([, value]) => value)
+    });
+  } catch (error) { return { cancel: true }; }
+  if (!response.value || !response.generation || authOnlyTabs.has(details.tabId) ||
+      (authorization && isolatedAuthTabs.get(details.tabId) !== authorization) ||
+      (!authorization && generation !== undefined && sharedAuthTabs.get(details.tabId) !== generation)) return { cancel: true };
+  const token = new Map(validCookieEntries(response.cookies)).get("_t");
+  if (authorization) {
+    if (token) authorization.cookies.set("_t", token);
+    else authorization.cookies.delete("_t");
+  } else if (details.tabId >= 0 && response.bound !== false) {
+    sharedAuthTabs.set(details.tabId, response.generation);
+  }
+  const incoming = authorization ? authorization.cookies : new Map();
+  const cookies = existing.filter(([name, value]) => name !== "_t" &&
+    !(authorization && name === "cf_clearance" && authorization.challenged.has(value)));
   for (const [name, value] of incoming) {
+    if (name === "_t") continue;
     if (name === "cf_clearance") {
       if (authorization.challenged.has(value) || cookies.some(([key]) => key === name)) continue;
     } else if (/^(cf_|__?cf)/i.test(name)) {
@@ -50,13 +120,19 @@ browser.webRequest.onBeforeSendHeaders.addListener(details => {
     }
     cookies.push([name, value]);
   }
-  const result = headers.filter(header => header.name.toLowerCase() !== "cookie");
-  if (cookies.length) result.push({ name: "Cookie", value: cookies.map(([name, value]) => name + "=" + value).join("; ") });
-  return { requestHeaders: result };
+  if (token) {
+    cookies.push(["_t", token]);
+    authRequestSessions.set(details.requestId, {
+      generation: response.generation, sentToken: token,
+      mode: !authorization && responseSyncTabs.has(details.tabId) ? "shared" : "oneWay"
+    });
+  }
+  return withCookieEntries(headers, cookies);
 }, { urls: [FORUM_ORIGIN + "/*"] }, ["blocking", "requestHeaders"]);
 
-// 只接纳主站响应签发的令牌更新，不能把 H5 脚本写入的同名 Cookie 当成授权凭据；同时记录主站响应里刚签发的 cf_clearance。
-browser.webRequest.onHeadersReceived.addListener(details => {
+// 隔离 H5 保持单向授权；普通容器仅回传日常请求的主站 _t 轮换。
+browser.webRequest.onHeadersReceived.addListener(async details => {
+  const authHeaders = [];
   if (isForumUrl(details.url)) {
     for (const header of details.responseHeaders || []) {
       if (header.name.toLowerCase() !== "set-cookie") continue;
@@ -69,25 +145,47 @@ browser.webRequest.onHeadersReceived.addListener(details => {
         if (name.toLowerCase() === "cf_clearance" && value) {
           latestHeaderCfClearance = value;
         }
+        if (name === "_t") authHeaders.push(line);
       }
     }
   }
-  const authorization = isolatedAuthTabs.get(details.tabId);
-  if (!authorization || !isAuthorizationRequest(details)) return;
-  for (const header of details.responseHeaders || []) {
-    if (header.name.toLowerCase() !== "set-cookie") continue;
-    for (const line of String(header.value || "").split(/\r?\n/)) {
-      const pair = line.split(";", 1)[0];
-      const separator = pair.indexOf("=");
-      if (separator < 1 || pair.slice(0, separator).trim() !== "_t") continue;
-      const value = pair.slice(separator + 1).trim();
-      if (!value) authorization.cookies.delete("_t");
-      else if (validCookieEntries({ _t: value }).length) authorization.cookies.set("_t", value);
-    }
+  const snapshot = authRequestSessions.get(details.requestId);
+  authRequestSessions.delete(details.requestId);
+  if (!snapshot || !authHeaders.length) return {};
+  const challenged = (details.responseHeaders || []).some(header =>
+    header.name.toLowerCase() === "cf-mitigated" && /challenge/i.test(header.value || ""));
+  if (snapshot.mode !== "shared" || !responseSyncTabs.has(details.tabId) ||
+      sharedAuthTabs.get(details.tabId) !== snapshot.generation || authOnlyTabs.has(details.tabId) ||
+      isAuthTransitionRequest(details) || challenged) {
+    return withoutAuthResponseCookies(details.responseHeaders || []);
   }
-}, { urls: [FORUM_ORIGIN + "/*"] }, ["responseHeaders"]);
+  try {
+    const response = await requestNativeAuth({
+      command: "applyAuthCookieResponse", generation: snapshot.generation, sentToken: snapshot.sentToken,
+      mode: snapshot.mode, method: details.method, challenged,
+      url: details.url, status: details.statusCode, headers: authHeaders
+    });
+    if (response.value && !authOnlyTabs.has(details.tabId) &&
+        sharedAuthTabs.get(details.tabId) === snapshot.generation &&
+        typeof response.cookieHeader === "string" && response.cookieHeader.startsWith("_t=")) {
+      const result = withoutAuthResponseCookies(details.responseHeaders || []);
+      result.responseHeaders.push({ name: "Set-Cookie", value: response.cookieHeader });
+      return result;
+    }
+  } catch (error) {}
+  // 迟到的旧响应不能再次把 Gecko 的 Cookie 库降回旧令牌，也不能清掉已轮换的新令牌。
+  return withoutAuthResponseCookies(details.responseHeaders || []);
+}, { urls: [FORUM_ORIGIN + "/*"] }, ["blocking", "responseHeaders"]);
 
-browser.tabs.onRemoved.addListener(tabId => isolatedAuthTabs.delete(tabId));
+const forgetAuthRequest = details => authRequestSessions.delete(details.requestId);
+browser.webRequest.onCompleted.addListener(forgetAuthRequest, { urls: [FORUM_ORIGIN + "/*"] });
+browser.webRequest.onErrorOccurred.addListener(forgetAuthRequest, { urls: [FORUM_ORIGIN + "/*"] });
+browser.tabs.onRemoved.addListener(tabId => {
+  isolatedAuthTabs.delete(tabId);
+  sharedAuthTabs.delete(tabId);
+  responseSyncTabs.delete(tabId);
+  authOnlyTabs.delete(tabId);
+});
 
 async function cookiesInStore(store) {
   const scope = { storeId: store };
@@ -121,6 +219,39 @@ function removeCookie(cookie, store) {
 let cookieControlPort = null;
 let cookieControlRetry = null;
 let cookieControlAttempts = 0;
+let nativeAuthRequestId = 0;
+const nativeAuthRequests = new Map();
+
+function flushNativeAuthRequests() {
+  if (!cookieControlPort) return;
+  for (const pending of nativeAuthRequests.values()) {
+    if (pending.port) continue;
+    pending.port = cookieControlPort;
+    try { cookieControlPort.postMessage(pending.request); }
+    catch (error) { pending.fail(error); }
+  }
+}
+
+function requestNativeAuth(arguments_) {
+  return new Promise((resolve, reject) => {
+    const id = "auth-" + (++nativeAuthRequestId);
+    const finish = (result, error) => {
+      const pending = nativeAuthRequests.get(id);
+      if (!pending) return;
+      clearTimeout(pending.timeout);
+      nativeAuthRequests.delete(id);
+      if (error) reject(error); else resolve(result);
+    };
+    nativeAuthRequests.set(id, {
+      request: { ...arguments_, id, type: "authCookieRequest" }, port: null,
+      timeout: setTimeout(() => finish(null, new Error("Authentication cookie bridge timed out")), 5000),
+      complete: result => finish(result, null), fail: error => finish(null, error)
+    });
+    flushNativeAuthRequests();
+    connectCookieControl();
+  });
+}
+
 function connectCookieControl() {
   if (cookieControlPort || cookieControlRetry) return;
   const retry = () => {
@@ -137,6 +268,11 @@ function connectCookieControl() {
     let retiredByHost = false;
     cookieControlPort = port;
     port.onMessage.addListener(async request => {
+      if (request && request.command === "authCookieResult") {
+        const pending = nativeAuthRequests.get(request.id);
+        if (pending) pending.complete(request);
+        return;
+      }
       if (request && request.command === "disconnect") {
         retiredByHost = true;
         if (cookieControlPort === port) cookieControlPort = null;
@@ -192,8 +328,12 @@ function connectCookieControl() {
     });
     port.onDisconnect.addListener(() => {
       if (cookieControlPort === port) cookieControlPort = null;
+      for (const pending of nativeAuthRequests.values()) {
+        if (pending.port === port) pending.fail(new Error("Authentication cookie bridge disconnected"));
+      }
       if (!retiredByHost) retry();
     });
+    flushNativeAuthRequests();
   } catch (error) { retry(); }
 }
 connectCookieControl();
@@ -210,8 +350,12 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
     }
     isolatedAuthTabs.set(tabId, {
       cookies: new Map(validCookieEntries(request.cookies)),
+      generation: request.generation || null,
       challenged: new Set(Array.isArray(request.challengedClearances) ? request.challengedClearances : [])
     });
+    sharedAuthTabs.delete(tabId);
+    responseSyncTabs.delete(tabId);
+    authOnlyTabs.delete(tabId);
     return true;
   }
   if (isolatedAuthTabs.has(tabId)) throw new Error("Isolated H5 cannot read or clear main-site cookies");
@@ -227,6 +371,9 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
       for (const cookie of cookies.filter(cookie => cookie.name === "cf_clearance")) await remove(cookie);
       return true;
     case "prepareAuth": {
+      authOnlyTabs.add(tabId);
+      sharedAuthTabs.delete(tabId);
+      responseSyncTabs.delete(tabId);
       // 主站登录只重建默认存储内的账号会话。
       const authNames = new Set(["_t", "_forum_session", "h_captcha_temp_id"]);
       for (const cookie of cookies.filter(cookie => authNames.has(cookie.name))) await remove(cookie);
@@ -238,6 +385,9 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
       return true;
     }
     case "prepareInAppSession": {
+      sharedAuthTabs.set(tabId, request.generation || null);
+      if (Number.isInteger(tabId) && tabId >= 0) responseSyncTabs.add(tabId);
+      authOnlyTabs.delete(tabId);
       const challenged = new Set(Array.isArray(request.challengedClearances) ? request.challengedClearances : []);
       let hasValidCf = false;
       for (const cookie of cookies) {

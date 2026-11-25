@@ -402,6 +402,7 @@ private class SessionHeaderInterceptor(
                     requestUrl = original.url.toString(),
                     requestGeneration = generation,
                     sentCookies = SessionStore.parseCookieHeader(cookieHeader),
+                    source = "OkHttp HTTP ${response.code}",
                 )
             }
             return response

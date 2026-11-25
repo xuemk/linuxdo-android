@@ -194,6 +194,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     private val prefs: SharedPreferences = createPrefs(context)
     /** 当前活跃账号的备份凭据回退提供者（由容器注入，在加密库或 WebView 意外丢失 _t 时兜底恢复）。 */
     var accountCookieFallback: ((expectedUserId: Long) -> Map<String, String>?)? = null
+    var onAccountCookiesChanged: ((userId: Long, cookies: Map<String, String>) -> Unit)? = null
     @Volatile var cookieVersion: Long = 0L
         private set
     @Volatile var sessionGeneration: Long = 1L
@@ -345,17 +346,28 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         }
     }
 
-    fun storedCookies(): Map<String, String> {
+    private fun readStoredCookies(): Map<String, String> {
         val raw = prefs.getString(KEY_COOKIES, null) ?: return emptyMap()
-        val cookies = try {
+        return try {
             val json = JSONObject(raw)
             json.keys().asSequence().associateWith { json.getString(it) }
         } catch (error: Exception) {
             throw EncryptedStorageUnavailableException(error)
         }
+    }
+
+    fun storedCookies(): Map<String, String> {
+        val cookies = readStoredCookies()
         return if (isRejectedAuthToken(cookies[Config.SESSION_COOKIE], prefs.getLong(KEY_COOKIE_OWNER, currentUserId()))) {
             cookies - Config.SESSION_COOKIE - FORUM_SESSION_COOKIE
         } else cookies
+    }
+
+    fun refreshAccountCookieBackup() {
+        val userId = currentUserId()
+        if (userId <= 0L || prefs.getLong(KEY_COOKIE_OWNER, userId) != userId) return
+        val cookies = storedCookies()
+        if (!cookies[Config.SESSION_COOKIE].isNullOrBlank()) onAccountCookiesChanged?.invoke(userId, cookies)
     }
 
     private fun isRejectedAuthToken(token: String?, userId: Long = currentUserId()): Boolean =
@@ -942,6 +954,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         authoritativeAuth: Boolean = false,
         authorityStillValid: (() -> Boolean)? = null,
         authBrowserSnapshot: Boolean = false,
+        source: String = "HTTP",
     ) = cookieMutationGate.withLock {
         fun checkAuthority() {
             if (authorityStillValid != null && (!authorityStillValid() || sessionChanging ||
@@ -977,7 +990,16 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             val auth = cookie.name == Config.SESSION_COOKIE || cookie.name == FORUM_SESSION_COOKIE
             val mainAuth = auth && requestUrl.toHttpUrl().host == Config.HOST && cookie.domain == Config.HOST
             // A 的旧 token 被撤销，不表示同账号刚轮换得到的 B 也被撤销；但认证浏览器明确完成登录同步时必须覆盖落盘。
-            if (mainAuth && !authoritativeAuth && sentCookies[cookie.name] != merged[cookie.name]) return@forEach
+            if (mainAuth && !authoritativeAuth && sentCookies[cookie.name] != merged[cookie.name]) {
+                if (cookie.name == Config.SESSION_COOKIE) {
+                    org.linuxdo.android.net.NetDiagnostics.log(
+                        "会话Cookie忽略迟到响应: source=$source path=${requestUrl.toHttpUrl().encodedPath}" +
+                            " sent=${org.linuxdo.android.net.NetDiagnostics.fingerprint(sentCookies[cookie.name])}" +
+                            " current=${org.linuxdo.android.net.NetDiagnostics.fingerprint(merged[cookie.name])}",
+                    )
+                }
+                return@forEach
+            }
             if (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.expiresAt >= now && isRejectedAuthToken(cookie.value)) {
                 if (authoritativeAuth) error("登录凭据已失效，请重新登录")
                 return@forEach
@@ -990,7 +1012,9 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 }
             }
             if ((requestGeneration != null && requestGeneration != sessionGeneration) || sessionChanging) return@withLock
-            if (cookie.expiresAt < now) {
+            val previousToken = if (mainAuth && cookie.name == Config.SESSION_COOKIE) merged[cookie.name] else null
+            val expired = cookie.expiresAt <= now || (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.value.isBlank())
+            if (expired) {
                 if (mainAuth && cookie.name == Config.SESSION_COOKIE) {
                     noteRejectedAuthToken(authTokenHash(sentCookies[cookie.name]), currentUserId(), sessionGeneration)
                 }
@@ -1011,6 +1035,14 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 val normalized = if (mainAuth) cookie.toString().replace(Regex("; domain=[^;]+", RegexOption.IGNORE_CASE), "") else cookie.toString()
                 val accepted = setWebCookie(manager, normalized, targetUrl)
                 if (authoritativeAuth && mainAuth) check(accepted) { "登录凭据保存失败，请重试" }
+            }
+            if (mainAuth && cookie.name == Config.SESSION_COOKIE && (expired || previousToken != cookie.value)) {
+                org.linuxdo.android.net.NetDiagnostics.log(
+                    "会话Cookie${if (expired) "服务端撤销" else "更新"}: source=$source" +
+                        " path=${requestUrl.toHttpUrl().encodedPath} generation=$sessionGeneration" +
+                        " old=${org.linuxdo.android.net.NetDiagnostics.fingerprint(previousToken)}" +
+                        " new=${org.linuxdo.android.net.NetDiagnostics.fingerprint(if (expired) null else cookie.value)}",
+                )
             }
             checkAuthority()
         }
@@ -1044,6 +1076,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     }
 
     private fun save(cookies: Map<String, String>, durable: Boolean = false, ownerUserId: Long = currentUserId()) {
+        val previous = readStoredCookies()
         val persisted = cookies.filterKeys { key ->
             !key.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true) &&
                 !key.startsWith("__cf", ignoreCase = true) &&
@@ -1054,10 +1087,15 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             .putString(KEY_COOKIES, JSONObject(persisted as Map<*, *>).toString())
             .putLong(KEY_SAVED_AT, System.currentTimeMillis())
             .putLong(KEY_COOKIE_OWNER, ownerUserId)
-        if (durable) {
+        val accountCookiesChanged = previous[Config.SESSION_COOKIE] != persisted[Config.SESSION_COOKIE] ||
+            previous[FORUM_SESSION_COOKIE] != persisted[FORUM_SESSION_COOKIE]
+        if (durable || accountCookiesChanged) {
             if (!editor.commit()) throw EncryptedStorageUnavailableException()
         } else editor.apply()
         cookieVersion++
+        if (accountCookiesChanged && ownerUserId > 0L && ownerUserId == currentUserId()) {
+            onAccountCookiesChanged?.invoke(ownerUserId, persisted)
+        }
     }
 
     private fun <T> readDisplayPreference(default: T, read: () -> T): T = try {

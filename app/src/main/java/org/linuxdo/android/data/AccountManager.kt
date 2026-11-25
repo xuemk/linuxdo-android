@@ -113,6 +113,20 @@ class AccountManager(context: Context) {
         return account
     }
 
+    /** 日常轮换和撤销同步到活动槽位，不能把槽位里更旧的令牌重新灌回主站。 */
+    @Synchronized
+    fun updateActiveSessionCookies(userId: Long, cookies: Map<String, String>) {
+        if (userId <= 0L) return
+        val current = read()
+        if (current.activeUserId != userId) return
+        val account = current.accounts.firstOrNull { it.userId == userId } ?: return
+        val token = cookies[Config.SESSION_COOKIE].orEmpty()
+        val forumSession = cookies[FORUM_SESSION_COOKIE]?.takeIf { token.isNotBlank() && it.isNotBlank() }
+        if (account.token == token && account.forumSession == forumSession) return
+        val updated = account.copy(token = token, forumSession = forumSession)
+        write(current.copy(accounts = current.accounts.map { if (it.userId == userId) updated else it }))
+    }
+
     @Synchronized
     fun setActive(userId: Long) {
         val current = read()

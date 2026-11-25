@@ -155,6 +155,8 @@ class AppContainer(context: Context) {
     }
     val reading = ReadingStore(context)
     val accountManager = AccountManager(context).also { manager ->
+        org.linuxdo.android.net.gecko.GeckoAuthBridge.bindSessionStore(sessionStore)
+        sessionStore.onAccountCookiesChanged = { uid, cookies -> manager.updateActiveSessionCookies(uid, cookies) }
         sessionStore.accountCookieFallback = { uid ->
             val account = manager.account(uid)?.takeIf { it.userId == uid }
             account?.token?.takeIf { it.isNotBlank() }?.let { token ->
@@ -163,6 +165,11 @@ class AppContainer(context: Context) {
                     account.forumSession?.takeIf { it.isNotBlank() }?.let { put("_forum_session", it) }
                 }
             }
+        }
+        try {
+            sessionStore.refreshAccountCookieBackup()
+        } catch (error: org.linuxdo.android.data.EncryptedStorageUnavailableException) {
+            diagnostics.log("账号槽位凭据同步暂缓：安全存储不可用")
         }
     }
     val draftStore = DraftStore(context)

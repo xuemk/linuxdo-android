@@ -18,6 +18,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import org.linuxdo.android.Config
+import org.linuxdo.android.data.SessionStore
+import org.linuxdo.android.net.NetDiagnostics
+import okhttp3.Cookie
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
@@ -34,6 +39,7 @@ class GeckoAuthBridge private constructor(
     private val extension: WebExtension,
     private val onReady: (String) -> Unit,
     private val onCallback: (String, String) -> Unit,
+    private val sessionGeneration: Long?,
 ) {
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val pending = mutableMapOf<String, CompletableDeferred<String>>()
@@ -154,6 +160,7 @@ class GeckoAuthBridge private constructor(
         val payload = JSONObject()
             .put("cookies", JSONObject(cookies))
             .put("challengedClearances", JSONArray(challengedClearances.toList()))
+            .put("generation", sessionGeneration?.toString() ?: JSONObject.NULL)
         val contextId = session.settings.contextId
         if (contextId?.startsWith(LINKED_H5_CONTEXT_PREFIX) == true) {
             request("prepareIsolatedInAppSession", payload.put("contextId", contextId))
@@ -237,6 +244,91 @@ class GeckoAuthBridge private constructor(
         private var cookiePort: WebExtension.Port? = null
         private var cookieConnection = CompletableDeferred<WebExtension.Port>()
         private val cookieRequests = mutableMapOf<String, CompletableDeferred<JSONObject>>()
+        private val cookieScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+        private var boundSessionStore: SessionStore? = null
+
+        internal fun bindSessionStore(store: SessionStore) {
+            boundSessionStore = store
+        }
+
+        private fun isAuthCookieIdentityChange(url: HttpUrl, method: String): Boolean {
+            val path = url.encodedPath.removeSuffix(".json")
+            if (Regex("^/(login|logout|auth)(/|$)").containsMatchIn(path) ||
+                Regex("^/u/(admin-login|activate-account|email-login|password-reset)(/|$)").containsMatchIn(path) ||
+                Regex("^/admin/users/[^/]+/impersonate(/|$)").containsMatchIn(path)
+            ) return true
+            return (path == "/session" || path.startsWith("/session/")) &&
+                !(method in setOf("GET", "HEAD") && path in setOf("/session/current", "/session/csrf", "/session/sso_provider"))
+        }
+
+        private suspend fun handleAuthCookieRequest(request: JSONObject): JSONObject {
+            val store = boundSessionStore ?: return JSONObject().put("value", false)
+            val generationText = request.optString("generation").takeUnless { it.isBlank() || it == "null" }
+            val requestedGeneration = generationText?.toLongOrNull()
+            val generation = store.sessionGeneration
+            if ((generationText != null && requestedGeneration == null) ||
+                (requestedGeneration != null && requestedGeneration != generation) ||
+                store.sessionChanging || store.isSessionRecoveryPending()
+            ) return JSONObject().put("value", false)
+            var accepted = true
+            var cookieHeader: String? = null
+            when (request.optString("command")) {
+                "readAuthCookies" -> {
+                    if (requestedGeneration == null) {
+                        if (request.optString("mode") != "shared") return JSONObject().put("value", false)
+                        val currentToken = store.storedCookies()[Config.SESSION_COOKIE]
+                        val presentTokens = request.optJSONArray("presentTokens")
+                        val alreadyAuthorized = currentToken != null && presentTokens != null &&
+                            presentTokens.length() in 1..8 &&
+                            (0 until presentTokens.length()).any { presentTokens.optString(it) == currentToken }
+                        if (!alreadyAuthorized) {
+                            return JSONObject().put("value", true).put("bound", false)
+                                .put("generation", generation.toString()).put("cookies", JSONObject())
+                        }
+                    }
+                }
+                "applyAuthCookieResponse" -> {
+                    if (requestedGeneration == null || request.optString("mode") != "shared" || request.optBoolean("challenged")) {
+                        return JSONObject().put("value", false)
+                    }
+                    val url = request.optString("url").toHttpUrlOrNull()
+                        ?.takeIf { it.isHttps && it.host == Config.HOST && it.port == 443 && it.username.isEmpty() && it.password.isEmpty() }
+                        ?: return JSONObject().put("value", false)
+                    val method = request.optString("method")
+                    if (method.isBlank() || isAuthCookieIdentityChange(url, method)) return JSONObject().put("value", false)
+                    val sentToken = request.optString("sentToken").takeIf(String::isNotBlank)
+                        ?: return JSONObject().put("value", false)
+                    val headers = request.optJSONArray("headers") ?: return JSONObject().put("value", false)
+                    if (headers.length() !in 1..8) return JSONObject().put("value", false)
+                    val now = System.currentTimeMillis()
+                    val candidates = (0 until headers.length()).map { index -> Cookie.parse(url, headers.optString(index)) }
+                    if (candidates.any {
+                            it == null || it.name != Config.SESSION_COOKIE || it.domain != Config.HOST || it.path != "/" ||
+                                (it.expiresAt > now && it.value.isNotBlank() && (!it.secure || !it.httpOnly))
+                        }) return JSONObject().put("value", false)
+                    val cookie = candidates.filterNotNull().distinctBy { it.toString() }.singleOrNull()
+                        ?: return JSONObject().put("value", false)
+                    cookieHeader = headers.optString(0).trim().replace(Regex(";\\s*domain\\s*=[^;]+", RegexOption.IGNORE_CASE), "")
+                    store.applyResponseCookies(
+                        listOf(cookie),
+                        requestUrl = url.toString(),
+                        requestGeneration = generation,
+                        sentCookies = mapOf(Config.SESSION_COOKIE to sentToken),
+                        source = "Gecko HTTP ${request.optInt("status")}",
+                    )
+                    if (store.sessionChanging || store.sessionGeneration != generation) return JSONObject().put("value", false)
+                    val expectedToken = cookie.value.takeIf { it.isNotBlank() && cookie.expiresAt > System.currentTimeMillis() }
+                    accepted = store.storedCookies()[Config.SESSION_COOKIE] == expectedToken
+                }
+                else -> return JSONObject().put("value", false)
+            }
+            return JSONObject()
+                .put("value", accepted)
+                .put("bound", true)
+                .put("generation", generation.toString())
+                .put("cookieHeader", cookieHeader ?: JSONObject.NULL)
+                .put("cookies", JSONObject(store.storedCookies().filterKeys { it == Config.SESSION_COOKIE }))
+        }
 
         /**
          * GeckoView 135 缺陷兜底：WebExtension.Port.disconnectFromExtension() 未判空 delegate、也未检查 disconnected，
@@ -337,6 +429,22 @@ class GeckoAuthBridge private constructor(
                         override fun onPortMessage(message: Any, port: WebExtension.Port) {
                             if (cookiePort !== port) return
                             val response = message as? JSONObject ?: return
+                            if (response.optString("type") == "authCookieRequest") {
+                                cookieScope.launch {
+                                    val result = try {
+                                        handleAuthCookieRequest(response)
+                                    } catch (error: Exception) {
+                                        NetDiagnostics.log("Gecko 会话Cookie同步未完成: ${error.javaClass.simpleName}")
+                                        JSONObject().put("value", false)
+                                    }
+                                    if (cookiePort === port) {
+                                        runCatching {
+                                            port.postMessage(result.put("id", response.optString("id")).put("command", "authCookieResult"))
+                                        }
+                                    }
+                                }
+                                return
+                            }
                             cookieRequests.remove(response.optString("id"))?.complete(response)
                         }
 
@@ -409,8 +517,11 @@ class GeckoAuthBridge private constructor(
             session: GeckoSession,
             onReady: (String) -> Unit,
             onCallback: (String, String) -> Unit,
-        ): GeckoAuthBridge = withContext(Dispatchers.Main.immediate) {
-            GeckoAuthBridge(session, installedExtension(context), onReady, onCallback)
+        ): GeckoAuthBridge {
+            val generation = boundSessionStore?.sessionGeneration
+            return withContext(Dispatchers.Main.immediate) {
+                GeckoAuthBridge(session, installedExtension(context), onReady, onCallback, generation)
+            }
         }
     }
 }
