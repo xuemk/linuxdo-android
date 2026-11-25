@@ -101,6 +101,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -191,8 +192,7 @@ internal object InAppViewport {
 
     fun canRevealTarget(url: String?): Boolean {
         val parsed = url?.toHttpUrlOrNull() ?: return false
-        val path = parsed.encodedPath.lowercase()
-        val appPage = isTrustedForumHost(parsed.host) && (path == "/apps" || path.startsWith("/apps/"))
+        val appPage = isTrustedForumHost(parsed.host) && isMiniAppPath(parsed.encodedPath)
         return !isBootstrapUrl(url) && !appPage
     }
 
@@ -1215,9 +1215,31 @@ fun normalizeInAppTargetUrl(rawUrl: String?): String? {
     return if (ProfileWebApp.fromUrl(candidate) != null || isTrustedForumUrl(candidate)) candidate else null
 }
 
+internal fun isMiniAppPath(rawPath: String?): Boolean {
+    val path = rawPath?.lowercase().orEmpty()
+    return path == "/apps" || path.startsWith("/apps/") ||
+        path == "/apps-sandbox" || path.startsWith("/apps-sandbox/")
+}
+
+internal fun miniAppInstanceKey(rawUrl: String?): String? {
+    MiniAppEntry.idFromUrl(rawUrl)?.let { id ->
+        return "${if (MiniAppEntry.isSandboxUrl(rawUrl)) "sandbox" else "app"}:$id"
+    }
+    val url = rawUrl?.toHttpUrlOrNull() ?: return null
+    if (!url.isHttps || url.host != Config.HOST || url.port != 443 ||
+        url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+    val segments = url.pathSegments.dropLastWhile(String::isEmpty)
+    return if (segments.size >= 2 && segments[0].equals("apps-sandbox", ignoreCase = true) && segments[1].isNotBlank()) {
+        "sandbox:${segments[1]}"
+    } else null
+}
+
+internal fun isMiniAppInstanceUrl(rawUrl: String?): Boolean = miniAppInstanceKey(rawUrl) != null
+
 fun miniAppBadgeLabelForUrl(rawUrl: String?): String? {
     val normalized = normalizeInAppTargetUrl(rawUrl) ?: return null
     ProfileWebApp.fromUrl(normalized)?.let { return "${it.title} · 小程序" }
+    if (MiniAppEntry.isSandboxUrl(normalized)) return "linux.do · 沙箱小程序"
     if (isLinuxDoMiniAppUrl(normalized)) return "linux.do · 小程序"
     return null
 }
@@ -1226,11 +1248,8 @@ fun isInAppMiniAppUrl(rawUrl: String?): Boolean = miniAppBadgeLabelForUrl(rawUrl
 
 fun shouldOpenInAppBrowser(rawUrl: String?): Boolean = normalizeInAppTargetUrl(rawUrl) != null
 
-fun isLinuxDoMiniAppUrl(rawUrl: String?): Boolean {
-    if (!isTrustedForumUrl(rawUrl)) return false
-    val path = rawUrl?.toUri()?.path?.lowercase().orEmpty()
-    return path == "/apps" || path.startsWith("/apps/")
-}
+fun isLinuxDoMiniAppUrl(rawUrl: String?): Boolean =
+    isTrustedForumUrl(rawUrl) && isMiniAppPath(rawUrl?.toUri()?.path)
 
 private fun defaultMiniAppTitle(url: String, initialTitle: String?): String {
     if (!initialTitle.isNullOrBlank()) return initialTitle
@@ -1240,6 +1259,7 @@ private fun defaultMiniAppTitle(url: String, initialTitle: String?): String {
     return when {
         path == "/apps" || path == "/apps/" -> "小程序"
         path.startsWith("/apps/") -> "小程序"
+        path == "/apps-sandbox" || path == "/apps-sandbox/" || path.startsWith("/apps-sandbox/") -> "沙箱小程序"
         else -> uri?.host.orEmpty().ifBlank { "L 站页面" }
     }
 }
@@ -1251,10 +1271,10 @@ private fun normalizeMiniAppKey(url: String): String {
     return "$host$path"
 }
 
-internal fun miniAppLaunchUrl(value: String): String = if (MiniAppEntry.idFromUrl(value) == null) value else
+internal fun miniAppLaunchUrl(value: String): String = if (!isMiniAppInstanceUrl(value)) value else
     value.toHttpUrlOrNull()!!.newBuilder().setQueryParameter("embed_mode", "true").build().toString()
 
-private fun miniAppPublicUrl(value: String): String = if (MiniAppEntry.idFromUrl(value) == null) value else
+private fun miniAppPublicUrl(value: String): String = if (!isMiniAppInstanceUrl(value)) value else
     value.toHttpUrlOrNull()!!.newBuilder().removeAllQueryParameters("embed_mode").build().toString()
 
 /**
@@ -1285,7 +1305,7 @@ object MiniAppSessionPool {
         var bootstrapping by mutableStateOf(true)
         var bootstrapDone by mutableStateOf(false)
         var hasRenderedFirstPage by mutableStateOf(false)
-        var contentReady = false
+        var contentReady by mutableStateOf(false)
         var targetPainted = false
         var showChallenge by mutableStateOf(false)
         var revealTarget by mutableStateOf(false)
@@ -1425,9 +1445,18 @@ object MiniAppSessionPool {
         val loadTarget = targetUrl ?: holder.entryUrl
         holder.challengeHaltMessage = null
         holder.challengeLoadTimes.clear()
+        holder.challengeShownAt = 0L
+        holder.challengeDomEpoch = -1
+        holder.showChallenge = false
         holder.mainFrameError = null
         holder.progress = 0.08f
-        holder.session.loadUri(miniAppLaunchUrl(loadTarget))
+        if (!holder.bootstrapDone && holder.bridge != null) {
+            holder.bootstrapPreparing = false
+            holder.bootstrapping = true
+            holder.session.loadUri(IN_APP_BOOTSTRAP_URL)
+        } else {
+            holder.session.loadUri(miniAppLaunchUrl(loadTarget))
+        }
     }
 
     private const val CHALLENGE_LOOP_WINDOW_MS = 3 * 60_000L
@@ -1456,7 +1485,7 @@ object MiniAppSessionPool {
     /** 每次加载最多计一次进入验证页；滑动窗口内累计达到上限即停止循环。 */
     internal fun noteChallengeState(holder: HeldSession) {
         if (activeHolder !== holder) return
-        if (!holder.showChallenge) {
+        if (!holder.showChallenge || holder.contentReady || holder.hasRenderedFirstPage) {
             if (holder.challengeShownAt != 0L) holder.challengeShownAt = 0L
             return
         }
@@ -1579,9 +1608,13 @@ object MiniAppSessionPool {
 
         fun applyDocumentState(state: JSONObject, bindDocument: Boolean = false) {
             if (!isCurrentHolder()) return
+            if (holder.challengeHaltMessage != null && holder.documentUrl.startsWith("about:")) return
             val documentUrl = state.optString("url")
             val documentId = state.optString("documentId").takeIf { it.isNotBlank() } ?: return
-            if (bindDocument) {
+            val canAutoBind = holder.documentId == null && documentUrl.isNotBlank() &&
+                (holder.documentUrl.isBlank() ||
+                    documentUrl.toHttpUrlOrNull()?.host == holder.documentUrl.toHttpUrlOrNull()?.host)
+            if (bindDocument || canAutoBind) {
                 if (documentUrl.isNotBlank() && holder.documentUrl != documentUrl) {
                     holder.documentUrl = documentUrl
                     if (!isBootstrapLocation(documentUrl)) holder.currentUrl = documentUrl
@@ -1597,24 +1630,33 @@ object MiniAppSessionPool {
                     return
                 }
             }
+            if (state.has("title")) {
+                holder.documentTitle = state.optString("title")
+            }
             val phase = state.optString("phase")
-            holder.challengeDomEpoch = if (phase == "challenge") holder.loadEpoch else -1
-            holder.showChallenge = phase == "challenge" || InAppViewport.isChallengeTitle(holder.documentTitle)
+            val contentReady = !isBootstrapLocation(documentUrl) && (phase == "ready" || phase == "permission")
+            holder.contentReady = contentReady
+            holder.challengeDomEpoch = if (!contentReady && phase == "challenge") holder.loadEpoch else -1
+            holder.showChallenge = !contentReady && phase == "challenge"
+            if ((contentReady || holder.showChallenge) && holder.challengeHaltMessage == null) {
+                holder.mainFrameError = null
+            }
             if (holder.showChallenge && state.optBoolean("challengeWidget") && !holder.challengeWidgetSeen) {
                 holder.challengeWidgetSeen = true
                 org.linuxdo.android.net.NetDiagnostics.log("H5 容器验证组件已出现 url=${documentUrl.take(80)}")
             }
-            noteChallengeState(holder)
             if (isBootstrapLocation(documentUrl)) {
-                holder.contentReady = false
                 holder.hasRenderedFirstPage = false
+                noteChallengeState(holder)
                 if (phase == "bootstrap") continueAfterBootstrap()
                 return
             }
-            holder.contentReady = phase == "ready" || phase == "permission"
-            if (holder.contentReady && !holder.showChallenge) holder.challengeLoadTimes.clear()
-            if (holder.contentReady) holder.bootstrapping = false
-            holder.hasRenderedFirstPage = holder.contentReady && holder.targetPainted
+            if (contentReady) {
+                holder.challengeLoadTimes.clear()
+                holder.bootstrapping = false
+            }
+            holder.hasRenderedFirstPage = contentReady && (holder.targetPainted || holder.progress >= 1f)
+            noteChallengeState(holder)
             if (phase == "error" || phase == "unavailable") {
                 holder.mainFrameError = state.optString("detail").ifBlank { "小程序暂时无法启动，请稍后重试" }
             }
@@ -1673,8 +1715,12 @@ object MiniAppSessionPool {
             contextId = isolatedContextId,
             onLocationChanged = { navUrl ->
                 holder.documentUrl = navUrl
+                val parsedNav = navUrl.toHttpUrlOrNull()
+                if (!isBootstrapLocation(navUrl) && !navUrl.startsWith("about:") && parsedNav != null) {
+                    org.linuxdo.android.net.ZoneRequestLedger.record(parsedNav)
+                }
                 // 内置浏览器里走 connect OAuth（如 LD士多 登录）同样会让主站随后被挑战，App 主站请求一并静默。
-                if (navUrl.toHttpUrlOrNull()?.let { it.host == "connect.linux.do" && it.encodedPath.startsWith("/oauth2/") } == true) {
+                if (parsedNav?.let { it.host == "connect.linux.do" && it.encodedPath.startsWith("/oauth2/") } == true) {
                     org.linuxdo.android.data.TopicRepository.enterPostOAuthQuietWindow("内置浏览器 connect OAuth")
                 }
                 // about:blank 只在停止验证循环时出现，保留原页面地址供「重新加载 / 外部打开」使用。
@@ -1684,8 +1730,12 @@ object MiniAppSessionPool {
             },
             onPageStarted = { startUrl ->
                 if (!isCurrentHolder()) return@createChallengeSession
+                if (!isBootstrapLocation(startUrl) && !startUrl.startsWith("about:")) {
+                    startUrl.toHttpUrlOrNull()?.let { org.linuxdo.android.net.ZoneRequestLedger.record(it) }
+                }
                 holder.loadEpoch++
                 holder.documentId = null
+                holder.challengeDomEpoch = -1
                 holder.documentUrl = startUrl
                 holder.hasRenderedFirstPage = false
                 holder.contentReady = false
@@ -1711,11 +1761,20 @@ object MiniAppSessionPool {
             onTitleChanged = { newTitle ->
                 if (!isCurrentHolder()) return@createChallengeSession
                 holder.documentTitle = newTitle
-                // 页面脚本已按 DOM 判定为验证页时，标题不匹配（如初始域名标题）也不能把验证状态刷掉。
-                holder.showChallenge = InAppViewport.isChallengeTitle(newTitle) || holder.challengeDomEpoch == holder.loadEpoch
+                val domConfirmedReady = holder.documentId != null && holder.contentReady && holder.challengeDomEpoch != holder.loadEpoch
+                val titleChallenge = !domConfirmedReady && InAppViewport.isChallengeTitle(newTitle)
+                // 页面脚本已按 DOM 判定为验证页时，标题不匹配也不能刷掉验证状态；脚本已确认业务页就绪时也不被普通标题误触。
+                holder.showChallenge = titleChallenge || holder.challengeDomEpoch == holder.loadEpoch
+                if (titleChallenge) {
+                    holder.contentReady = false
+                    holder.hasRenderedFirstPage = false
+                }
                 noteChallengeState(holder)
+                val allowWebTitle = !isMiniAppInstanceUrl(holder.entryUrl) ||
+                    MiniAppEntry.isSandboxUrl(holder.entryUrl) ||
+                    holder.appInfo == null || holder.appInfo?.name == "小程序"
                 if (!holder.bootstrapping && !isBootstrapLocation(holder.documentUrl) &&
-                    MiniAppEntry.idFromUrl(holder.entryUrl) == null && newTitle.isNotBlank()) {
+                    allowWebTitle && newTitle.isNotBlank()) {
                     val cleaned = newTitle
                         .removeSuffix(" - LINUX DO")
                         .removeSuffix(" - Linux Do")
@@ -1733,11 +1792,14 @@ object MiniAppSessionPool {
                 holder.bootstrapping = false
                 holder.currentUrl = finishedUrl
                 holder.progress = 1f
-                if (MiniAppEntry.idFromUrl(finishedUrl) == null) {
-                    holder.contentReady = true
-                    holder.hasRenderedFirstPage = holder.targetPainted
-                    // 非 *.linux.do 页面（如 LD士多）没有页面脚本回报状态，正常页面加载完成即视为验证已通过，清空循环计数。
-                    if (!holder.showChallenge) holder.challengeLoadTimes.clear()
+                if (!isMiniAppInstanceUrl(finishedUrl)) {
+                    if (!holder.showChallenge && holder.challengeDomEpoch != holder.loadEpoch) {
+                        holder.contentReady = true
+                        holder.hasRenderedFirstPage = holder.targetPainted
+                        // 非 *.linux.do 页面（如 LD士多）没有页面脚本回报状态，正常页面加载完成即视为验证已通过，清空循环计数。
+                        holder.challengeLoadTimes.clear()
+                        noteChallengeState(holder)
+                    }
                 } else if (holder.bridge == null) {
                     holder.mainFrameError = "小程序加载组件未就绪，请重试"
                 }
@@ -1762,14 +1824,14 @@ object MiniAppSessionPool {
             onExternalRequest = { targetUri ->
                 val target = targetUri.toUri()
                 val scheme = target.scheme?.lowercase().orEmpty()
-                val targetAppId = MiniAppEntry.idFromUrl(targetUri)
+                val targetKey = miniAppInstanceKey(targetUri)
                 if (!oneWayAuth && isolatedH5ContextId(targetUri, accountId) != null) {
                     requestOpen(targetUri)
                     true
-                } else if (isAppsPlazaUrl(targetUri) || (targetAppId != null && targetAppId != MiniAppEntry.idFromUrl(holder.entryUrl))) {
+                } else if (isAppsPlazaUrl(targetUri) || (targetKey != null && targetKey != miniAppInstanceKey(holder.entryUrl))) {
                     requestOpen(miniAppPublicUrl(targetUri))
                     true
-                } else if (targetAppId != null && target.getQueryParameter("embed_mode") != "true") {
+                } else if (targetKey != null && target.getQueryParameter("embed_mode") != "true") {
                     holder.session.loadUri(miniAppLaunchUrl(targetUri))
                     true
                 } else if (scheme !in setOf("http", "https")) {
@@ -1783,7 +1845,10 @@ object MiniAppSessionPool {
             onContentPainted = { paintedUrl ->
                 if (!isBootstrapLocation(paintedUrl)) {
                     holder.targetPainted = true
-                    if (MiniAppEntry.idFromUrl(paintedUrl) == null) holder.contentReady = true
+                    if (!isMiniAppInstanceUrl(paintedUrl) &&
+                        !holder.showChallenge && holder.challengeDomEpoch != holder.loadEpoch) {
+                        holder.contentReady = true
+                    }
                     holder.hasRenderedFirstPage = holder.contentReady
                 }
             },
@@ -1815,10 +1880,9 @@ object MiniAppSessionPool {
                     session = session,
                     onReady = { readyUrl ->
                         if (activeHolder !== holder) return@create
-                        val epoch = holder.loadEpoch
                         poolScope.launch ready@ {
                             val state = runCatching { holder.bridge?.observeInAppPage() }.getOrNull()
-                            if (!isCurrentHolder() || holder.loadEpoch != epoch) return@ready
+                            if (!isCurrentHolder() || (holder.challengeHaltMessage != null && holder.documentUrl.startsWith("about:"))) return@ready
                             state?.let { applyDocumentState(it, bindDocument = true) }
                             if (isBootstrapLocation(readyUrl)) continueAfterBootstrap() else syncClearanceBack(readyUrl)
                         }
@@ -1961,6 +2025,10 @@ fun InAppBrowserSheet(
     }
     val library = rememberMiniAppLibrary()
     LaunchedEffect(holder) {
+        if (MiniAppEntry.isSandboxUrl(holder.entryUrl)) {
+            if (!targetTitle.isNullOrBlank()) holder.title = targetTitle!!
+            return@LaunchedEffect
+        }
         val id = MiniAppEntry.idFromUrl(holder.entryUrl) ?: return@LaunchedEffect
         val cached = (library.state.recent + library.state.favorites).firstOrNull { it.id == id }
         val entry = cached ?: MiniAppEntry(id, targetTitle ?: "小程序")
@@ -2001,14 +2069,17 @@ fun InAppBrowserSheet(
             }
         }
     }
+    val pageUsable = holder.contentReady || holder.hasRenderedFirstPage
     var isTimeout by remember(holder) { mutableStateOf(false) }
     var challengeStalled by remember(holder) { mutableStateOf(false) }
-    LaunchedEffect(holder, holder.challengeShownAt) {
+    var dismissedChallengeShownAt by remember(holder) { mutableStateOf(0L) }
+    LaunchedEffect(holder, holder.challengeShownAt, holder.showChallenge, pageUsable, holder.mainFrameError) {
         challengeStalled = false
         val shownAt = holder.challengeShownAt
-        if (shownAt > 0L) {
+        if (shownAt > 0L && holder.showChallenge && !pageUsable && holder.mainFrameError == null) {
             delay(MiniAppSessionPool.CHALLENGE_STALL_HINT_MS)
-            if (holder.challengeShownAt == shownAt && holder.showChallenge && holder.mainFrameError == null) {
+            if (holder.challengeShownAt == shownAt && holder.showChallenge &&
+                !holder.contentReady && !holder.hasRenderedFirstPage && holder.mainFrameError == null) {
                 challengeStalled = true
                 org.linuxdo.android.net.NetDiagnostics.log(
                     "H5 容器安全验证 ${MiniAppSessionPool.CHALLENGE_STALL_HINT_MS / 1_000L}s 未完成 " +
@@ -2099,6 +2170,9 @@ fun InAppBrowserSheet(
 
         val isDark = IosTheme.colors.isDark
         val navBarBg = if (isDark) Color(0xFF191919) else Color(0xFFFFFFFF)
+        val density = LocalDensity.current
+        val dialogView = LocalView.current
+        var bottomOverflowPx by remember { mutableStateOf(0) }
 
         Box(
             modifier = Modifier
@@ -2107,6 +2181,30 @@ fun InAppBrowserSheet(
                 // 独立窗口按自己的安全区布局，避免复用主界面已消费的 Insets。
                 .safeDrawingPadding(),
         ) {
+            // 部分机型（如鸿蒙 / 卓易通容器）上 Dialog 窗口会整体下移状态栏高度，导致 MATCH_PARENT 底部溢出屏幕。
+            // 这里对比安全区内测量底边与屏幕可用底边，有溢出时收缩内层容器，避免 GeckoView 底部内容被截断。
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { coords ->
+                        val manager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                        val screenBottomPx = if (Build.VERSION.SDK_INT >= 30) {
+                            manager.currentWindowMetrics.bounds.bottom
+                        } else {
+                            val metrics = android.util.DisplayMetrics()
+                            @Suppress("DEPRECATION")
+                            manager.defaultDisplay.getRealMetrics(metrics)
+                            metrics.heightPixels
+                        }
+                        val bottomInset = ViewCompat.getRootWindowInsets(dialogView)?.getInsets(
+                            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime(),
+                        )?.bottom ?: 0
+                        val bottomOnScreen = coords.positionOnScreen().y + coords.size.height
+                        val overflow = (bottomOnScreen - (screenBottomPx - bottomInset)).roundToInt().coerceAtLeast(0)
+                        if (bottomOverflowPx != overflow) bottomOverflowPx = overflow
+                    },
+            ) {
+            Box(Modifier.fillMaxSize().padding(bottom = with(density) { bottomOverflowPx.toDp() })) {
             Column(Modifier.fillMaxSize()) {
                 // 1. 原生导航栏 (44dp) —— default 模式下显示完整顶栏，custom 模式下隐藏顶栏让视图置顶
                 if (!holder.customNavMode) {
@@ -2229,24 +2327,28 @@ fun InAppBrowserSheet(
                         )
                     }
 
-                    if (challengeStalled && holder.showChallenge && holder.mainFrameError == null) {
+                    if (challengeStalled && holder.showChallenge && !pageUsable &&
+                        holder.mainFrameError == null && dismissedChallengeShownAt != holder.challengeShownAt) {
                         Row(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .padding(horizontal = 16.dp, vertical = 20.dp)
                                 .fillMaxWidth()
                                 .background(Color(0xE6202020), RoundedCornerShape(12.dp))
-                                .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "安全验证长时间未完成，可能未出现验证框。可稍后重试或切换网络",
+                                text = "安全验证较慢，若未出现验证框可刷新重试或切换网络",
                                 color = Color.White,
                                 fontSize = 13.sp,
                                 modifier = Modifier.weight(1f),
                             )
-                            TextButton(onClick = { MiniAppSessionPool.haltChallengeLoop(holder, "用户手动停止验证", userInitiated = true) }) {
-                                Text("停止", color = Color(0xFFFFD60A), fontSize = 13.sp)
+                            TextButton(onClick = { MiniAppSessionPool.relaunchCurrent(holder.currentUrl) }) {
+                                Text("刷新", color = Color(0xFFFFD60A), fontSize = 13.sp)
+                            }
+                            TextButton(onClick = { dismissedChallengeShownAt = holder.challengeShownAt }) {
+                                Text("关闭", color = Color(0xB3FFFFFF), fontSize = 13.sp)
                             }
                         }
                     }
@@ -2374,6 +2476,8 @@ fun InAppBrowserSheet(
                     },
                     onDismiss = { actionSheetVisible = false },
                 )
+            }
+            }
             }
         }
     }

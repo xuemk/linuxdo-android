@@ -229,8 +229,8 @@ enum class ApiQuotaPool(
         )
 
         /** 内置浏览器关闭后的随机静默窗口，避免关闭瞬间与积压的轮询同秒齐发。 */
-        private const val IN_APP_BROWSER_RESUME_MIN_MS = 3_000L
-        private const val IN_APP_BROWSER_RESUME_MAX_MS = 5_000L
+        private const val IN_APP_BROWSER_RESUME_MIN_MS = 15_000L
+        private const val IN_APP_BROWSER_RESUME_MAX_MS = 20_000L
         /** 内置浏览器可见期间，轮询循环的复查间隔。 */
         private const val IN_APP_BROWSER_POLL_MS = 2_000L
         private val inAppBrowserVisibleCount = java.util.concurrent.atomic.AtomicInteger(0)
@@ -244,6 +244,14 @@ enum class ApiQuotaPool(
         }
 
         fun sinceAppForegroundMs(): Long = (SystemClock.elapsedRealtime() - lastAppForegroundAt).coerceAtLeast(0L)
+
+        /** 距离上次关闭内置浏览器的毫秒数；正在打开返回 0L，从未打开过返回 -1L。 */
+        fun sinceInAppBrowserClosedMs(): Long {
+            if (inAppBrowserVisibleCount.get() > 0) return 0L
+            val closedAt = lastInAppBrowserClosedAt
+            if (closedAt <= 0L) return -1L
+            return (SystemClock.elapsedRealtime() - closedAt).coerceAtLeast(0L)
+        }
 
         /** 内置浏览器正在打开，或在 [withinMs] 内刚关闭（同一出口 IP 刚有页面流量）。 */
         fun inAppBrowserUsedWithin(withinMs: Long): Boolean {

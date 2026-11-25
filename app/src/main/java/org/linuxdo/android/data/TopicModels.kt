@@ -64,7 +64,16 @@ data class MiniAppEntry(
             if (!url.isHttps || url.host != Config.HOST || url.port != 443 ||
                 url.username.isNotEmpty() || url.password.isNotEmpty()) return null
             val path = url.pathSegments.dropLastWhile(String::isEmpty)
-            return path.takeIf { it.size == 2 && it[0] == "apps" }?.get(1)?.takeIf(MINI_APP_ID::matches)
+            return path.takeIf { it.size >= 2 && (it[0] == "apps" || it[0] == "apps-sandbox") }
+                ?.get(1)?.takeIf(MINI_APP_ID::matches)
+        }
+
+        fun isSandboxUrl(value: String?): Boolean {
+            val url = value?.toHttpUrlOrNull() ?: return false
+            if (!url.isHttps || url.host != Config.HOST || url.port != 443 ||
+                url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+            val path = url.pathSegments.dropLastWhile(String::isEmpty)
+            return path.firstOrNull() == "apps-sandbox"
         }
     }
 }
@@ -810,7 +819,7 @@ data class InternalTopicLink(
  */
 fun parseTopicLinkFromText(text: String?): Pair<String, InternalTopicLink>? {
     if (text.isNullOrBlank()) return null
-    val appRegex = Regex("""https?://(?:[a-zA-Z0-9\-]+\.)?linux\.do/apps(?:/[^\s\r\n"'<>()\[\]\uFF08\uFF09\u3010\u3011\u300A\u300B\u201C\u201D\u2018\u2019\uFF0C\u3002\uFF01\uFF1F\uFF1B\uFF1A,!]*)?""")
+    val appRegex = Regex("""https?://(?:[a-zA-Z0-9\-]+\.)?linux\.do/apps(?:-sandbox)?(?:/[^\s\r\n"'<>()\[\]\uFF08\uFF09\u3010\u3011\u300A\u300B\u201C\u201D\u2018\u2019\uFF0C\u3002\uFF01\uFF1F\uFF1B\uFF1A,!]*)?""")
     appRegex.find(text)?.let { match ->
         var rawAppUrl = match.value.trim()
         rawAppUrl = rawAppUrl.trimEnd('.', ',', '!', ';', ':', ')', ']', '}', '>', '\u3002', '\uff0c', '\uff01', '\uff1f', '\uff1b', '\uff1a', '\uff09', '\u3011', '\u201d', '\u2019')
@@ -834,7 +843,8 @@ fun parseInternalMiniAppUrl(url: String): String? = runCatching {
     val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
     if (host != Config.HOST && !host.endsWith(".${Config.HOST}")) return null
     val path = uri.path?.lowercase().orEmpty()
-    if (path == "/apps" || path.startsWith("/apps/")) url.trim() else null
+    if (path == "/apps" || path.startsWith("/apps/") ||
+        path == "/apps-sandbox" || path.startsWith("/apps-sandbox/")) url.trim() else null
 }.getOrNull()
 
 /**
@@ -873,6 +883,73 @@ fun parseInternalTopicUrl(url: String): InternalTopicLink? = runCatching {
         }
     }
 }.getOrNull()
+
+private val PROFILE_USERNAME_PATTERN = Regex("[\\p{L}\\p{N}_][\\p{L}\\p{N}_.-]*")
+
+/** 只接管论坛个人主页；设置、登录及子站链接仍由原来的网页入口处理。 */
+internal fun parseInternalUserProfileUrl(url: String): String? {
+    val parsed = Config.BASE_URL.toHttpUrlOrNull()?.resolve(url.trim()) ?: return null
+    val host = parsed.host.trimEnd('.')
+    if (host != Config.HOST && host != "www.${Config.HOST}") return null
+    if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+    if (parsed.port != if (parsed.isHttps) 443 else 80) return null
+
+    val segments = parsed.pathSegments.dropLastWhile { it.isEmpty() }
+    if (segments.size != 2 && !(segments.size == 3 && segments[2] == "summary")) return null
+    if (segments[0] != "u" && segments[0] != "users") return null
+    val username = segments[1]
+    if (!PROFILE_USERNAME_PATTERN.matches(username) || username.endsWith(".json", ignoreCase = true)) return null
+    if (username in setOf("search", "email-login", "account-created", "activate-account", "password-reset")) return null
+    return username
+}
+
+internal data class InternalCategoryLink(
+    val categoryId: Int?,
+    val slug: String,
+)
+
+/** 解析站内分类链接（/c/{slug}/{id}、/c/{parent}/{child}/{id}、/c/.../l/latest、/c/{slug}）。 */
+internal fun parseInternalCategoryUrl(url: String): InternalCategoryLink? {
+    val parsed = Config.BASE_URL.toHttpUrlOrNull()?.resolve(url.trim()) ?: return null
+    val host = parsed.host.trimEnd('.').lowercase()
+    if (host != Config.HOST && host != "www.${Config.HOST}") return null
+    if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+    if (parsed.port != if (parsed.isHttps) 443 else 80) return null
+
+    val segments = parsed.pathSegments.dropLastWhile { it.isEmpty() }
+    if (segments.size < 2 || segments[0] != "c") return null
+    val tail = segments.last()
+    if (tail.endsWith(".json", ignoreCase = true) || tail.endsWith(".rss", ignoreCase = true)) return null
+
+    val tailStop = (2 until segments.size).firstOrNull {
+        segments[it] == "l" && segments.getOrNull(it + 1) != null
+    } ?: segments.size
+    val core = segments.subList(1, tailStop)
+    if (core.isEmpty()) return null
+
+    val lastNumeric = core.last().toIntOrNull()?.takeIf { it > 0 }
+    if (lastNumeric != null) {
+        val slugPart = core.dropLast(1).lastOrNull { it !in setOf("none", "all") }.orEmpty()
+        return InternalCategoryLink(categoryId = lastNumeric, slug = slugPart)
+    }
+    val slugOnly = core.lastOrNull { it !in setOf("none", "all") }?.takeIf { it.isNotBlank() } ?: return null
+    return InternalCategoryLink(categoryId = null, slug = slugOnly)
+}
+
+/** 解析站内标签链接（/tag/{tag}、/tags/{tag}、/tags/c/.../{tag}）。 */
+internal fun parseInternalTagUrl(url: String): String? {
+    val parsed = Config.BASE_URL.toHttpUrlOrNull()?.resolve(url.trim()) ?: return null
+    val host = parsed.host.trimEnd('.').lowercase()
+    if (host != Config.HOST && host != "www.${Config.HOST}") return null
+    if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+    if (parsed.port != if (parsed.isHttps) 443 else 80) return null
+
+    val segments = parsed.pathSegments.dropLastWhile { it.isEmpty() }
+    if (segments.size < 2 || (segments[0] != "tag" && segments[0] != "tags")) return null
+    val candidate = segments.last().takeIf { it.isNotBlank() && it !in setOf("none", "all", "intersection") } ?: return null
+    if (candidate.endsWith(".json", ignoreCase = true) || candidate.endsWith(".rss", ignoreCase = true)) return null
+    return candidate
+}
 
 enum class TopicNotificationLevel(
     val code: Int,

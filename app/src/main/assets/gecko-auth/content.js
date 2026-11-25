@@ -55,52 +55,163 @@
   }
 
   let inAppObserver;
+  let miniAppDomObserver;
   let lastInAppState = "";
   let miniAppLoader;
   let miniAppAncestors = [];
+  let miniAppInnerAncestors = [];
   let observationStartedAt = 0;
   const inAppDocumentId = `${Date.now()}-${Math.random()}`;
   const sizedFrames = new WeakSet();
+  const observedHostDocs = new WeakSet();
+
+  function matchMiniAppRoute(pathname = location.pathname) {
+    const match = (pathname || "").match(
+      /^\/(apps(?:-sandbox)?)\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:\/|$)/i
+    ) || (pathname || "").match(/^\/(apps-sandbox)\/([^/?#]+)(?:\/|$)/i);
+    return match ? { prefix: match[1].toLowerCase(), appId: match[2] } : null;
+  }
+
+  function setImportantStyles(element, styles) {
+    if (!element || !element.style) return;
+    for (const [property, value] of Object.entries(styles)) {
+      if (element.style.getPropertyValue(property) !== value ||
+          element.style.getPropertyPriority(property) !== "important") {
+        element.style.setProperty(property, value, "important");
+      }
+    }
+  }
+
+  function sizeFrameHost(frame) {
+    try {
+      const doc = frame.contentDocument;
+      if (!doc || doc.location.origin !== location.origin || !/^\/mini-app-api\/.*frame-host/i.test(doc.location.pathname)) return;
+      // 仅排版同源宿主桥文档，沙箱微应用自身保持独立文档与权限隔离。
+      if (doc.documentElement && !doc.getElementById("linuxdo-frame-host-presentation")) {
+        const style = doc.createElement("style");
+        style.id = "linuxdo-frame-host-presentation";
+        style.textContent = `
+          html,body{width:100%!important;height:100%!important;min-height:0!important;max-height:100%!important;margin:0!important;padding:0!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;box-sizing:border-box!important}
+          body>:not(script):not(style),iframe{flex:1 1 0%!important;width:100%!important;height:100%!important;min-height:0!important;max-height:100%!important;margin:0!important;padding:0!important;border:0!important;display:block!important;box-sizing:border-box!important}
+        `;
+        (doc.head || doc.documentElement).append(style);
+      }
+      const applyInline = () => {
+        const containerStyles = {
+          width: "100%", height: "100%", "min-height": "0", "max-height": "100%",
+          margin: "0", padding: "0", overflow: "hidden",
+          display: "flex", "flex-direction": "column", "box-sizing": "border-box"
+        };
+        setImportantStyles(doc.documentElement, containerStyles);
+        setImportantStyles(doc.body, containerStyles);
+        for (const iframe of doc.querySelectorAll("iframe")) {
+          if (iframe.getAttribute("scrolling") === "no") iframe.removeAttribute("scrolling");
+          for (let parent = iframe.parentElement; parent && parent !== doc.body && parent !== doc.documentElement; parent = parent.parentElement) {
+            setImportantStyles(parent, {
+              flex: "1 1 0%", width: "100%", height: "100%", "min-height": "0", "max-height": "100%",
+              margin: "0", padding: "0", border: "0", display: "flex", "flex-direction": "column", "box-sizing": "border-box"
+            });
+          }
+          setImportantStyles(iframe, {
+            flex: "1 1 0%", width: "100%", height: "100%", "min-height": "0", "max-height": "100%",
+            margin: "0", padding: "0", border: "0", display: "block", "box-sizing": "border-box"
+          });
+        }
+      };
+      applyInline();
+      if (doc.documentElement && !observedHostDocs.has(doc)) {
+        observedHostDocs.add(doc);
+        const hostObserver = new MutationObserver(() => {
+          if (doc.documentElement && !doc.getElementById("linuxdo-frame-host-presentation")) {
+            sizeFrameHost(frame);
+            return;
+          }
+          applyInline();
+        });
+        hostObserver.observe(doc.documentElement, {
+          childList: true, subtree: true,
+          attributes: true, attributeFilter: ["style", "class", "height", "scrolling"]
+        });
+      }
+    } catch (_) {}
+  }
+
+  function syncMiniAppFrames(root) {
+    const frameSelector = '.mini-app-frame-host, iframe[src*="/mini-app-api/"]';
+    const frames = new Set();
+    if (root?.matches?.(frameSelector)) frames.add(root);
+    for (const frame of root?.querySelectorAll?.(frameSelector) || []) frames.add(frame);
+    for (const frame of document.querySelectorAll(frameSelector)) frames.add(frame);
+    const keepInner = new Set();
+    for (const frame of frames) {
+      if (root && root !== frame && root.contains(frame)) {
+        for (let element = frame.parentElement; element && element !== root && element !== document.documentElement; element = element.parentElement) {
+          keepInner.add(element);
+          if (!element.classList.contains("linuxdo-mini-app-inner-path")) element.classList.add("linuxdo-mini-app-inner-path");
+          if (!miniAppInnerAncestors.includes(element)) miniAppInnerAncestors.push(element);
+        }
+      }
+      sizeFrameHost(frame);
+      if (!sizedFrames.has(frame)) {
+        sizedFrames.add(frame);
+        frame.addEventListener("load", () => sizeFrameHost(frame));
+      }
+    }
+    miniAppInnerAncestors = miniAppInnerAncestors.filter(element => {
+      if (keepInner.has(element)) return true;
+      element.classList.remove("linuxdo-mini-app-inner-path");
+      return false;
+    });
+  }
+
+  function ensureMiniAppDomObserver() {
+    if (miniAppDomObserver || !document.documentElement) return;
+    miniAppDomObserver = new MutationObserver(() => {
+      if (!document.documentElement?.hasAttribute("data-linuxdo-mini-app")) return;
+      if (miniAppLoader && miniAppLoader.isConnected) {
+        syncMiniAppFrames(miniAppLoader);
+      } else if (matchMiniAppRoute(location.pathname)) {
+        inAppState();
+      }
+    });
+    miniAppDomObserver.observe(document.documentElement, {
+      childList: true, subtree: true,
+      attributes: true, attributeFilter: ["src", "class"]
+    });
+  }
 
   function presentMiniApp(loader) {
     if (!document.getElementById("linuxdo-mini-app-presentation")) {
       const style = document.createElement("style");
       style.id = "linuxdo-mini-app-presentation";
       style.textContent = `
-        html[data-linuxdo-mini-app],html[data-linuxdo-mini-app] body{width:100%!important;height:100%!important;margin:0!important;padding:0!important;overflow:hidden!important}
-        html[data-linuxdo-mini-app] .linuxdo-mini-app-path{display:block!important;position:static!important;transform:none!important;contain:none!important;width:100%!important;height:100%!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important}
-        html[data-linuxdo-mini-app] .linuxdo-mini-app-path>:not(.linuxdo-mini-app-path):not(.mini-app-loader):not(dialog):not([role="dialog"]):not(.modal-container){display:none!important}
-        html[data-linuxdo-mini-app] .mini-app-loader{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important}
-        html[data-linuxdo-mini-app] .mini-app-loader__viewport,html[data-linuxdo-mini-app] .mini-app-loader__frame,html[data-linuxdo-mini-app] .mini-app-frame-host{width:100%!important;height:100%!important;min-height:0!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important}
+        html[data-linuxdo-mini-app],html[data-linuxdo-mini-app] body{width:100%!important;height:100%!important;min-height:0!important;max-height:100%!important;margin:0!important;padding:0!important;overflow:hidden!important;box-sizing:border-box!important}
+        html[data-linuxdo-mini-app] .linuxdo-mini-app-path{display:block!important;position:static!important;transform:none!important;contain:none!important;width:100%!important;height:100%!important;min-height:0!important;max-width:none!important;max-height:100%!important;margin:0!important;padding:0!important;border:0!important;box-sizing:border-box!important}
+        html[data-linuxdo-mini-app] .linuxdo-mini-app-path>:not(.linuxdo-mini-app-path):not(.linuxdo-mini-app-root):not(.mini-app-loader):not(dialog):not([role="dialog"]):not(.modal-container):not(.d-modal){display:none!important}
+        html[data-linuxdo-mini-app] .linuxdo-mini-app-root,html[data-linuxdo-mini-app] .mini-app-loader{position:fixed!important;inset:0!important;display:flex!important;flex-direction:column!important;width:100%!important;height:100%!important;min-height:0!important;max-width:none!important;max-height:100%!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;box-sizing:border-box!important;overflow:hidden!important}
+        html[data-linuxdo-mini-app] .linuxdo-mini-app-inner-path,html[data-linuxdo-mini-app] .mini-app-loader__viewport,html[data-linuxdo-mini-app] .mini-app-loader__frame{flex:1 1 0%!important;display:flex!important;flex-direction:column!important;width:100%!important;height:100%!important;min-height:0!important;max-width:none!important;max-height:100%!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;box-sizing:border-box!important}
+        html[data-linuxdo-mini-app] .mini-app-frame-host,html[data-linuxdo-mini-app] iframe[src*="/mini-app-api/"]{flex:1 1 0%!important;display:block!important;width:100%!important;height:100%!important;min-height:0!important;max-width:none!important;max-height:100%!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;box-sizing:border-box!important}
       `;
       document.documentElement.append(style);
     }
     if (miniAppLoader !== loader) {
+      miniAppLoader?.classList?.remove("linuxdo-mini-app-root");
       for (const element of miniAppAncestors) element.classList.remove("linuxdo-mini-app-path");
+      for (const element of miniAppInnerAncestors) element.classList.remove("linuxdo-mini-app-inner-path");
       miniAppAncestors = [];
+      miniAppInnerAncestors = [];
       miniAppLoader = loader;
     }
+    if (!loader.classList.contains("linuxdo-mini-app-root")) loader.classList.add("linuxdo-mini-app-root");
     for (let element = loader.parentElement; element && element !== document.documentElement; element = element.parentElement) {
       if (!element.classList.contains("linuxdo-mini-app-path")) element.classList.add("linuxdo-mini-app-path");
       if (!miniAppAncestors.includes(element)) miniAppAncestors.push(element);
     }
-    document.documentElement.setAttribute("data-linuxdo-mini-app", "");
-    for (const frame of loader.querySelectorAll(".mini-app-frame-host")) {
-      const sizeFrame = () => {
-        try {
-          const doc = frame.contentDocument;
-          if (!doc || doc.location.origin !== location.origin || doc.location.pathname !== "/mini-app-api/frame-host") return;
-          // Only size the official host; the sandboxed application keeps its own document and permissions.
-          for (const element of [doc.documentElement, doc.body, ...doc.querySelectorAll("body>iframe")]) {
-            if (!element) continue;
-            for (const [property, value] of Object.entries({ width: "100%", height: "100%", margin: "0", padding: "0",
-              display: "block", "min-height": "0", "max-height": "none", border: "0" })) element.style.setProperty(property, value, "important");
-          }
-        } catch (_) {}
-      };
-      sizeFrame();
-      if (!sizedFrames.has(frame)) { sizedFrames.add(frame); frame.addEventListener("load", sizeFrame); }
+    if (!document.documentElement.hasAttribute("data-linuxdo-mini-app")) {
+      document.documentElement.setAttribute("data-linuxdo-mini-app", "");
     }
+    syncMiniAppFrames(loader);
+    ensureMiniAppDomObserver();
   }
 
   let webmailCaptureInstalled = false;
@@ -197,24 +308,56 @@
   }
 
   function inAppState() {
-    const appId = location.pathname.match(/^\/apps\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/?$/)?.[1];
-    const challenge = !!document.querySelector("#challenge-running,#challenge-stage,form#challenge-form,.cf-turnstile") ||
-      /^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证)/i.test(document.title.trim());
+    const route = matchMiniAppRoute(location.pathname);
+    const appId = route?.appId;
     const bootstrap = location.pathname === "/robots.txt";
-    const loader = appId && document.querySelector(".mini-app-page .mini-app-loader");
-    if (loader && new URL(location.href).searchParams.get("embed_mode") === "true") presentMiniApp(loader);
-    if (!appId) {
+    const loader = appId && document.querySelector(
+      ".mini-app-page .mini-app-loader, .mini-app-loader, .mini-app-embed, .mini-app-container, .mini-app-sandbox"
+    );
+    const miniAppFrame = appId && (
+      loader?.querySelector('.mini-app-frame-host, iframe[src*="/mini-app-api/"], iframe') ||
+      document.querySelector('.mini-app-frame-host, iframe[src*="/mini-app-api/"], #main-outlet iframe')
+    );
+    // 源站主文档容器已渲染时（如轻应用加载器、Discourse 主视图或邮箱界面），不再误判为全屏 CF 拦截页。
+    const hasOriginDom = !!loader || !!miniAppFrame || !!document.querySelector("#main-outlet, .d-header, meta[name='discourse_theme_id'], #layout, #rcmloginuser");
+    const challengeTitle = /^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证|attention required)/i.test((document.title || "").trim());
+    const challengeDom = !!document.querySelector(
+      '#challenge-running, #challenge-stage, form#challenge-form, #cf-wrapper, script[src*="/cdn-cgi/challenge-platform/"]'
+    ) || (!hasOriginDom && !!document.querySelector(".cf-turnstile"));
+    const challenge = !hasOriginDom && (challengeDom || challengeTitle);
+    const presentationRoot = loader || (
+      miniAppFrame
+        ? (miniAppFrame.parentElement && miniAppFrame.parentElement !== document.body && miniAppFrame.parentElement !== document.documentElement
+          ? miniAppFrame.parentElement
+          : miniAppFrame)
+        : null
+    );
+    if (appId && presentationRoot) {
+      presentMiniApp(presentationRoot);
+    } else if (!appId) {
       document.documentElement?.removeAttribute("data-linuxdo-mini-app");
+      miniAppLoader?.classList?.remove("linuxdo-mini-app-root");
       for (const element of miniAppAncestors) element.classList.remove("linuxdo-mini-app-path");
-      miniAppAncestors = []; miniAppLoader = undefined;
+      for (const element of miniAppInnerAncestors) element.classList.remove("linuxdo-mini-app-inner-path");
+      miniAppAncestors = []; miniAppInnerAncestors = []; miniAppLoader = undefined;
     }
     if (isWebmailOrigin) installWebmailCapture();
     const loading = loader?.querySelector(".mini-app-loader__loading");
     const permission = !!document.querySelector(".mini-app-permission-dialog[open]");
+    const notFound = appId && !!document.querySelector(".page-not-found, .not-found-container");
+    const elapsedMs = observationStartedAt > 0 ? Date.now() - observationStartedAt : 0;
+    const outlet = appId && document.querySelector("#main-outlet");
+    const outletHasRenderedApp = !!outlet && outlet.children.length > 0 &&
+      !outlet.querySelector(".spinner, .loading-indicator, .mini-app-loader__loading:not([hidden])");
     const phase = challenge ? "challenge" : bootstrap ? "bootstrap" : permission ? "permission" :
       loader?.classList.contains("is-error") ? "error" :
-      loader ? (loader.classList.contains("is-loading") || loading && !loading.hidden ? "loading" : "ready") :
-      appId ? (document.readyState === "complete" && Date.now() - observationStartedAt >= 2000 ? "unavailable" : "loading") :
+      notFound ? "error" :
+      loader ? (loader.classList.contains("is-loading") || (loading && !loading.hidden) ? "loading" : "ready") :
+      miniAppFrame ? "ready" :
+      appId ? (
+        document.readyState === "complete" && outletHasRenderedApp && elapsedMs >= 6000 ? "ready" :
+        document.readyState === "complete" && elapsedMs >= 30000 ? "unavailable" : "loading"
+      ) :
       document.readyState === "loading" ? "loading" : "ready";
     const webmailEls = !challenge && isWebmailOrigin ? findWebmailLoginElements() : null;
     const webmailLogout = !challenge && isWebmailOrigin && isWebmailLogoutUrl();
@@ -224,10 +367,13 @@
     const challengeWidget = challenge && !!document.querySelector(
       'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], #challenge-stage iframe, .cf-turnstile iframe'
     );
-    return { url: location.href, documentId: inAppDocumentId, phase, challengeWidget,
+    return { url: location.href, documentId: inAppDocumentId, title: document.title || "", phase, challengeWidget,
       webmailLogin: !!webmailEls, webmailLoginError: !!webmailEls?.hasError,
       webmailAuthenticated, webmailLogout,
-      detail: phase === "error" ? loader.querySelector('[data-role="detail"]')?.textContent.trim().slice(0, 300) || "小程序启动失败" : "" };
+      detail: phase === "error" ? (
+        notFound ? "未找到该小程序或无权访问" :
+        loader?.querySelector('[data-role="detail"]')?.textContent.trim().slice(0, 300) || "小程序启动失败"
+      ) : "" };
   }
 
   function observeInAppPage() {
@@ -246,7 +392,8 @@
       inAppObserver.observe(document, { childList: true, subtree: true, characterData: true,
         attributes: true, attributeFilter: ["class", "hidden", "open", "disabled"] });
       addEventListener("load", publish, { once: true });
-      setTimeout(publish, 2100);
+      setTimeout(publish, 6200);
+      setTimeout(publish, 30200);
     }
     return publish();
   }

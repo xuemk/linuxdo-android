@@ -18,6 +18,7 @@ data class InlineText(
     val href: String? = null,
     val emojiUrl: String? = null,
     val isAttachment: Boolean = false,
+    val inlineSvg: String? = null,
 )
 
 sealed interface CookedBlock {
@@ -304,9 +305,87 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
             element.hasClass("filename") ||
             element.hasClass("informations")
 
-    /** Emoji and quote-header avatars are small icons that belong inline with the surrounding text. */
-    private fun isInlineImage(element: Element): Boolean =
-        element.hasClass("emoji") || element.hasClass("avatar")
+    /** Emoji and quote-header / badge icons belong inline with the surrounding text. */
+    private fun isInsideInlineBadgeOrHeader(element: Element): Boolean =
+        element.parents().any { parent ->
+            parent.hasClass("badge-category") ||
+                parent.hasClass("badge-category__wrapper") ||
+                parent.hasClass("badge-category-bg") ||
+                parent.hasClass("hashtag-cooked") ||
+                parent.hasClass("inline-onebox") ||
+                parent.hasClass("mention") ||
+                parent.hasClass("mention-group") ||
+                (parent.hasClass("title") && parent.parent()?.let { it.normalName() == "aside" && it.hasClass("quote") } == true)
+        }
+
+    private fun isInlineImage(element: Element): Boolean {
+        if (
+            element.hasClass("emoji") ||
+            element.hasClass("avatar") ||
+            element.hasClass("site-icon") ||
+            element.hasClass("onebox-avatar") ||
+            element.hasClass("d-icon") ||
+            element.hasClass("hashtag-icon") ||
+            element.hasClass("category-logo") ||
+            isInsideInlineBadgeOrHeader(element)
+        ) {
+            return true
+        }
+        val inLightbox = element.parents().any { it.hasClass("lightbox") || it.hasClass("lightbox-wrapper") }
+        if (!inLightbox) {
+            val w = element.attr("width").trim().removeSuffix("px").toIntOrNull()
+            val h = element.attr("height").trim().removeSuffix("px").toIntOrNull()
+            if (w in 1..24 && h in 1..24) return true
+        }
+        return false
+    }
+
+    private fun isInlineSvg(svg: Element): Boolean =
+        svg.hasClass("d-icon") ||
+            svg.hasClass("svg-icon") ||
+            svg.hasClass("fa") ||
+            svg.hasClass("hashtag-icon") ||
+            isInsideInlineBadgeOrHeader(svg)
+
+    private fun hasBlockMediaOrContainer(element: Element): Boolean =
+        element.select(CONTENT_IMAGES).any { !isInlineImage(it) } ||
+            element.select("svg").any { !isInlineSvg(it) } ||
+            element.select("iframe, video, audio, details, table, .lazy-video-container, .video-placeholder-container, .d-image-grid").isNotEmpty()
+
+    private fun extractInlineBadgeColor(element: Element): String? {
+        val candidates = listOf(element) + element.parents()
+        val propRegex = Regex("""--(?:category-badge-color|hashtag-icon-color|category-color)\s*:\s*(#[0-9a-fA-F]{3,8})""")
+        for (el in candidates) {
+            val style = el.attr("style")
+            if (style.isNotBlank()) {
+                propRegex.find(style)?.groupValues?.getOrNull(1)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun prepareInlineBadgeSvg(svg: Element): String? {
+        if (!isInsideInlineBadgeOrHeader(svg)) return null
+        val copy = svg.clone()
+        copy.select("script, foreignObject, animate, animateTransform, animateMotion, set").remove()
+        if (copy.selectFirst("path, circle, rect, polygon, polyline, ellipse") == null) return null
+        val fillColor = extractInlineBadgeColor(svg) ?: "#0088CC"
+        val rootFill = copy.attr("fill").trim()
+        if (rootFill.isEmpty() || rootFill.equals("currentColor", ignoreCase = true)) {
+            copy.attr("fill", fillColor)
+        }
+        copy.select("[fill]").forEach { child ->
+            if (child.attr("fill").trim().equals("currentColor", ignoreCase = true)) {
+                child.attr("fill", fillColor)
+            }
+        }
+        copy.attr("width", "32")
+        copy.attr("height", "32")
+        if (copy.attr("viewBox").isBlank()) {
+            copy.attr("viewBox", "0 0 32 32")
+        }
+        return copy.outerHtml()
+    }
 
     private fun resolvePictureUrls(img: Element): Pair<String, String>? {
         val rawSrc = contentUrl(img.attr("src"))
@@ -339,6 +418,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
     }
 
     private fun pictureBlockOf(img: Element): CookedBlock.Picture? {
+        if (isInlineImage(img)) return null
         val urls = resolvePictureUrls(img) ?: return null
         val w = img.attr("width").toIntOrNull()?.takeIf { it > 0 } ?: 0
         val h = img.attr("height").toIntOrNull()?.takeIf { it > 0 } ?: 0
@@ -353,7 +433,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
     }
 
     private fun svgBlockOf(svg: Element): CookedBlock.Picture? {
-        if (svg.hasClass("d-icon") || svg.hasClass("svg-icon") || svg.hasClass("fa")) return null
+        if (isInlineSvg(svg)) return null
         val viewBox = svg.attr("viewBox").trim()
         val wAttr = svg.attr("width").trim().removeSuffix("px").toFloatOrNull()
         val hAttr = svg.attr("height").trim().removeSuffix("px").toFloatOrNull()
@@ -500,12 +580,12 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
         val output = mutableListOf<CookedBlock>()
         val pending = mutableListOf<InlineText>()
         fun flush() {
-            if (pending.any { it.text.isNotBlank() }) output += CookedBlock.Paragraph(pending.toList())
+            if (pending.any { it.text.isNotBlank() || it.emojiUrl != null }) output += CookedBlock.Paragraph(pending.toList())
             pending.clear()
         }
         for (node in nodes) {
             val element = node as? Element
-            if (element != null && isLightboxMeta(element)) continue
+            if (element != null && (isLightboxMeta(element) || element.hasClass("quote-controls"))) continue
             if (element?.hasClass("d-image-grid") == true) {
                 flush()
                 val pictures = element.select(CONTENT_IMAGES).mapNotNull(::pictureBlockOf)
@@ -562,9 +642,12 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
             when (element?.normalName()) {
                 "script", "style", "noscript" -> Unit
                 "svg" -> {
-                    svgBlockOf(element)?.let {
+                    val pic = svgBlockOf(element)
+                    if (pic != null) {
                         flush()
-                        output += it
+                        output += pic
+                    } else {
+                        pending += inline(element)
                     }
                 }
                 "iframe" -> {
@@ -575,7 +658,8 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                         val host = parsedUri?.host?.removePrefix("www.")?.lowercase().orEmpty()
                         val path = parsedUri?.path?.lowercase().orEmpty()
                         val isMiniApp = (host == Config.HOST || host.endsWith(".${Config.HOST}")) &&
-                            (path == "/apps" || path.startsWith("/apps/"))
+                            (path == "/apps" || path.startsWith("/apps/") ||
+                                path == "/apps-sandbox" || path.startsWith("/apps-sandbox/"))
                         val title = element.attr("title").ifBlank {
                             when {
                                 isMiniApp -> "L 站轻应用"
@@ -624,7 +708,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                         mediaLink(element.attr("href"), IMAGE_EXTENSIONS)
                     } else null
                     val innerPictures = element.select(CONTENT_IMAGES).mapNotNull(::pictureBlockOf) +
-                        element.select("svg:not(.d-icon):not(.svg-icon):not(.fa)").mapNotNull(::svgBlockOf)
+                        element.select("svg").mapNotNull(::svgBlockOf)
                     val isMediaOrAttachment = href != null || audio != null || image != null ||
                         element.hasClass("attachment") || element.hasAttr("download")
                     if (innerPictures.isNotEmpty() && (element.text().isBlank() || !isMediaOrAttachment)) {
@@ -643,7 +727,14 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     } else if (image != null) {
                         flush()
                         output += CookedBlock.Picture(url = image, originalUrl = image, description = element.text().ifBlank { "帖子图片" })
-                    } else pending += inline(element)
+                    } else {
+                        if ((element.hasClass("badge-category__wrapper") || element.hasClass("hashtag-cooked")) &&
+                            pending.lastOrNull()?.let { it.text.lastOrNull()?.isWhitespace() == false || (it.text.isEmpty() && it.emojiUrl != null) } == true
+                        ) {
+                            pending += InlineText("  ")
+                        }
+                        pending += inline(element)
+                    }
                 }
                 "details" -> {
                     flush()
@@ -710,7 +801,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     output += blocks(element.childNodes())
                 }
                 else -> {
-                    if (element != null && element.select("$CONTENT_IMAGES, svg:not(.d-icon):not(.svg-icon):not(.fa), iframe, video, audio, details, table, .lazy-video-container, .video-placeholder-container, .d-image-grid").isNotEmpty()) {
+                    if (element != null && hasBlockMediaOrContainer(element)) {
                         flush()
                         output += blocks(element.childNodes())
                     } else pending += inline(node)
@@ -724,7 +815,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
     private fun inline(node: Node, style: InlineText = InlineText("")): List<InlineText> {
         if (node is TextNode) return listOf(style.copy(text = node.text()))
         if (node !is Element) return emptyList()
-        if (isLightboxMeta(node)) return emptyList()
+        if (isLightboxMeta(node) || node.hasClass("quote-controls")) return emptyList()
         val updated = when (node.normalName()) {
             "script", "style", "noscript" -> return emptyList()
             "br" -> return listOf(style.copy(text = "\n"))
@@ -738,7 +829,24 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     (resolvedHref != null && isDownloadableAttachmentUrl(resolvedHref))
                 style.copy(href = resolvedHref, isAttachment = style.isAttachment || attachment)
             }
-            "img" -> return listOf(style.copy(text = node.attr("alt"), emojiUrl = contentUrl(node.attr("src"))))
+            "svg" -> {
+                val svgMarkup = prepareInlineBadgeSvg(node) ?: return emptyList()
+                return listOf(
+                    style.copy(text = "", emojiUrl = "inline-svg://${svgMarkup.hashCode()}", inlineSvg = svgMarkup),
+                    style.copy(text = " "),
+                )
+            }
+            "img" -> {
+                val imgUrl = contentUrl(node.attr("src"))
+                return if (imgUrl != null && isInsideInlineBadgeOrHeader(node)) {
+                    listOf(
+                        style.copy(text = node.attr("alt"), emojiUrl = imgUrl),
+                        style.copy(text = " "),
+                    )
+                } else {
+                    listOf(style.copy(text = node.attr("alt"), emojiUrl = imgUrl))
+                }
+            }
             "span", "s", "del", "u", "small", "sup", "sub", "mark", "kbd" -> style
             else -> {
                 if (reported.add(node.normalName())) onUnknown(node.normalName())

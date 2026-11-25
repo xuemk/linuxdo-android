@@ -539,7 +539,7 @@ class TopicRepository(
         )
     }
 
-    /** 主站速率型 429 挑战：递增冷却 + 轻提示，凭据保留；连续超档触发换线时保留健康凭据并解除静默补签冷却。 */
+    /** 主站速率型 429 挑战：递增冷却 + 轻提示，凭据保留；提前手动探测失败不升档不计熔断，只保留原倒计时。 */
     private fun enterChallenge429Cooldown(
         path: String,
         retryAfterSeconds: Long?,
@@ -558,7 +558,7 @@ class TopicRepository(
                 receivedAtElapsedMs = receivedAtElapsedMs,
             )
         }
-        val (remaining, streak, rotated) = Companion.enterChallenge429Cooldown(
+        val (remaining, streak, rotated, earlyProbeRetry) = Companion.enterChallenge429Cooldown(
             path = path,
             retryAfterSeconds = retryAfterSeconds,
             sessionStore = sessionStore,
@@ -568,12 +568,27 @@ class TopicRepository(
         )
         if (remaining <= 0L) {
             diagnostics.log("429 速率挑战迟到旧响应: $path，已恢复或跨会话，不重开冷却")
-        } else if (rotated) {
-            // 第三个返回值表示本次进入（或重新进入）熔断：挑战型 429 不再换线（换 Anycast 节点不改变出口 IP，实测无效）。
-            diagnostics.log("429 速率挑战(第 $streak 次): $path，熔断（${CHALLENGE_CIRCUIT_WINDOW_MS / 60_000L} 分钟内多次挑战或熔断期探测仍被挑战），" +
-                "暂停全部自动请求 ${(remaining + 999L) / 1_000L}s，仅允许用户每 ${CHALLENGE_CIRCUIT_MANUAL_PROBE_INTERVAL_MS / 1_000L}s 手动重试一次")
         } else {
-            diagnostics.log("429 速率挑战(第 $streak 次): $path，保留 cf_clearance，递增冷却 ${(remaining + 999L) / 1_000L}s 后自愈")
+            val browserAgeMs = ApiQuotaPool.sinceInAppBrowserClosedMs()
+            val browserTag = when {
+                browserAgeMs == 0L -> "，内置浏览器打开中"
+                browserAgeMs in 1L..179_999L -> "，距闭浏览器 ${browserAgeMs / 1_000L}s"
+                else -> ""
+            }
+            val zoneTag = " | 30s请求=${org.linuxdo.android.net.ZoneRequestLedger.summary(30_000L)}$browserTag"
+            when {
+                earlyProbeRetry -> {
+                    diagnostics.log("429 提前探测仍被挑战: $path，不升档不计熔断，继续剩余冷却 ${(remaining + 999L) / 1_000L}s$zoneTag")
+                }
+                rotated -> {
+                    // 第三个返回值表示本次进入（或重新进入）熔断：挑战型 429 不再换线（换 Anycast 节点不改变出口 IP，实测无效）。
+                    diagnostics.log("429 速率挑战(第 $streak 次): $path，熔断（${CHALLENGE_CIRCUIT_WINDOW_MS / 60_000L} 分钟内多次挑战或熔断期探测仍被挑战），" +
+                        "暂停全部自动请求 ${(remaining + 999L) / 1_000L}s，仅允许用户每 ${CHALLENGE_CIRCUIT_MANUAL_PROBE_INTERVAL_MS / 1_000L}s 手动重试一次$zoneTag")
+                }
+                else -> {
+                    diagnostics.log("429 速率挑战(第 $streak 次): $path，保留 cf_clearance，递增冷却 ${(remaining + 999L) / 1_000L}s 后自愈$zoneTag")
+                }
+            }
         }
         return RateLimitException(
             retryAfterMs = remaining,
@@ -6156,6 +6171,9 @@ class TopicRepository(
                         saved.cfChallenge
                     }
                     rateLimitedUntil = maxOf(rateLimitedUntil, nowElapsed + remaining)
+                    if (saved.cfChallenge && lastChallenge429At == 0L) {
+                        lastChallenge429At = nowElapsed - (CHALLENGE_429_STEPS_MS[0] - remaining).coerceIn(0L, CHALLENGE_429_STEPS_MS[0])
+                    }
                 }
                 if (serverRemaining > 0L) {
                     serverRateLimitedUntil = maxOf(serverRateLimitedUntil, nowElapsed + serverRemaining)
@@ -6197,6 +6215,48 @@ class TopicRepository(
          * 迟到响应延长冷却时只改截止时间，不得清掉在途探针，否则会并发放出第二条探针。
          */
         private var rateLimitProbeOwner = 0L
+        /** 挑战冷却期满 15s 后放行的无惩罚提前探测票据轮次（-1 表示无提前探测在途）。 */
+        private var manualCooldownProbeRound = -1L
+        /** 本轮挑战冷却内上次发起提前探测的时间，用于强制 15s 手动重试节流。 */
+        private var lastManualCooldownProbeAt = 0L
+
+        internal data class Challenge429CooldownResult(
+            val remainingMs: Long,
+            val streak: Int,
+            val tripCircuit: Boolean,
+            val earlyProbeRetry: Boolean = false,
+        )
+
+        /** 消费提前手动探测票据并刷新节流时间戳；调用方必须持有 [rateLimitLock]。 */
+        private fun consumeEarlyManualProbeAttemptLocked(requestRound: Long, nowElapsed: Long): Boolean {
+            if (requestRound <= 0L || requestRound != manualCooldownProbeRound) return false
+            manualCooldownProbeRound = -1L
+            lastManualCooldownProbeAt = nowElapsed
+            return true
+        }
+
+        /**
+         * 方案 A：挑战型 429 普通冷却期（非熔断、无服务端 Retry-After 硬截止）满 [CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS] 后，
+         * 允许前台请求每 15s 放行一条无惩罚探针；成功立即解禁，失败保留原倒计时且不升档不计熔断。调用方必须持有 [rateLimitLock]。
+         */
+        private fun canClaimEarlyChallengeManualProbeLocked(
+            isMainSite: Boolean,
+            present: Boolean,
+            now: Long,
+            allowClaimProbe: Boolean,
+        ): Boolean {
+            if (!isMainSite || !present || !allowClaimProbe) return false
+            if (!rateLimitedByCfChallenge || challengeCircuitOpenUntil > now) return false
+            if (now >= rateLimitedUntil || now < serverRateLimitedUntil) return false
+            if (!rateLimitProbeRequired || rateLimitProbeOwner != 0L) return false
+            val sinceHit = if (lastChallenge429At > 0L) now - lastChallenge429At else Long.MAX_VALUE
+            if (sinceHit < CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS) return false
+            val sinceLastManual = if (lastManualCooldownProbeAt > 0L) now - lastManualCooldownProbeAt else Long.MAX_VALUE
+            return sinceLastManual >= CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS
+        }
+
+        private fun isEarlyManualProbeInFlightLocked(isMainSite: Boolean): Boolean =
+            isMainSite && manualCooldownProbeRound > 0L && rateLimitProbeOwner == manualCooldownProbeRound
         /** 探针成功后的低速恢复期截止时间：期间主站请求单并发、放大间隔，避免积压请求集中发出。 */
         private var rateLimitRecoveryUntil = 0L
         /** 计入恢复期并发统计的主站业务请求在途数。 */
@@ -6363,6 +6423,7 @@ class TopicRepository(
                 when (classifyCooldownDecisionLocked(nowElapsed, requestRound, requestGeneration, sessionStore)) {
                     CooldownSlotDecision.StaleRound,
                     CooldownSlotDecision.SameRoundActiveOrLate -> {
+                        consumeEarlyManualProbeAttemptLocked(requestRound, nowElapsed)
                         if (nowElapsed < rateLimitedUntil) {
                             rateLimitedByCfChallenge = rateLimitedByCfChallenge && cfChallenge
                         }
@@ -6378,6 +6439,8 @@ class TopicRepository(
                         (rateLimitedUntil - nowElapsed).coerceAtLeast(0L)
                     }
                     CooldownSlotDecision.NewRound -> {
+                        manualCooldownProbeRound = -1L
+                        lastManualCooldownProbeAt = 0L
                         val wasActive = rateLimitedUntil > nowElapsed
                         rateLimitedByCfChallenge = if (wasActive) {
                             rateLimitedByCfChallenge && cfChallenge
@@ -6438,14 +6501,14 @@ class TopicRepository(
          * 速率型 429 挑战进入递增冷却（60s → 90s → 180s → 300s），不判废凭据、不弹验证页，也不换线。
          * 同轮次并发/重复处理合并计为一次且不重算倒计时；返回冷却毫秒、当前档位与本次是否刚触发熔断。
          */
-        fun enterChallenge429Cooldown(
+        internal fun enterChallenge429Cooldown(
             path: String,
             retryAfterSeconds: Long?,
             sessionStore: SessionStore?,
             requestRound: Long = -1L,
             requestGeneration: Long = -1L,
             receivedAtElapsedMs: Long = 0L,
-        ): Triple<Long, Int, Boolean> {
+        ): Challenge429CooldownResult {
             val nowElapsed = SystemClock.elapsedRealtime()
             lastMainSiteChallengeAtElapsed = nowElapsed
             val originElapsed = if (receivedAtElapsedMs in 1L..nowElapsed) receivedAtElapsedMs else nowElapsed
@@ -6453,18 +6516,26 @@ class TopicRepository(
             val retryAfterMs = retryAfterSeconds?.takeIf { it > 0L }?.coerceAtMost(86_400L)?.times(1_000L) ?: 0L
             var shouldNotifyQuota = false
             var postOAuthChallengeSince: Long? = null
-            val (remaining, streak, rotate) = synchronized(rateLimitLock) {
+            val outcome = synchronized(rateLimitLock) {
                 val serverUntil = if (retryAfterMs > 0L) originElapsed + retryAfterMs else 0L
                 when (classifyCooldownDecisionLocked(nowElapsed, requestRound, requestGeneration, sessionStore)) {
                     CooldownSlotDecision.StaleRound,
                     CooldownSlotDecision.SameRoundActiveOrLate -> {
+                        val wasEarlyProbe = consumeEarlyManualProbeAttemptLocked(requestRound, nowElapsed)
                         if (extendServerDeadlineLocked(serverUntil, nowElapsed, nowWall, cfChallenge = true, sessionStore)) {
                             shouldNotifyQuota = true
                         }
                         releaseProbeOwnerLocked(requestRound)
-                        Triple((rateLimitedUntil - nowElapsed).coerceAtLeast(0L), activeCooldownStreak.coerceAtLeast(1), false)
+                        Challenge429CooldownResult(
+                            remainingMs = (rateLimitedUntil - nowElapsed).coerceAtLeast(0L),
+                            streak = activeCooldownStreak.coerceAtLeast(1),
+                            tripCircuit = false,
+                            earlyProbeRetry = wasEarlyProbe && nowElapsed < rateLimitedUntil,
+                        )
                     }
                     CooldownSlotDecision.NewRound -> {
+                        manualCooldownProbeRound = -1L
+                        lastManualCooldownProbeAt = 0L
                         // 上一轮冷却已被探针证实恢复、且平稳度过恢复期：这次是新的独立触发（例如又一次子站授权），
                         // 档位与熔断计数从头算，不能沿用上一轮直接拉长到 60 秒以上；恢复期内再撞才说明冷却不够，继续升档。
                         val recoveredSinceLastHit = lastChallengeRecoveredAt > lastChallenge429At &&
@@ -6507,17 +6578,17 @@ class TopicRepository(
                         val rem = (rateLimitedUntil - nowElapsed).coerceAtLeast(0L)
                         persistRateLimitCooldownLocked(sessionStore, nowElapsed, nowWall)
                         shouldNotifyQuota = rem > 0L
-                        Triple(rem, activeCooldownStreak, tripCircuit)
+                        Challenge429CooldownResult(rem, activeCooldownStreak, tripCircuit)
                     }
                 }
             }
-            if (shouldNotifyQuota && remaining > 0L) {
-                ApiQuotaPool.onServerRateLimited(remaining, cfChallenge = true)
+            if (shouldNotifyQuota && outcome.remainingMs > 0L) {
+                ApiQuotaPool.onServerRateLimited(outcome.remainingMs, cfChallenge = true)
             }
             postOAuthChallengeSince?.let {
                 org.linuxdo.android.net.NetDiagnostics.log("[授权后校准] 子站授权完成后第 ${it / 1_000L}s 的首个主站结果: 被挑战 ($path)")
             }
-            return Triple(remaining, streak, rotate)
+            return outcome
         }
 
         private fun onMainSiteGetSucceeded(ticket: GetSlotTicket, sessionStore: SessionStore?) {
@@ -6535,6 +6606,8 @@ class TopicRepository(
                     }
                 }
                 if (ticket.isProbe && rateLimitProbeOwner == ticket.round) {
+                    val isEarlyManualProbe = ticket.round > 0L && ticket.round == manualCooldownProbeRound
+                    manualCooldownProbeRound = -1L
                     releaseProbeOwnerLocked(ticket.round)
                     // 跨账号/旧会话探针完成时必须先归还探针锁，再保留当前会话的探针验证要求。
                     if (isStaleGeneration) {
@@ -6542,13 +6615,17 @@ class TopicRepository(
                         return
                     }
                     // 探针在途期间若有迟到 429 延长了截止时间，本次成功只交还探针，不解除新一段冷却后的探针要求。
-                    if (ticket.deadlineVersion != rateLimitDeadlineVersion || now < maxOf(rateLimitedUntil, serverRateLimitedUntil)) {
+                    val blockedByDeadline = ticket.deadlineVersion != rateLimitDeadlineVersion ||
+                        if (isEarlyManualProbe) now < serverRateLimitedUntil
+                        else now < maxOf(rateLimitedUntil, serverRateLimitedUntil)
+                    if (blockedByDeadline) {
                         disarmManualProbeLocked(now)
                         return
                     }
                     rateLimitedUntil = 0L
                     serverRateLimitedUntil = 0L
                     rateLimitedByCfChallenge = false
+                    lastManualCooldownProbeAt = 0L
                     rateLimitProbeRequired = false
                     activeCooldownRound = -1L
                     activeCooldownStreak = -1
@@ -6594,6 +6671,9 @@ class TopicRepository(
         fun releaseGetProbeForRound(round: Long) {
             val disarmed = synchronized(rateLimitLock) {
                 val wasOwner = round > 0L && rateLimitProbeOwner == round
+                if (wasOwner && round == manualCooldownProbeRound) {
+                    manualCooldownProbeRound = -1L
+                }
                 releaseProbeOwnerLocked(round)
                 wasOwner && disarmManualProbeLocked(SystemClock.elapsedRealtime())
             }
@@ -6644,6 +6724,8 @@ class TopicRepository(
                 activeCooldownStreak = -1
                 rateLimitProbeRequired = serverRateLimitedUntil > 0L
                 rateLimitProbeOwner = 0L
+                manualCooldownProbeRound = -1L
+                lastManualCooldownProbeAt = 0L
                 rateLimitRecoveryUntil = if (hadCircuit) maxOf(now, serverRateLimitedUntil) + RATE_LIMIT_RECOVERY_MS else 0L
                 rateLimitDeadlineVersion++
                 rateLimitRound++
@@ -6741,8 +6823,8 @@ class TopicRepository(
         const val LOGIN_CF_GATE_PATH = "/notifications.json?recent=true&limit=50&silent=true"
         /** 前台请求遇到 429 时允许静默自动等待重放的最大秒数（对齐 fluxdo）。 */
         const val AUTO_RETRY_MAX_WAIT_SECONDS = 15L
-        /** 前台请求在冷却 / 授权后静默窗口内最多原地等待的时长：不超过就显示加载中、到点再发，超过才提示稍后重试。 */
-        private const val FOREGROUND_GATE_MAX_WAIT_MS = 45_000L
+        /** 前台请求在冷却 / 授权后静默窗口内最多原地等待的时长：不超过就显示加载中、到点再发，超过才快速提示冷却。 */
+        private const val FOREGROUND_GATE_MAX_WAIT_MS = 6_000L
         /** 子站 OAuth 完成后的主站静默时长（实测：授权后 4~14 秒及 17~32 秒仍在被挑战，39 秒时已恢复；仅拦后台）。 */
         private const val POST_OAUTH_QUIET_MS = 40_000L
         /** 授权后多久内的首个主站结果计入校准诊断。 */
@@ -6753,6 +6835,8 @@ class TopicRepository(
         private const val MAX_PERSISTED_COOLDOWN_MS = 86_400_000L
         /** 速率型 429 挑战的递增冷却档位；实测 CF 惩罚窗约 60s，首档对齐 60s 避免第 31s 试探撞尾升档；挑战期间换线无效，只靠时间降温。 */
         private val CHALLENGE_429_STEPS_MS = longArrayOf(60_000L, 90_000L, 180_000L, 300_000L)
+        /** 挑战型 429 普通冷却期（非熔断）允许前台每 15s 发起一次无惩罚提前探测。 */
+        private const val CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS = 15_000L
         /** 超过该时长无新的 429 挑战，档位从头计。 */
         private const val CHALLENGE_429_STREAK_RESET_MS = 10 * 60_000L
         /** 连续 429 档位成功恢复时，每级至少间隔该时长后再向下退档，避免并发 2xx 瞬间清零。 */
@@ -6800,6 +6884,8 @@ class TopicRepository(
             val now = SystemClock.elapsedRealtime()
             val remaining = synchronized(rateLimitLock) {
                 expireManualProbeLocked(now)
+                val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(isMainSite, present, now, allowClaimProbe)
+                val earlyManualInFlight = isEarlyManualProbeInFlightLocked(isMainSite)
                 val rem = maxOf(
                     (rateLimitedUntil - now).coerceAtLeast(0L),
                     // postOAuth 与挑战后台静默窗口只拦后台自动请求，前台用户操作直接放行
@@ -6808,14 +6894,11 @@ class TopicRepository(
                         backgroundChallengeQuietRemainingLocked(now),
                     ) else 0L,
                 )
-                if (rem > 0L) {
-                    rem
-                } else if (isMainSite && rateLimitProbeRequired && (rateLimitProbeOwner != 0L || !allowClaimProbe)) {
-                    -1L // 已有单条到期探针在途
-                } else if (isMainSite && recoveryWaitMsLocked(now) > 0L) {
-                    -1L // 低速恢复期：单并发 + 放大间隔
-                } else {
-                    0L
+                when {
+                    rem > 0L && !earlyManualReady -> if (earlyManualInFlight && present) -1L else rem
+                    isMainSite && rateLimitProbeRequired && (rateLimitProbeOwner != 0L || !allowClaimProbe) -> -1L // 已有单条到期探针在途
+                    isMainSite && recoveryWaitMsLocked(now) > 0L -> -1L // 低速恢复期：单并发 + 放大间隔
+                    else -> 0L
                 }
             }
             if (remaining > 0L) {
@@ -6866,6 +6949,8 @@ class TopicRepository(
             }
             return synchronized(rateLimitLock) {
                 expireManualProbeLocked(now)
+                val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(isMainSite, present, now, allowClaimProbe)
+                val earlyManualInFlight = isEarlyManualProbeInFlightLocked(isMainSite)
                 val remaining = maxOf(
                     (rateLimitedUntil - now).coerceAtLeast(0L),
                     // postOAuth 与挑战后台静默窗口只拦后台自动请求，前台用户操作直接放行
@@ -6874,14 +6959,20 @@ class TopicRepository(
                         backgroundChallengeQuietRemainingLocked(now),
                     ) else 0L,
                 )
-                if (remaining > 0L) {
+                if (remaining > 0L && !earlyManualReady) {
                     if (!present) throw RateLimitException(remaining)
+                    if (isMainSite && earlyManualInFlight) return@synchronized null
                     if (isMainSite && remaining > FOREGROUND_GATE_MAX_WAIT_MS) {
                         throw RateLimitException(remaining)
                     }
                     if (isMainSite) return@synchronized null
                 }
-                claimMainSiteTicketLocked(isMainSite, present, now, allowClaimProbe, sessionGenerationProvider)
+                claimMainSiteTicketLocked(isMainSite, present, now, allowClaimProbe, sessionGenerationProvider)?.also { ticket ->
+                    if (ticket.isProbe && earlyManualReady) {
+                        manualCooldownProbeRound = ticket.round
+                        lastManualCooldownProbeAt = now
+                    }
+                }
             }
         }
 
@@ -6989,11 +7080,23 @@ class TopicRepository(
                 val ticket = synchronized(rateLimitLock) {
                     val now = SystemClock.elapsedRealtime()
                     expireManualProbeLocked(now)
+                    val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(true, present = true, now, allowClaimProbe = true)
+                    val earlyManualInFlight = isEarlyManualProbeInFlightLocked(true)
                     // 写请求是用户主动操作，不受 postOAuth 静默窗口阻拦
                     val remaining = (rateLimitedUntil - now).coerceAtLeast(0L)
-                    if (remaining > FOREGROUND_GATE_MAX_WAIT_MS) throw RateLimitException(remaining)
-                    if (remaining > 0L) null
-                    else claimMainSiteTicketLocked(true, present = true, now, allowClaimProbe = true, sessionGenerationProvider)
+                    if (remaining > 0L && !earlyManualReady) {
+                        if (!earlyManualInFlight && remaining > FOREGROUND_GATE_MAX_WAIT_MS) {
+                            throw RateLimitException(remaining)
+                        }
+                        null
+                    } else {
+                        claimMainSiteTicketLocked(true, present = true, now, allowClaimProbe = true, sessionGenerationProvider)?.also { claimed ->
+                            if (claimed.isProbe && earlyManualReady) {
+                                manualCooldownProbeRound = claimed.round
+                                lastManualCooldownProbeAt = now
+                            }
+                        }
+                    }
                 }
                 if (ticket != null) return ticket
                 delay(PROBE_WAIT_POLL_MS)

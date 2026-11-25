@@ -200,6 +200,7 @@ import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
+import coil.decode.SvgDecoder
 import coil.request.ImageRequest
 import coil.size.Size
 import java.io.ByteArrayOutputStream
@@ -248,6 +249,9 @@ import org.linuxdo.android.data.postAncestorIds
 import org.linuxdo.android.data.resolveTopicFloor
 import org.linuxdo.android.data.InternalTopicLink
 import org.linuxdo.android.data.parseInternalTopicUrl
+import org.linuxdo.android.data.parseInternalUserProfileUrl
+import org.linuxdo.android.data.parseInternalCategoryUrl
+import org.linuxdo.android.data.parseInternalTagUrl
 import org.linuxdo.android.ui.IosTextAction
 import org.linuxdo.android.ui.ComposerTarget
 import org.linuxdo.android.ui.ComposerUiState
@@ -267,6 +271,7 @@ import org.linuxdo.android.net.awaitImageRetrySlot
 import org.linuxdo.android.net.isTransientImageError
 
 private val LocalOpenTopic = compositionLocalOf<((Long, String, Int?) -> Unit)?> { null }
+private val LocalOpenCategory = compositionLocalOf<((Int?, String, String?) -> Unit)?> { null }
 private val LocalOpenPicture = compositionLocalOf<((List<ImageViewerItem>, Int) -> Unit)?> { null }
 private val LocalSelectionResetKey = compositionLocalOf { 0 }
 private val LocalOpenExternalUrl = compositionLocalOf<(String) -> Unit> { {} }
@@ -466,6 +471,8 @@ fun TopicDetailScreen(
     onDeleteBoost: (Long, Long) -> Unit,
     onFlagBoost: (Long, Long, Int, String?) -> Unit = { _, _, _, _ -> },
     onOpenUser: (String, String?, String?, String?) -> Unit = { _, _, _, _ -> },
+    onOpenUserProfile: (String) -> Unit = {},
+    onOpenCategory: (Int?, String, String?) -> Unit = { _, _, _ -> },
     onRefreshPost: (Long) -> Unit,
     onSolution: (Long) -> Unit,
     composer: ComposerUiState,
@@ -1347,8 +1354,22 @@ fun TopicDetailScreen(
 
     CompositionLocalProvider(
         LocalOpenTopic provides onOpenTopic,
+        LocalOpenCategory provides onOpenCategory,
         LocalSelectionResetKey provides selectionResetKey,
-        LocalOpenExternalUrl provides { browserUrl = it },
+        LocalOpenExternalUrl provides { url ->
+            val username = parseInternalUserProfileUrl(url)
+            if (username != null) {
+                onOpenUserProfile(username)
+            } else {
+                val category = parseInternalCategoryUrl(url)
+                if (category != null) {
+                    onOpenCategory(category.categoryId, category.slug, null)
+                } else {
+                    val tag = parseInternalTagUrl(url)
+                    if (tag != null) onOpenTag(tag) else browserUrl = url
+                }
+            }
+        },
         LocalVotePoll provides onVotePoll,
         LocalPollBusy provides { postId -> postId in state.reactingPosts },
         LocalPollError provides { postId -> state.reactionErrors[postId] },
@@ -6112,13 +6133,17 @@ private fun DetailsCard(
 private fun rememberLinkedImageOpener(): (CookedBlock.Picture) -> Unit {
     val context = LocalContext.current
     val openTopic = LocalOpenTopic.current
+    val openCategory = LocalOpenCategory.current
     val openUrl = LocalOpenExternalUrl.current
-    return remember(context, openTopic, openUrl) {
+    return remember(context, openTopic, openCategory, openUrl) {
         { picture ->
             picture.linkUrl?.let { link ->
                 val topic = parseInternalTopicUrl(link)
+                val category = parseInternalCategoryUrl(link)
                 if (topic != null && openTopic != null) {
                     openTopic(topic.topicId, "话题 #${topic.topicId}", topic.postNumber)
+                } else if (category != null && openCategory != null) {
+                    openCategory(category.categoryId, category.slug, picture.description.takeIf { it.isNotBlank() && it != "帖子图片" })
                 } else if (shouldOpenInAppBrowser(link)) {
                     openUrl(normalizeInAppTargetUrl(link) ?: link)
                 } else {
@@ -8155,6 +8180,8 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
     val context = LocalContext.current
     val openTopic = LocalOpenTopic.current
     val updatedOpenTopic by rememberUpdatedState(openTopic)
+    val openCategory = LocalOpenCategory.current
+    val updatedOpenCategory by rememberUpdatedState(openCategory)
     val openPicture = LocalOpenPicture.current
     val updatedOpenPicture by rememberUpdatedState(openPicture)
     val openExternal = LocalOpenExternalUrl.current
@@ -8162,11 +8189,71 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
     val scope = rememberCoroutineScope()
     val resetKey = LocalSelectionResetKey.current
     val annotated = remember(runs, colors, context, openExternal) {
+        fun buildLinkAnnotation(link: String, rawLabel: String, isAttachment: Boolean): LinkAnnotation.Url = LinkAnnotation.Url(
+            link, TextLinkStyles(style = SpanStyle(color = colors.accent)),
+            linkInteractionListener = {
+                if (isAttachment) {
+                    AttachmentDownloadManager.enqueue(
+                        context = context,
+                        url = link,
+                        suggestedName = rawLabel,
+                    )
+                } else {
+                    val internalTarget = parseInternalTopicUrl(link)
+                    val categoryTarget = parseInternalCategoryUrl(link)
+                    val opener = updatedOpenTopic
+                    val categoryOpener = updatedOpenCategory
+                    val pictureOpener = updatedOpenPicture
+                    if (internalTarget != null && opener != null) {
+                        val titleHint = if (rawLabel.isNotBlank() &&
+                            !rawLabel.startsWith("http://", ignoreCase = true) &&
+                            !rawLabel.startsWith("https://", ignoreCase = true)
+                        ) {
+                            rawLabel
+                        } else {
+                            "话题 #${internalTarget.topicId}"
+                        }
+                        opener(internalTarget.topicId, titleHint, internalTarget.postNumber)
+                    } else if (categoryTarget != null && categoryOpener != null) {
+                        val nameHint = rawLabel.takeIf {
+                            it.isNotBlank() &&
+                                !it.startsWith("http://", ignoreCase = true) &&
+                                !it.startsWith("https://", ignoreCase = true)
+                        }
+                        categoryOpener(categoryTarget.categoryId, categoryTarget.slug, nameHint)
+                    } else if (pictureOpener != null && isImageLinkUrl(link)) {
+                        pictureOpener(
+                            listOf(ImageViewerItem(url = link, previewUrl = link, description = rawLabel)),
+                            0,
+                        )
+                    } else {
+                        val uri = runCatching { android.net.Uri.parse(link) }.getOrNull()
+                        val host = uri?.host?.lowercase()?.trimEnd('.').orEmpty()
+                        if (shouldOpenInAppBrowser(link)) {
+                            updatedOpenExternal(normalizeInAppTargetUrl(link) ?: link)
+                        } else if (host.isNotBlank() && !isTrustedForumHost(host)) {
+                            openExternal(context, link)
+                        } else {
+                            updatedOpenExternal(link)
+                        }
+                    }
+                }
+            },
+        )
+
         buildAnnotatedString {
             runs.forEach { run ->
                 val emoji = run.emojiUrl
                 if (emoji != null) {
-                    appendInlineContent(emoji, run.text.ifBlank { "表情" })
+                    val link = run.href
+                    val alt = run.text.ifBlank { "表情" }
+                    if (link != null) {
+                        withLink(buildLinkAnnotation(link, run.text.trim(), run.isAttachment)) {
+                            appendInlineContent(emoji, alt)
+                        }
+                    } else {
+                        appendInlineContent(emoji, alt)
+                    }
                     return@forEach
                 }
                 withStyle(SpanStyle(
@@ -8176,62 +8263,48 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
                     background = if (run.code) colors.fieldBackground else Color.Unspecified,
                 )) {
                     val link = run.href
-                    if (link == null) append(run.text) else withLink(LinkAnnotation.Url(
-                        link, TextLinkStyles(style = SpanStyle(color = colors.accent)),
-                        linkInteractionListener = {
-                            if (run.isAttachment) {
-                                AttachmentDownloadManager.enqueue(
-                                    context = context,
-                                    url = link,
-                                    suggestedName = run.text.trim(),
-                                )
-                            } else {
-                                val internalTarget = parseInternalTopicUrl(link)
-                                val opener = updatedOpenTopic
-                                val pictureOpener = updatedOpenPicture
-                                if (internalTarget != null && opener != null) {
-                                    val rawLabel = run.text.trim()
-                                    val titleHint = if (rawLabel.isNotBlank() &&
-                                        !rawLabel.startsWith("http://", ignoreCase = true) &&
-                                        !rawLabel.startsWith("https://", ignoreCase = true)
-                                    ) {
-                                        rawLabel
-                                    } else {
-                                        "话题 #${internalTarget.topicId}"
-                                    }
-                                    opener(internalTarget.topicId, titleHint, internalTarget.postNumber)
-                                } else if (pictureOpener != null && isImageLinkUrl(link)) {
-                                    pictureOpener(
-                                        listOf(ImageViewerItem(url = link, previewUrl = link, description = run.text.trim())),
-                                        0,
-                                    )
-                                } else {
-                                    val uri = runCatching { android.net.Uri.parse(link) }.getOrNull()
-                                    val host = uri?.host?.lowercase()?.trimEnd('.').orEmpty()
-                                    if (shouldOpenInAppBrowser(link)) {
-                                        updatedOpenExternal(normalizeInAppTargetUrl(link) ?: link)
-                                    } else if (host.isNotBlank() && !isTrustedForumHost(host)) {
-                                        openExternal(context, link)
-                                    } else {
-                                        updatedOpenExternal(link)
-                                    }
-                                }
-                            }
-                        },
-                    )) { append(run.text) }
+                    if (link == null) append(run.text) else withLink(buildLinkAnnotation(link, run.text.trim(), run.isAttachment)) {
+                        append(run.text)
+                    }
                 }
             }
         }
     }
-    val inline = runs.mapNotNull { it.emojiUrl }.distinct().associateWith { url ->
-        val size = when {
-            compact -> 14.sp
-            subReply -> 16.5.sp
-            else -> 18.5.sp
-        }
-        InlineTextContent(Placeholder(size, size, PlaceholderVerticalAlign.TextCenter)) {
-            AsyncImage(url, "表情", modifier = Modifier.fillMaxSize())
-        }
+    val inline = remember(runs, compact, subReply, context) {
+        runs.filter { it.emojiUrl != null }
+            .distinctBy { it.emojiUrl!! }
+            .associate { run ->
+                val key = run.emojiUrl!!
+                val size = when {
+                    run.inlineSvg != null -> when {
+                        compact -> 13.sp
+                        subReply -> 14.5.sp
+                        else -> 15.5.sp
+                    }
+                    compact -> 14.sp
+                    subReply -> 16.5.sp
+                    else -> 18.5.sp
+                }
+                val svgBytes = run.inlineSvg?.toByteArray(StandardCharsets.UTF_8)
+                key to InlineTextContent(Placeholder(size, size, PlaceholderVerticalAlign.TextCenter)) { alt ->
+                    val model: Any = if (svgBytes != null) {
+                        remember(key, svgBytes) {
+                            ImageRequest.Builder(context)
+                                .data(svgBytes)
+                                .decoderFactory(SvgDecoder.Factory())
+                                .build()
+                        }
+                    } else {
+                        key
+                    }
+                    AsyncImage(
+                        model = model,
+                        contentDescription = run.text.ifBlank { alt },
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
     }
     key(resetKey) {
         when {

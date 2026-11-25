@@ -1098,6 +1098,24 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                         viewModel.flagBoost(route.topicId, postId, boostId, reasonId, message)
                                     },
                                     onOpenUser = viewModel::openUserCard,
+                                    onOpenUserProfile = { username -> stack.push(Route.UserProfile(username)) },
+                                    onOpenCategory = { categoryId, slug, nameHint ->
+                                        val allCategories = org.linuxdo.android.data.flattenCategories(categories.items)
+                                        val matched = categoryId?.let { id -> allCategories.firstOrNull { it.id == id } }
+                                            ?: slug.takeIf { it.isNotBlank() }?.let { s ->
+                                                allCategories.firstOrNull { it.slug.equals(s, ignoreCase = true) }
+                                            }
+                                        val targetId = matched?.id ?: categoryId
+                                        if (targetId != null) {
+                                            val targetSlug = matched?.slug?.ifBlank { slug } ?: slug
+                                            val targetName = matched?.name?.ifBlank { nameHint ?: targetSlug }
+                                                ?: nameHint?.takeIf { it.isNotBlank() }
+                                                ?: targetSlug.ifBlank { "分类 #$targetId" }
+                                            stack.push(Route.CategoryTopics(targetId, targetSlug, targetName))
+                                        } else {
+                                            stack.push(Route.CategoryList)
+                                        }
+                                    },
                                     onRefreshPost = { viewModel.refreshPost(route.topicId, it) },
                                     onSolution = { viewModel.setSolution(route.topicId, it) },
                                     composer = composer,
