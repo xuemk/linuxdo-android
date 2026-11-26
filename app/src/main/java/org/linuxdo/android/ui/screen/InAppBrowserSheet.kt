@@ -151,9 +151,28 @@ import org.linuxdo.android.net.NeedsInteractiveVerification
 import org.linuxdo.android.net.gecko.GeckoManager
 import org.linuxdo.android.ui.design.IosTheme
 import org.linuxdo.android.ui.design.FullscreenDialog
+import android.Manifest
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.WebRequestError
+import org.mozilla.geckoview.WebResponse
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal const val IN_APP_BOOTSTRAP_PATH = "/robots.txt"
@@ -1546,7 +1565,10 @@ object MiniAppSessionPool {
         val container = (appContext as? App)?.container
         val sessionStore = container?.sessionStore
         val browserSession = container?.browser
-        val accountId = sessionStore?.currentUserId() ?: 0L
+        fun resolveAccountId(): Long =
+            (sessionStore?.currentUserId() ?: 0L).takeIf { it > 0L }
+                ?: runCatching { container?.accountManager?.activeUserId() ?: 0L }.getOrDefault(0L)
+        val accountId = resolveAccountId()
         val accountGeneration = sessionStore?.sessionGeneration ?: 0L
         val webApp = ProfileWebApp.fromUrl(url)
         val isolatedContextId = isolatedH5ContextId(url, accountId)
@@ -1559,7 +1581,7 @@ object MiniAppSessionPool {
         }
 
         fun isCurrentHolder(): Boolean = activeHolder === holder &&
-            (sessionStore?.currentUserId() ?: 0L) == holder.accountId &&
+            resolveAccountId() == holder.accountId &&
             (sessionStore?.sessionGeneration ?: 0L) == holder.accountGeneration
 
         fun syncClearanceBack(pageUrl: String) {
@@ -1606,14 +1628,21 @@ object MiniAppSessionPool {
             }
         }
 
+        fun isSameContainerHost(urlA: String?, urlB: String?): Boolean {
+            val hostA = urlA?.toHttpUrlOrNull()?.host ?: return false
+            val hostB = urlB?.toHttpUrlOrNull()?.host ?: return false
+            if (hostA == hostB) return true
+            val mailHosts = setOf("webmail.linux.do", "mail.linux.do")
+            return hostA in mailHosts && hostB in mailHosts
+        }
+
         fun applyDocumentState(state: JSONObject, bindDocument: Boolean = false) {
             if (!isCurrentHolder()) return
             if (holder.challengeHaltMessage != null && holder.documentUrl.startsWith("about:")) return
             val documentUrl = state.optString("url")
             val documentId = state.optString("documentId").takeIf { it.isNotBlank() } ?: return
             val canAutoBind = holder.documentId == null && documentUrl.isNotBlank() &&
-                (holder.documentUrl.isBlank() ||
-                    documentUrl.toHttpUrlOrNull()?.host == holder.documentUrl.toHttpUrlOrNull()?.host)
+                (holder.documentUrl.isBlank() || isSameContainerHost(documentUrl, holder.documentUrl))
             if (bindDocument || canAutoBind) {
                 if (documentUrl.isNotBlank() && holder.documentUrl != documentUrl) {
                     holder.documentUrl = documentUrl
@@ -1623,7 +1652,7 @@ object MiniAppSessionPool {
             }
             if (holder.documentId != documentId) return
             if (documentUrl.isNotBlank() && documentUrl != holder.documentUrl) {
-                if (documentUrl.toHttpUrlOrNull()?.host == holder.documentUrl.toHttpUrlOrNull()?.host) {
+                if (isSameContainerHost(documentUrl, holder.documentUrl)) {
                     holder.documentUrl = documentUrl
                     if (!isBootstrapLocation(documentUrl)) holder.currentUrl = documentUrl
                 } else {
@@ -1660,8 +1689,9 @@ object MiniAppSessionPool {
             if (phase == "error" || phase == "unavailable") {
                 holder.mainFrameError = state.optString("detail").ifBlank { "小程序暂时无法启动，请稍后重试" }
             }
+            val documentHost = documentUrl.toHttpUrlOrNull()?.host
             if (webApp == ProfileWebApp.Mail && holder.contentReady &&
-                documentUrl.toHttpUrlOrNull()?.host == "webmail.linux.do") {
+                (documentHost == "webmail.linux.do" || documentHost == "mail.linux.do")) {
                 if (state.optBoolean("webmailLogout")) {
                     holder.webmailManualLogout = true
                     holder.webmailAutoLoginAttempted = true
@@ -1683,12 +1713,24 @@ object MiniAppSessionPool {
                                 val creds = withContext(Dispatchers.IO) {
                                     runCatching { container?.accountManager?.nativeMailCredentials(holder.accountId) }.getOrNull()
                                 }
-                                if (creds != null && creds.address.isNotBlank() && creds.password.isNotBlank() &&
-                                    isCurrentHolder() && holder.documentId == documentId && !holder.webmailManualLogout) {
+                                if (creds == null || creds.address.isBlank() || creds.password.isBlank()) {
+                                    if (isCurrentHolder() && holder.documentId == documentId) {
+                                        holder.lastWebmailFillDocId = documentId
+                                        org.linuxdo.android.net.NetDiagnostics.log(
+                                            "专属邮箱检测到登录页，但本地尚无已保存凭据 (uid=${holder.accountId})",
+                                        )
+                                    }
+                                } else if (isCurrentHolder() && holder.documentId == documentId && !holder.webmailManualLogout) {
                                     val autoSubmit = !holder.webmailAutoLoginAttempted && !hasLoginError
-                                    val res = runCatching {
+                                    val fillAttempt = runCatching {
                                         holder.bridge?.fillWebmailLogin(creds.address, creds.password, autoSubmit)
-                                    }.getOrNull()
+                                    }
+                                    fillAttempt.onFailure {
+                                        org.linuxdo.android.net.NetDiagnostics.log(
+                                            "专属邮箱自动填充调用失败: ${it.message?.take(80) ?: it.javaClass.simpleName}",
+                                        )
+                                    }
+                                    val res = fillAttempt.getOrNull()
                                     if (res?.filled == true) {
                                         holder.lastWebmailFillDocId = documentId
                                     }
@@ -1834,12 +1876,15 @@ object MiniAppSessionPool {
                 } else if (targetKey != null && target.getQueryParameter("embed_mode") != "true") {
                     holder.session.loadUri(miniAppLaunchUrl(targetUri))
                     true
-                } else if (scheme !in setOf("http", "https")) {
+                } else if (scheme !in setOf("http", "https", "blob", "data", "about")) {
                     openExternal(appContext, targetUri)
                     true
                 } else {
                     false
                 }
+            },
+            onExternalResponse = { response ->
+                saveExternalResponse(appContext, response)
             },
             returnErrorPageHtml = false,
             onContentPainted = { paintedUrl ->
@@ -1901,6 +1946,7 @@ object MiniAppSessionPool {
                                 val targetAccountId = holder.accountId
                                 holder.webmailManualLogout = false
                                 holder.webmailAutoLoginAttempted = true
+                                holder.lastWebmailFillDocId = null
                                 poolScope.launch(Dispatchers.IO) {
                                     runCatching {
                                         container?.accountManager?.saveNativeMailCredentials(
@@ -1908,6 +1954,10 @@ object MiniAppSessionPool {
                                             NativeMailCredentials(address, address, password),
                                         )
                                         org.linuxdo.android.net.NetDiagnostics.log("专属邮箱已保存登录凭据到本地安全存储")
+                                    }.onFailure {
+                                        org.linuxdo.android.net.NetDiagnostics.log(
+                                            "专属邮箱保存凭据失败: ${it.javaClass.simpleName}",
+                                        )
                                     }
                                 }
                             }
@@ -1934,6 +1984,403 @@ object MiniAppSessionPool {
             }
         }
         return holder
+    }
+
+    private val GALLERY_IMAGE_EXTENSIONS = setOf(
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif",
+    )
+
+    private val IMAGE_MIME_EXTENSION_MAP = mapOf(
+        "image/jpeg" to "jpg",
+        "image/jpg" to "jpg",
+        "image/png" to "png",
+        "image/webp" to "webp",
+        "image/gif" to "gif",
+        "image/bmp" to "bmp",
+        "image/x-ms-bmp" to "bmp",
+        "image/avif" to "avif",
+        "image/heic" to "heic",
+        "image/heif" to "heif",
+    )
+
+    private val EXTENSION_IMAGE_MIME_MAP = mapOf(
+        "jpg" to "image/jpeg",
+        "jpeg" to "image/jpeg",
+        "png" to "image/png",
+        "webp" to "image/webp",
+        "gif" to "image/gif",
+        "bmp" to "image/bmp",
+        "avif" to "image/avif",
+        "heic" to "image/heic",
+        "heif" to "image/heif",
+    )
+
+    private fun saveExternalResponse(appContext: Context, response: WebResponse) {
+        val statusCode = response.statusCode
+        val respUri = response.uri.orEmpty()
+        val rawBody = response.body
+        val diagUrl = GeckoManager.diagnosticUrl(respUri)
+
+        // GeckoView 对 blob:/data: 等非 HTTP 下载通道通常返回 statusCode=0，仅拦截 >= 400 的服务端错误。
+        if (statusCode >= 400) {
+            runCatching { rawBody?.close() }
+            org.linuxdo.android.net.NetDiagnostics.log("H5 容器下载响应失败 status=$statusCode $diagUrl")
+            poolScope.launch(Dispatchers.Main) {
+                Toast.makeText(appContext, "保存失败 (HTTP $statusCode)", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val headerType = response.headers.entries
+            .firstOrNull { it.key.equals("content-type", ignoreCase = true) }?.value
+        val headerDisp = response.headers.entries
+            .firstOrNull { it.key.equals("content-disposition", ignoreCase = true) }?.value
+        runCatching { response.setReadTimeoutMillis(30_000L) }
+
+        poolScope.launch(Dispatchers.IO) {
+            try {
+                val dataUriMime = extractDataUriMime(respUri)
+                val sourceStream = rawBody ?: decodeDataUriBytes(respUri)?.let(::ByteArrayInputStream)
+                if (sourceStream == null) {
+                    org.linuxdo.android.net.NetDiagnostics.log("H5 容器下载内容为空 status=$statusCode $diagUrl")
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(appContext, "保存失败：响应内容为空", Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
+                }
+
+                val buffered = BufferedInputStream(sourceStream, 32 * 1024)
+                val toastMessage = buffered.use { input ->
+                    saveBufferedResponse(
+                        appContext = appContext,
+                        input = input,
+                        respUri = respUri,
+                        diagUrl = diagUrl,
+                        headerType = headerType,
+                        headerDisp = headerDisp,
+                        dataUriMime = dataUriMime,
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(appContext, toastMessage, Toast.LENGTH_SHORT).show()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                org.linuxdo.android.net.NetDiagnostics.log(
+                    "H5 容器保存文件失败 $diagUrl: ${err.javaClass.simpleName}: ${err.message}",
+                )
+                withContext(Dispatchers.Main) {
+                    val reason = err.message?.take(40)?.ifBlank { null } ?: "请稍后重试"
+                    Toast.makeText(appContext, "保存失败：$reason", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                runCatching { rawBody?.close() }
+            }
+        }
+    }
+
+    private fun extractDataUriMime(dataUri: String): String? {
+        if (!dataUri.startsWith("data:", ignoreCase = true)) return null
+        val commaIndex = dataUri.indexOf(',')
+        if (commaIndex <= 5) return null
+        val firstToken = dataUri.substring(5, commaIndex)
+            .substringBefore(';')
+            .trim()
+            .lowercase()
+        return firstToken.takeIf { '/' in it && it != "application/octet-stream" }
+    }
+
+    private fun decodeDataUriBytes(dataUri: String): ByteArray? {
+        if (!dataUri.startsWith("data:", ignoreCase = true)) return null
+        val commaIndex = dataUri.indexOf(',')
+        if (commaIndex < 5) return null
+        val meta = dataUri.substring(5, commaIndex)
+        val payload = dataUri.substring(commaIndex + 1)
+        val isBase64 = meta.split(';').any { it.trim().equals("base64", ignoreCase = true) }
+        return if (isBase64) {
+            val normalized = (if ('%' in payload) Uri.decode(payload) else payload)
+                .filterNot(Char::isWhitespace)
+            if (normalized.isEmpty()) return null
+            runCatching { Base64.decode(normalized, Base64.DEFAULT) }
+                .getOrElse { Base64.decode(normalized, Base64.URL_SAFE) }
+        } else {
+            Uri.decode(payload).toByteArray(Charsets.UTF_8).takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun sniffStrongImageMime(input: BufferedInputStream): String? {
+        input.mark(16)
+        val header = ByteArray(16)
+        var total = 0
+        return try {
+            while (total < header.size) {
+                val read = input.read(header, total, header.size - total)
+                if (read < 0) break
+                if (read == 0) continue
+                total += read
+            }
+            when {
+                total >= 8 &&
+                    header[0] == 0x89.toByte() && header[1] == 0x50.toByte() &&
+                    header[2] == 0x4E.toByte() && header[3] == 0x47.toByte() &&
+                    header[4] == 0x0D.toByte() && header[5] == 0x0A.toByte() &&
+                    header[6] == 0x1A.toByte() && header[7] == 0x0A.toByte() -> "image/png"
+                total >= 3 &&
+                    header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() &&
+                    header[2] == 0xFF.toByte() -> "image/jpeg"
+                total >= 6 &&
+                    header[0] == 'G'.code.toByte() && header[1] == 'I'.code.toByte() &&
+                    header[2] == 'F'.code.toByte() && header[3] == '8'.code.toByte() &&
+                    (header[4] == '7'.code.toByte() || header[4] == '9'.code.toByte()) &&
+                    header[5] == 'a'.code.toByte() -> "image/gif"
+                total >= 12 &&
+                    header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+                    header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
+                    header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() &&
+                    header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte() -> "image/webp"
+                else -> null
+            }
+        } finally {
+            input.reset()
+        }
+    }
+
+    private fun extractBaseFileName(disposition: String?, respUri: String): String {
+        val fromDisposition = disposition?.let { header ->
+            val utf8Match = Regex("""filename\*\s*=\s*(?:utf-8|UTF-8)?'[^']*'([^;\r\n]+)""", RegexOption.IGNORE_CASE).find(header)
+            val quotedMatch = Regex("""filename\s*=\s*"([^"\r\n]+)"""", RegexOption.IGNORE_CASE).find(header)
+            val plainMatch = Regex("""filename\s*=\s*([^;\r\n]+)""", RegexOption.IGNORE_CASE).find(header)
+            val rawUtf8 = utf8Match?.groupValues?.getOrNull(1)?.trim()?.trim('"', '\'')
+            val rawStd = (quotedMatch?.groupValues?.getOrNull(1) ?: plainMatch?.groupValues?.getOrNull(1))
+                ?.trim()?.trim('"', '\'')
+            when {
+                !rawUtf8.isNullOrBlank() -> runCatching { Uri.decode(rawUtf8) }.getOrDefault(rawUtf8)
+                !rawStd.isNullOrBlank() -> rawStd
+                else -> null
+            }
+        }?.takeIf { it.isNotBlank() }
+
+        val fromHttpUri = if (respUri.startsWith("http://", ignoreCase = true) ||
+            respUri.startsWith("https://", ignoreCase = true)
+        ) {
+            runCatching { Uri.parse(respUri).lastPathSegment?.trim() }.getOrNull()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+        val rawCandidate = fromDisposition ?: fromHttpUri ?: "linuxdo_${System.currentTimeMillis()}"
+        val sanitized = rawCandidate
+            .replace(Regex("""[\\/:*?"<>|\r\n\u0000-\u001F]"""), "_")
+            .trim()
+            .trimStart('.')
+            .trimEnd('.', ' ')
+        val safeName = if (sanitized.isBlank() || sanitized == "." || sanitized == "..") {
+            "linuxdo_${System.currentTimeMillis()}"
+        } else {
+            sanitized
+        }
+        if (safeName.length <= 120) return safeName
+        val dot = safeName.lastIndexOf('.')
+        return if (dot in 1 until safeName.length - 1 && safeName.length - dot <= 16) {
+            val ext = safeName.substring(dot)
+            val stemMax = (120 - ext.length).coerceAtLeast(16)
+            safeName.take(stemMax) + ext
+        } else {
+            safeName.take(120)
+        }
+    }
+
+    private suspend fun saveBufferedResponse(
+        appContext: Context,
+        input: BufferedInputStream,
+        respUri: String,
+        diagUrl: String,
+        headerType: String?,
+        headerDisp: String?,
+        dataUriMime: String?,
+    ): String {
+        val cleanedHeaderMime = headerType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+        val preliminaryMime = cleanedHeaderMime ?: dataUriMime
+        val baseName = extractBaseFileName(headerDisp, respUri)
+        val rawExt = baseName.substringAfterLast('.', "").lowercase()
+            .takeIf { '.' in baseName && it.isNotBlank() }
+        val extMime = rawExt?.let {
+            EXTENSION_IMAGE_MIME_MAP[it] ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(it)
+        }?.lowercase()?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+        val sniffedMime = if (preliminaryMime == null && extMime == null) {
+            sniffStrongImageMime(input)
+        } else {
+            null
+        }
+        val initialMime = preliminaryMime ?: extMime ?: sniffedMime
+        val fileName = if (rawExt != null) {
+            baseName
+        } else {
+            val inferredExt = initialMime?.let { mime ->
+                IMAGE_MIME_EXTENSION_MAP[mime] ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+            }?.takeIf { it.isNotBlank() } ?: "bin"
+            "$baseName.$inferredExt"
+        }
+        val finalExt = fileName.substringAfterLast('.', "").lowercase()
+        val isGalleryImage = (initialMime?.startsWith("image/") == true && initialMime != "image/svg+xml") ||
+            finalExt in GALLERY_IMAGE_EXTENSIONS
+        val rawResolvedMime = initialMime
+            ?: EXTENSION_IMAGE_MIME_MAP[finalExt]
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(finalExt)
+            ?: "application/octet-stream"
+        val resolvedMime = if (isGalleryImage && (!rawResolvedMime.startsWith("image/") || rawResolvedMime == "image/svg+xml")) {
+            EXTENSION_IMAGE_MIME_MAP[finalExt] ?: "image/png"
+        } else {
+            rawResolvedMime
+        }
+
+        val (savedLocation, copiedBytes) = writeStreamToDeviceStorage(
+            appContext = appContext,
+            input = input,
+            fileName = fileName,
+            resolvedMime = resolvedMime,
+            isGalleryImage = isGalleryImage,
+        )
+        org.linuxdo.android.net.NetDiagnostics.log(
+            "H5 容器已保存文件 file=$fileName mime=$resolvedMime bytes=$copiedBytes dest=$savedLocation src=$diagUrl",
+        )
+        return when {
+            savedLocation == "app" -> "已保存到应用目录：$fileName"
+            isGalleryImage -> "已保存图片到相册"
+            else -> "已保存到下载目录"
+        }
+    }
+
+    private suspend fun writeStreamToDeviceStorage(
+        appContext: Context,
+        input: InputStream,
+        fileName: String,
+        resolvedMime: String,
+        isGalleryImage: Boolean,
+    ): Pair<String, Long> {
+        val baseDirName = if (isGalleryImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = if (isGalleryImage) {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDirName/LinuxDo")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = appContext.contentResolver
+            val itemUri = resolver.insert(collection, values)
+                ?: throw IOException("无法创建系统媒体记录")
+            val copied = try {
+                val out = resolver.openOutputStream(itemUri)
+                    ?: throw IOException("无法写入目标文件")
+                val written = out.use { output -> copyStreamChecked(input, output) }
+                if (written <= 0L) throw IOException("文件内容为空")
+                resolver.update(
+                    itemUri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+                written
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(itemUri, null, null) }
+                throw t
+            }
+            return (if (isGalleryImage) "gallery" else "downloads") to copied
+        }
+
+        val hasLegacyWritePerm = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasLegacyWritePerm) {
+            @Suppress("DEPRECATION")
+            val publicDir = File(Environment.getExternalStoragePublicDirectory(baseDirName), "LinuxDo")
+            val written = runCatching {
+                val (outFile, copied) = writeStreamToDirectory(input, publicDir, fileName)
+                MediaScannerConnection.scanFile(
+                    appContext,
+                    arrayOf(outFile.absolutePath),
+                    arrayOf(resolvedMime),
+                    null,
+                )
+                copied
+            }
+            if (written.isSuccess) {
+                return (if (isGalleryImage) "gallery" else "downloads") to written.getOrThrow()
+            }
+            val err = written.exceptionOrNull()!!
+            if (err !is SecurityException) throw err
+        }
+
+        val fallbackDir = appContext.getExternalFilesDir(baseDirName) ?: appContext.filesDir
+        val (_, copied) = writeStreamToDirectory(input, fallbackDir, fileName)
+        return "app" to copied
+    }
+
+    private suspend fun writeStreamToDirectory(
+        input: InputStream,
+        targetDir: File,
+        fileName: String,
+    ): Pair<File, Long> {
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            throw IOException("无法创建保存目录")
+        }
+        val outFile = createUniqueFile(targetDir, fileName)
+        val partFile = File(targetDir, "${outFile.name}.part.${System.nanoTime()}")
+        val copied = try {
+            val written = partFile.outputStream().use { output -> copyStreamChecked(input, output) }
+            if (written <= 0L) throw IOException("文件内容为空")
+            written
+        } catch (t: Throwable) {
+            runCatching { partFile.delete() }
+            throw t
+        }
+        if (!partFile.renameTo(outFile)) {
+            try {
+                partFile.copyTo(outFile, overwrite = true)
+            } finally {
+                runCatching { partFile.delete() }
+            }
+        }
+        return outFile to copied
+    }
+
+    private fun createUniqueFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        for (index in 1..999) {
+            candidate = File(dir, "$stem ($index)$ext")
+            if (!candidate.exists()) return candidate
+        }
+        return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
+    }
+
+    private suspend fun copyStreamChecked(input: InputStream, output: OutputStream): Long {
+        val buffer = ByteArray(32 * 1024)
+        var copied = 0L
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            output.write(buffer, 0, read)
+            copied += read
+        }
+        output.flush()
+        return copied
     }
 }
 
