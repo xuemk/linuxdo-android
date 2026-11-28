@@ -239,7 +239,7 @@
   function isWebmailLogoutTarget(target) {
     const el = target?.closest?.('a, button, input[type="button"], input[type="submit"], [role="button"], [role="menuitem"]');
     if (!el) return false;
-    const sig = [
+    const attrSig = [
       el.getAttribute?.("href"),
       el.getAttribute?.("data-command"),
       el.getAttribute?.("onclick"),
@@ -247,10 +247,12 @@
       el.name,
       el.className,
       el.getAttribute?.("aria-label"),
-      el.value,
-      el.textContent,
+      el.getAttribute?.("title"),
     ].filter(Boolean).join(" ");
-    return /\blogout\b|\bsign[-_ ]?out\b|退出登录|注销/i.test(sig);
+    if (/\blogout\b|\bsign[-_ ]?out\b|退出登录|注销登录/i.test(attrSig)) return true;
+    const label = ((el.value || el.textContent || "") + "").replace(/\s+/g, " ").trim();
+    return label.length > 0 && label.length <= 20 &&
+      /^(?:log\s*out|sign\s*out|退出登录|退出邮箱|退出|注销登录|注销)$/i.test(label);
   }
 
   function isHiddenElement(el) {
@@ -477,11 +479,17 @@
       loader?.querySelector('.mini-app-frame-host, iframe[src*="/mini-app-api/"], iframe') ||
       document.querySelector('.mini-app-frame-host, iframe[src*="/mini-app-api/"], #main-outlet iframe')
     );
-    // 源站主文档容器已渲染时（如轻应用加载器、Discourse 主视图或邮箱界面），不再误判为全屏 CF 拦截页。
-    const hasOriginDom = !!loader || !!miniAppFrame || !!document.querySelector("#main-outlet, .d-header, meta[name='discourse_theme_id'], #layout, #rcmloginuser, #rcmloginsubmit, .buttonLogin");
+    const rawWebmailEls = isWebmailOrigin ? findWebmailLoginElements() : null;
+    // 源站主文档容器已渲染时（如轻应用加载器、Discourse 主视图或邮箱界面/Mailu SSO 登录表单），不再误判为全屏 CF 拦截页。
+    const hasWebmailDom = isWebmailOrigin && (
+      !!rawWebmailEls ||
+      !!document.querySelector("#submitWebmail, .main-sidebar, #layout, #messagelist, #mailboxlist, #rcmloginuser, #rcmloginsubmit, .RL-App, .buttonLogin, .Application, [data-view='mail']")
+    );
+    const hasOriginDom = !!loader || !!miniAppFrame || hasWebmailDom ||
+      !!document.querySelector("#main-outlet, .d-header, meta[name='discourse_theme_id'], #layout, #rcmloginuser, #rcmloginsubmit, .buttonLogin");
     const challengeTitle = /^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证|attention required)/i.test((document.title || "").trim());
     const challengeDom = !!document.querySelector(
-      '#challenge-running, #challenge-stage, form#challenge-form, #cf-wrapper, script[src*="/cdn-cgi/challenge-platform/"]'
+      '#challenge-running, #challenge-stage, form#challenge-form, #cf-wrapper, script[src*="/cdn-cgi/challenge-platform/"]:not([src*="/jsd/"])'
     ) || (!hasOriginDom && !!document.querySelector(".cf-turnstile"));
     const challenge = !hasOriginDom && (challengeDom || challengeTitle);
     const presentationRoot = loader || (
@@ -518,7 +526,7 @@
         document.readyState === "complete" && elapsedMs >= 30000 ? "unavailable" : "loading"
       ) :
       document.readyState === "loading" ? "loading" : "ready";
-    const webmailEls = !challenge && isWebmailOrigin ? findWebmailLoginElements() : null;
+    const webmailEls = !challenge ? rawWebmailEls : null;
     const webmailLogout = !challenge && isWebmailOrigin && isWebmailLogoutUrl();
     const webmailAuthenticated = !challenge && isWebmailOrigin && !webmailEls &&
       !isDedicatedWebmailLoginRoute(location) && !webmailLogout && document.readyState === "complete" &&

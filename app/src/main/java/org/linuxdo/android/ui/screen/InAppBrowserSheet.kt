@@ -1343,6 +1343,7 @@ object MiniAppSessionPool {
         var webmailManualLogout = false
         var lastWebmailFillDocId: String? = null
         var webmailFillingDocId: String? = null
+        var lastWebmailDiagSig: String = ""
         /** 安全验证页循环检测：同一容器在窗口内反复进入验证页且始终未通过时停止自动刷新。 */
         /** 窗口内每次进入验证页的时间（滑动窗口）。 */
         val challengeLoadTimes = ArrayDeque<Long>()
@@ -1399,6 +1400,12 @@ object MiniAppSessionPool {
         return current.key == normalizeMiniAppKey(url)
     }
 
+    internal fun resolveAccountId(context: Context): Long {
+        val container = (context.applicationContext as? App)?.container
+        return (container?.sessionStore?.currentUserId() ?: 0L).takeIf { it > 0L }
+            ?: runCatching { container?.accountManager?.activeUserId() ?: 0L }.getOrDefault(0L)
+    }
+
     fun acquireOrCreate(
         context: Context,
         url: String,
@@ -1411,8 +1418,9 @@ object MiniAppSessionPool {
         val targetKey = normalizeMiniAppKey(url)
         val existing = activeHolder
         val store = (appContext as? App)?.container?.sessionStore
-        if (existing != null && existing.key == targetKey && existing.accountId == store?.currentUserId() &&
-            existing.accountGeneration == store.sessionGeneration) {
+        if (existing != null && existing.key == targetKey &&
+            existing.accountId == resolveAccountId(appContext) &&
+            existing.accountGeneration == (store?.sessionGeneration ?: 0L)) {
             if (!initialTitle.isNullOrBlank() && existing.title == defaultMiniAppTitle(existing.entryUrl, null)) {
                 existing.title = initialTitle
             }
@@ -1565,10 +1573,7 @@ object MiniAppSessionPool {
         val container = (appContext as? App)?.container
         val sessionStore = container?.sessionStore
         val browserSession = container?.browser
-        fun resolveAccountId(): Long =
-            (sessionStore?.currentUserId() ?: 0L).takeIf { it > 0L }
-                ?: runCatching { container?.accountManager?.activeUserId() ?: 0L }.getOrDefault(0L)
-        val accountId = resolveAccountId()
+        val accountId = resolveAccountId(appContext)
         val accountGeneration = sessionStore?.sessionGeneration ?: 0L
         val webApp = ProfileWebApp.fromUrl(url)
         val isolatedContextId = isolatedH5ContextId(url, accountId)
@@ -1581,7 +1586,7 @@ object MiniAppSessionPool {
         }
 
         fun isCurrentHolder(): Boolean = activeHolder === holder &&
-            resolveAccountId() == holder.accountId &&
+            resolveAccountId(appContext) == holder.accountId &&
             (sessionStore?.sessionGeneration ?: 0L) == holder.accountGeneration
 
         fun syncClearanceBack(pageUrl: String) {
@@ -1690,6 +1695,21 @@ object MiniAppSessionPool {
                 holder.mainFrameError = state.optString("detail").ifBlank { "小程序暂时无法启动，请稍后重试" }
             }
             val documentHost = documentUrl.toHttpUrlOrNull()?.host
+            if (webApp == ProfileWebApp.Mail && !isBootstrapLocation(documentUrl)) {
+                val loginFlag = state.optBoolean("webmailLogin")
+                val authFlag = state.optBoolean("webmailAuthenticated")
+                val logoutFlag = state.optBoolean("webmailLogout")
+                val errFlag = state.optBoolean("webmailLoginError")
+                val diagSig = "$documentId|$phase|$contentReady|$loginFlag|$authFlag|$logoutFlag|$errFlag|${holder.webmailManualLogout}|${holder.webmailAutoLoginAttempted}|${holder.accountId}"
+                if (holder.lastWebmailDiagSig != diagSig) {
+                    holder.lastWebmailDiagSig = diagSig
+                    org.linuxdo.android.net.NetDiagnostics.log(
+                        "专属邮箱页面状态 phase=$phase ready=$contentReady login=$loginFlag err=$errFlag " +
+                            "auth=$authFlag logout=$logoutFlag manualLogout=${holder.webmailManualLogout} " +
+                            "autoAttempted=${holder.webmailAutoLoginAttempted} uid=${holder.accountId} host=${documentHost.orEmpty()}",
+                    )
+                }
+            }
             if (webApp == ProfileWebApp.Mail && holder.contentReady &&
                 (documentHost == "webmail.linux.do" || documentHost == "mail.linux.do")) {
                 if (state.optBoolean("webmailLogout")) {
@@ -2510,7 +2530,8 @@ fun InAppBrowserSheet(
             val store = (context.applicationContext as? App)?.container?.sessionStore
             if (MiniAppSessionPool.activeHolder === holder && holder.loadEpoch == epoch &&
                 holder.documentUrl == documentUrl && holder.mainFrameError == null &&
-                store?.currentUserId() == holder.accountId && store.sessionGeneration == holder.accountGeneration) {
+                MiniAppSessionPool.resolveAccountId(context) == holder.accountId &&
+                (store?.sessionGeneration ?: 0L) == holder.accountGeneration) {
                 // 普通网页的挑战可能没有主站脚本回报；显示页面供用户验证，内部准备页仍隐藏。
                 holder.revealTarget = true
             }
