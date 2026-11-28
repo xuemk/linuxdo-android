@@ -891,7 +891,7 @@ class TopicRepository(
         val position = postNumber?.takeIf { it > 1 }?.let { "/$it" }.orEmpty()
         val body = request("/t/$id$position.json?track_visit=${present && trackVisit}",
             burst = burst, present = present, retryAllowed = present)
-        return withContext(Dispatchers.Default) {
+        val detail = withContext(Dispatchers.Default) {
             json.decodeFromString<TopicDetail>(body).also { detail ->
                 detail.postStream.posts.forEach { post ->
                     AvatarCache.record(post.username, post.animatedAvatar)
@@ -920,6 +920,10 @@ class TopicRepository(
                 }
             }
         }
+        if (present && trackVisit && detail.id > 0L && detail.archetype != "private_message") {
+            scheduleTopicPageviewBeacon(detail.id)
+        }
+        return detail
     }
 
     private val prefetchingIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
@@ -1264,7 +1268,124 @@ class TopicRepository(
     /** 阅读同步触发的手工过盾完成后调用：下一次心跳优先走 WebView 网络栈（起飞缓冲由 [armPostVerificationRunway] 统一设置）。 */
     fun onManualVerificationCompleted() {
         preferWebViewTimings = true
+        pvCooldownUntilElapsed = 0L
+        pvFailureStreak = 0
         clearCachedCsrfToken()
+    }
+
+    /**
+     * Discourse v2026.12.0+ (PR #46794) 浏览统计信标 (`POST /srv/pv`)。
+     * 进帖请求成功后异步延迟投递，0ms 阻塞详情渲染；遇 403/429 仅局部退避，绝不触发主站全局冷却或判废 cf_clearance。
+     */
+    private fun scheduleTopicPageviewBeacon(topicId: Long) {
+        val store = sessionStore ?: return
+        val userId = store.currentUserId()
+        val generation = store.sessionGeneration
+        if (topicId <= 0L || userId <= 0L || store.sessionChanging) return
+        if (isRateLimitCoolingDown() || SystemClock.elapsedRealtime() < pvCooldownUntilElapsed) return
+
+        val utcDate = java.time.LocalDate.now(java.time.ZoneOffset.UTC).toString()
+        val dedupKey = "$userId:$utcDate:$topicId"
+        if (isTopicPageviewReported(dedupKey)) return
+        if (inFlightPvTopics.putIfAbsent(dedupKey, true) != null) return
+
+        pageviewBeaconScope.launch {
+            try {
+                delay(PV_INITIAL_DELAY_MS)
+                if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
+                    return@launch
+                }
+                if (isRateLimitCoolingDown() || isMainSiteGateBusy()) return@launch
+                if (SystemClock.elapsedRealtime() < pvCooldownUntilElapsed) return@launch
+                if (isTopicPageviewReported(dedupKey)) return@launch
+
+                val topicUrl = "${Config.BASE_URL}/t/topic/$topicId"
+                val payload = org.json.JSONObject()
+                    .put("session_id", obtainPvSessionId(userId, generation))
+                    .put("url", topicUrl)
+                    .put("referrer", "${Config.BASE_URL}/")
+                    .put("language", "zh-CN")
+                    .put("topic_id", topicId.toString())
+                    .put("navigation", true)
+                    .toString()
+
+                suspend fun sendBeaconSerialized(transport: Transport): TransportResult? = postGate.withLock {
+                    currentCoroutineContext().ensureActive()
+                    if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
+                        return@withLock null
+                    }
+                    if (isRateLimitCoolingDown() || isMainSiteGateBusy()) return@withLock null
+                    throttlePost(burst = true)
+                    currentCoroutineContext().ensureActive()
+                    if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
+                        return@withLock null
+                    }
+                    if (isRateLimitCoolingDown() || isMainSiteGateBusy()) return@withLock null
+                    try {
+                        transport.postBeacon(Transport.BEACON_PV_PATH, payload, topicUrl)
+                    } finally {
+                        markPostCompleted()
+                    }
+                }
+
+                val primaryTransport = transportProvider()
+                val fallbackTransport = fallbackTransportProvider?.invoke()
+                    ?.takeIf { it.name != primaryTransport.name }
+
+                var usedTransportName = primaryTransport.name
+                var result: TransportResult?
+                if (preferWebViewTimings && fallbackTransport != null && fallbackTransport.isReady()) {
+                    usedTransportName = fallbackTransport.name
+                    result = sendBeaconSerialized(fallbackTransport)
+                } else {
+                    result = sendBeaconSerialized(primaryTransport)
+                    if (result != null && result.status !in 200..299 &&
+                        (result.status == 403 || result.challenged) &&
+                        fallbackTransport != null && fallbackTransport.isReady()
+                    ) {
+                        val fallbackResult = sendBeaconSerialized(fallbackTransport)
+                        if (fallbackResult != null) {
+                            usedTransportName = fallbackTransport.name
+                            result = fallbackResult
+                        }
+                    }
+                }
+
+                if (result == null) return@launch
+                if (result.status in 200..299) {
+                    pvFailureStreak = 0
+                    pvCooldownUntilElapsed = 0L
+                    recordTopicPageviewReported(dedupKey)
+                    diagnostics.recordStatus(usedTransportName, result.status, Transport.BEACON_PV_PATH)
+                    diagnostics.log("话题浏览信标已上报($usedTransportName): 话题 $topicId -> HTTP ${result.status}")
+                } else if (result.status == 403 || result.status == 429 || result.challenged) {
+                    val nextStreak = (pvFailureStreak + 1).coerceAtMost(PV_BACKOFF_STEPS_MS.size)
+                    pvFailureStreak = nextStreak
+                    val backoffMs = PV_BACKOFF_STEPS_MS[nextStreak - 1]
+                    pvCooldownUntilElapsed = SystemClock.elapsedRealtime() + backoffMs
+                    diagnostics.recordStatus(usedTransportName, result.status, Transport.BEACON_PV_PATH)
+                    diagnostics.logThrottled(
+                        "pv-beacon-blocked",
+                        "[诊断] 话题浏览信标被拦截($usedTransportName): 话题 $topicId -> HTTP ${result.status} challenged=${result.challenged}，退避 ${backoffMs / 1_000L}s",
+                    )
+                } else {
+                    diagnostics.recordStatus(usedTransportName, result.status, Transport.BEACON_PV_PATH)
+                    diagnostics.logThrottled(
+                        "pv-beacon-error",
+                        "[诊断] 话题浏览信标异常($usedTransportName): 话题 $topicId -> HTTP ${result.status}",
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                diagnostics.logThrottled(
+                    "pv-beacon-ex",
+                    "[诊断] 话题浏览信标异常: ${error.javaClass.simpleName} ${error.message.orEmpty().take(60)}",
+                )
+            } finally {
+                inFlightPvTopics.remove(dedupKey)
+            }
+        }
     }
 
     suspend fun recordTopicTimings(
@@ -6007,6 +6128,11 @@ class TopicRepository(
 
         /** 阅读进度已上报楼层缓存的最大容量（话题数），超出时按 LRU 自动淘汰，避免内存膨胀。 */
         private const val MAX_REPORTED_TOPICS_CACHE = 200
+        private const val MAX_REPORTED_PV_CACHE = 500
+        private const val PV_INITIAL_DELAY_MS = 1_200L
+        private const val PV_SESSION_ID_LENGTH = 32
+        private const val PV_SESSION_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        private val PV_BACKOFF_STEPS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)
 
         // 3. Timings 阅读进度全进程共享上报跟踪与去重缓存（按 (userId, topicId) 隔离，LRU 淘汰）
         val inFlightTimingsTopics = ConcurrentHashMap<Long, Any>()
@@ -6014,6 +6140,48 @@ class TopicRepository(
         private val reportedPostsMap = object : LinkedHashMap<Pair<Long, Long>, MutableSet<Int>>(128, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Long, Long>, MutableSet<Int>>?): Boolean {
                 return size > MAX_REPORTED_TOPICS_CACHE
+            }
+        }
+
+        // 4. Discourse v2026.12.0+ /srv/pv 话题浏览信标异步投递、同日同用户去重缓存及局部退避状态
+        private val pageviewBeaconScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val inFlightPvTopics = ConcurrentHashMap<String, Boolean>()
+        private val reportedPvLock = Any()
+        private val reportedPvSet = object : LinkedHashMap<String, Boolean>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+                return size > MAX_REPORTED_PV_CACHE
+            }
+        }
+        private val pvSessionRandom = java.security.SecureRandom()
+        private val pvSessionLock = Any()
+        private var cachedPvSessionKey: Pair<Long, Long>? = null
+        private var cachedPvSessionId: String? = null
+        @Volatile private var pvCooldownUntilElapsed = 0L
+        @Volatile private var pvFailureStreak = 0
+
+        private fun obtainPvSessionId(userId: Long, generation: Long): String = synchronized(pvSessionLock) {
+            val key = userId to generation
+            val existing = cachedPvSessionId
+            if (cachedPvSessionKey == key && existing != null) {
+                return@synchronized existing
+            }
+            val generated = buildString(PV_SESSION_ID_LENGTH) {
+                repeat(PV_SESSION_ID_LENGTH) {
+                    append(PV_SESSION_ALPHABET[pvSessionRandom.nextInt(PV_SESSION_ALPHABET.length)])
+                }
+            }
+            cachedPvSessionKey = key
+            cachedPvSessionId = generated
+            generated
+        }
+
+        private fun isTopicPageviewReported(dedupKey: String): Boolean = synchronized(reportedPvLock) {
+            reportedPvSet.containsKey(dedupKey)
+        }
+
+        private fun recordTopicPageviewReported(dedupKey: String) {
+            synchronized(reportedPvLock) {
+                reportedPvSet[dedupKey] = true
             }
         }
 
@@ -6041,6 +6209,32 @@ class TopicRepository(
                 }
             }
             inFlightTimingsTopics.clear()
+            synchronized(reportedPvLock) {
+                if (userId == null) {
+                    reportedPvSet.clear()
+                } else {
+                    val prefix = "$userId:"
+                    reportedPvSet.keys.removeAll { it.startsWith(prefix) }
+                }
+            }
+            if (userId == null) {
+                inFlightPvTopics.clear()
+                pvCooldownUntilElapsed = 0L
+                pvFailureStreak = 0
+                synchronized(pvSessionLock) {
+                    cachedPvSessionKey = null
+                    cachedPvSessionId = null
+                }
+            } else {
+                val prefix = "$userId:"
+                inFlightPvTopics.keys.removeAll { it.startsWith(prefix) }
+                synchronized(pvSessionLock) {
+                    if (cachedPvSessionKey?.first == userId) {
+                        cachedPvSessionKey = null
+                        cachedPvSessionId = null
+                    }
+                }
+            }
         }
 
         /** 后台静默 GET 的全进程串行闸门与上一次完成时间。 */

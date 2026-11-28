@@ -52,6 +52,17 @@ interface Transport {
         present: Boolean = true,
     ): TransportResult
 
+    /**
+     * Discourse v2026.12.0+ (PR #46794) 话题浏览信标 (`POST /srv/pv`)。
+     * 对齐原生浏览器 `fetch("/srv/pv", { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" } })`：
+     * 不附带 `X-Requested-With`、`X-CSRF-Token`、`Discourse-Present`，也不触发静默重验或凭据判废。
+     */
+    suspend fun postBeacon(
+        path: String = BEACON_PV_PATH,
+        jsonBody: String,
+        refererUrl: String,
+    ): TransportResult = TransportResult(0, "当前通道不支持信标上报", false)
+
     /** 以 multipart/form-data 上传一个文件。 */
     suspend fun upload(
         path: String,
@@ -90,26 +101,8 @@ interface Transport {
     companion object {
         const val JSON_CONTENT_TYPE = "application/json; charset=utf-8"
         const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
-
-        private val TRACK_VIEW_TOPIC_PATH_REGEX =
-            Regex("""^/t/(\d+)(?:/\d+)?\.json\?(?:.*&)?track_visit=true(?:&.*)?$""")
-
-        /**
-         * Discourse 3.4+ (PR #27533) 将话题浏览统计(TopicViewItem/topic_views，即 connect 的浏览话题数)
-         * 收敛至 Middleware::RequestTracker，仅在携带 Discourse-Track-View 与 Discourse-Track-View-Topic-Id 时记账。
-         * 仅匹配前台(present=true)且显式标记 track_visit=true 的话题详情 GET 请求。
-         */
-        fun trackViewTopicId(path: String, present: Boolean, method: String = "GET"): Long? {
-            if (!present || !method.equals("GET", ignoreCase = true)) return null
-            val normalized = if (path.startsWith(Config.BASE_URL)) {
-                path.removePrefix(Config.BASE_URL)
-            } else {
-                path
-            }
-            val idStr = TRACK_VIEW_TOPIC_PATH_REGEX.matchEntire(normalized)?.groupValues?.getOrNull(1)
-                ?: return null
-            return idStr.toLongOrNull()?.takeIf { it > 0L }
-        }
+        const val BEACON_PV_PATH = "/srv/pv"
+        const val BEACON_JSON_CONTENT_TYPE = "application/json"
     }
 }
 

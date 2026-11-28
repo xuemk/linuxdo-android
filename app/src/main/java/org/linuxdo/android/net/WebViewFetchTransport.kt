@@ -21,6 +21,12 @@ class WebViewFetchTransport(
         present: Boolean,
     ): TransportResult = browser.fetchJson(path, csrf, method, body, contentType, present = present)
 
+    override suspend fun postBeacon(
+        path: String,
+        jsonBody: String,
+        refererUrl: String,
+    ): TransportResult = browser.fetchBeacon(path, jsonBody)
+
     override suspend fun get(path: String, present: Boolean): TransportResult {
         var result = browser.fetchJson(path, present = present)
         val requestHost = Uri.parse(path).host ?: Config.HOST

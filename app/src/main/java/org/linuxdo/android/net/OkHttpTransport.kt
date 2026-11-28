@@ -56,6 +56,30 @@ class OkHttpTransport(
         present: Boolean,
     ): TransportResult = execute(path, csrf, method, body, contentType, present = present)
 
+    override suspend fun postBeacon(
+        path: String,
+        jsonBody: String,
+        refererUrl: String,
+    ): TransportResult {
+        val expectedGeneration = withContext(Dispatchers.Main) {
+            store.syncFromWebView()
+            store.sessionGeneration
+        }
+        val targetUrl = if (path.startsWith("http://") || path.startsWith("https://")) path else Config.BASE_URL + path
+        val request = Request.Builder()
+            .url(targetUrl)
+            .header("Accept", "*/*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("Origin", Config.BASE_URL)
+            .header("Referer", refererUrl)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty")
+            .post(jsonBody.toRequestBody(Transport.BEACON_JSON_CONTENT_TYPE.toMediaType()))
+            .build()
+        return runRequest(request, expectedGeneration = expectedGeneration, isDisposableBeacon = true)
+    }
+
     override suspend fun revalidate(reason: String, failedClearanceFp: String, requestHost: String): Boolean {
         diagnostics.recordSilentRevalidation()
         return browser.clearChallenge("A: $reason", failedClearanceFp, requestHost)
@@ -134,10 +158,6 @@ class OkHttpTransport(
                     } else if (present) {
                         header("Discourse-Present", "true")
                     }
-                    Transport.trackViewTopicId(path, present = present, method = method)?.let { topicId ->
-                        header("Discourse-Track-View", "1")
-                        header("Discourse-Track-View-Topic-Id", topicId.toString())
-                    }
                 }
                 if (method != "GET") {
                     method(method, (body ?: "").toRequestBody(contentType.toMediaType()))
@@ -160,11 +180,12 @@ class OkHttpTransport(
         request: Request,
         isClearanceProbe: Boolean = false,
         expectedGeneration: Long? = null,
+        isDisposableBeacon: Boolean = false,
     ): TransportResult {
         // 在发起前取标签：失败时记的是这次请求实际走的代次，而不是之后被回收换上的新代次。
         val label = clientLabel
         return try {
-            sendRequest(request, isClearanceProbe, expectedGeneration)
+            sendRequest(request, isClearanceProbe, expectedGeneration, isDisposableBeacon)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: IOException) {
@@ -182,10 +203,15 @@ class OkHttpTransport(
         request: Request,
         isClearanceProbe: Boolean = false,
         expectedGeneration: Long? = null,
+        isDisposableBeacon: Boolean = false,
     ): TransportResult {
         val reqGeneration = expectedGeneration ?: store.sessionGeneration
         if (reqGeneration != store.sessionGeneration) throw CancellationException("会话已切换")
-        val activeTag = ActiveSessionRequest(reqGeneration, isClearanceProbe = isClearanceProbe)
+        val activeTag = ActiveSessionRequest(
+            reqGeneration,
+            isClearanceProbe = isClearanceProbe,
+            isDisposableBeacon = isDisposableBeacon,
+        )
         val result = suspendCancellableCoroutine<TransportResult> { continuation ->
             val requestClient = if (request.tag(NoRedirectRequest::class.java) != null) {
                 withoutSiteRedirects(client)

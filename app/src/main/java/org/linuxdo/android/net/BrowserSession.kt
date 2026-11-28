@@ -4415,22 +4415,45 @@ class BrowserSession(
             }
         }
         val id = UUID.randomUUID().toString()
+        val result = dispatchFetchScript(id, generation, buildFetchScript(id, path, csrf, method, body, contentType, present))
+        if (result == null || method != "GET" || result.status >= 400 || result.status == 0) {
+            diagnostics.log(
+                "[诊断] B $method $path -> ${result?.status ?: "超时"} challenged=${result?.challenged}" +
+                    " body=${result?.let { NetDiagnostics.bodyFeatures(it.body) } ?: "-"} hasCsrf=${!csrf.isNullOrBlank()}",
+            )
+        }
+        return result ?: TransportResult(0, "WebView fetch 超时", false)
+    }
+
+    /** 路径 B 可丢弃浏览信标（`POST /srv/pv`）：仅在当前页面已就绪时发出，绝不触发静默重验或携带 XHR/CSRF 头。 */
+    suspend fun fetchBeacon(path: String, jsonBody: String): TransportResult {
+        val generation = store.sessionGeneration
+        if (!isPageCleared()) {
+            return TransportResult(0, "WebView 前置检查未通过(页面未就绪)", false)
+        }
+        val id = UUID.randomUUID().toString()
+        val result = dispatchFetchScript(id, generation, buildBeaconFetchScript(id, path, jsonBody))
+        if (result == null || result.status >= 400 || result.status == 0) {
+            diagnostics.logThrottled(
+                "webview-beacon-$path",
+                "[诊断] B 信标 POST $path -> ${result?.status ?: "超时"} challenged=${result?.challenged}" +
+                    " body=${result?.let { NetDiagnostics.bodyFeatures(it.body) } ?: "-"}",
+            )
+        }
+        return result ?: TransportResult(0, "WebView fetch 超时", false)
+    }
+
+    private suspend fun dispatchFetchScript(id: String, generation: Long, script: String): TransportResult? {
         val deferred = CompletableDeferred<TransportResult>()
         pending[id] = deferred
         try {
             withContext(Dispatchers.Main) {
                 if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
-                webView().evaluateJavascript(buildFetchScript(id, path, csrf, method, body, contentType, present), null)
+                webView().evaluateJavascript(script, null)
             }
             val result = withTimeoutOrNull(Config.FETCH_TIMEOUT_MS) { deferred.await() }
             if (generation != store.sessionGeneration) throw CancellationException("会话已切换")
-            if (result == null || method != "GET" || result.status >= 400 || result.status == 0) {
-                diagnostics.log(
-                    "[诊断] B $method $path -> ${result?.status ?: "超时"} challenged=${result?.challenged}" +
-                        " body=${result?.let { NetDiagnostics.bodyFeatures(it.body) } ?: "-"} hasCsrf=${!csrf.isNullOrBlank()}",
-                )
-            }
-            return result ?: TransportResult(0, "WebView fetch 超时", false)
+            return result
         } finally {
             pending.remove(id)
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
@@ -4451,6 +4474,13 @@ class BrowserSession(
         webViewInstance?.clearCache(true)
     }
 
+    private fun resolveTargetUrl(path: String): String =
+        if (path.startsWith("http://") || path.startsWith("https://")) {
+            path
+        } else {
+            "${Config.BASE_URL}${if (path.startsWith("/")) "" else "/"}$path"
+        }
+
     private fun buildFetchScript(
         id: String,
         path: String,
@@ -4460,12 +4490,7 @@ class BrowserSession(
         contentType: String,
         present: Boolean = true,
     ): String {
-        val targetUrl = if (path.startsWith("http://") || path.startsWith("https://")) {
-            path
-        } else {
-            "${Config.BASE_URL}${if (path.startsWith("/")) "" else "/"}$path"
-        }
-        val trackViewTopicId = Transport.trackViewTopicId(path, present = present, method = method)
+        val targetUrl = resolveTargetUrl(path)
         return """
         (function () {
           var id = ${JSONObject.quote(id)};
@@ -4482,7 +4507,6 @@ class BrowserSession(
             'X-Requested-With': 'XMLHttpRequest'
             ${if (present) ", 'Discourse-Present': 'true'" else ""}
             ${if (path.startsWith("/topics/timings")) ", 'Discourse-Background': 'true', 'X-SILENCE-LOGGER': 'true'" else ""}
-            ${if (trackViewTopicId != null) ", 'Discourse-Track-View': '1', 'Discourse-Track-View-Topic-Id': '$trackViewTopicId'" else ""}
             ${if (body == null) "" else ", 'Content-Type': " + JSONObject.quote(contentType)}
           };
           if (csrfToken) {
@@ -4494,6 +4518,36 @@ class BrowserSession(
             ${if (body == null) "" else "body: ${JSONObject.quote(body)},"}
             credentials: 'include',
             headers: headers
+          }).then(function (r) {
+            return r.text().then(function (t) {
+              $BRIDGE_NAME.onResult(id, r.status, r.headers.get('cf-mitigated') || '', t, r.headers.get('retry-after') || '');
+            });
+          }).catch(function (e) {
+            $BRIDGE_NAME.onResult(id, 0, '', String(e), '');
+          }).finally(function () {
+            delete window.__requestAbort[id];
+          });
+        })();
+        """.trimIndent()
+    }
+
+    private fun buildBeaconFetchScript(id: String, path: String, jsonBody: String): String {
+        val targetUrl = resolveTargetUrl(path)
+        return """
+        (function () {
+          var id = ${JSONObject.quote(id)};
+          window.__requestAbort = window.__requestAbort || {};
+          var controller = new AbortController();
+          window.__requestAbort[id] = controller;
+          fetch(${JSONObject.quote(targetUrl)}, {
+            signal: controller.signal,
+            method: 'POST',
+            keepalive: true,
+            body: ${JSONObject.quote(jsonBody)},
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json'
+            }
           }).then(function (r) {
             return r.text().then(function (t) {
               $BRIDGE_NAME.onResult(id, r.status, r.headers.get('cf-mitigated') || '', t, r.headers.get('retry-after') || '');

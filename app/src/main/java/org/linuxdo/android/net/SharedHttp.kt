@@ -336,8 +336,10 @@ private class SessionHeaderInterceptor(
         }
         ZoneRequestLedger.record(outgoing.url)
         val response = chain.proceed(outgoing)
-        // 主站任何 429 / CF 挑战都记录为风险信号（网络拦截器能看到子站授权重定向经过主站的每一跳）。
-        if (host == Config.HOST && (response.code == 429 || (response.code in setOf(403, 503) &&
+        val isDisposableBeacon = encodedPath == Transport.BEACON_PV_PATH ||
+            outgoing.tag(ActiveSessionRequest::class.java)?.isDisposableBeacon == true
+        // 主站任何 429 / CF 挑战都记录为风险信号（网络拦截器能看到子站授权重定向经过主站的每一跳），但可丢弃信标例外。
+        if (!isDisposableBeacon && host == Config.HOST && (response.code == 429 || (response.code in setOf(403, 503) &&
                 response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true))) {
             org.linuxdo.android.data.TopicRepository.noteMainSiteChallengeSignal()
             if (ZoneRequestLedger.shouldLogSnapshot()) {
@@ -479,6 +481,7 @@ data class ActiveSessionRequest(
     val sendCookies: Boolean = true,
     @Volatile var sentSessionTokenHash: String? = null,
     val isClearanceProbe: Boolean = false,
+    val isDisposableBeacon: Boolean = false,
 )
 
 internal fun isCdnHost(host: String): Boolean {
@@ -508,8 +511,8 @@ internal fun isPublicStaticIconUrl(url: okhttp3.HttpUrl): Boolean =
         )
 
 /**
- * 公开图片、验证探针以及带独立路径级 WAF 规则的接口（附件 `/uploads/` 前缀、显式下载、子站 OAuth `/session/sso_provider`）
- * 的单次 403/503 挑战不等同于主站 API 凭据失效，绝不能据此拉黑健康的 `cf_clearance`。
+ * 公开图片、验证探针以及带独立路径级 WAF 规则的接口（附件 `/uploads/` 前缀、显式下载、子站 OAuth `/session/sso_provider`、
+ * 以及可丢弃浏览信标 `/srv/pv`）的单次 403/503 挑战不等同于主站 API 凭据失效，绝不能据此拉黑健康的 `cf_clearance`。
  * 429 + cf-mitigated=challenge 是 WAF 速率规则，凭据本身仍有效，拉黑它只会让后续请求 0 份凭据裸奔撞盾，
  * 因此只有主站普通 API 的 403 / 503 交互挑战才判废。
  */
@@ -520,11 +523,15 @@ internal fun shouldInvalidateClearance(request: okhttp3.Request, status: Int, cf
         request.tag(SiteImageGateInterceptor.ExplicitDownloadRequest::class.java) == null &&
         !request.url.encodedPath.startsWith("/uploads/") &&
         request.url.encodedPath != "/session/sso_provider" &&
+        request.url.encodedPath != Transport.BEACON_PV_PATH &&
         request.tag(ActiveSessionRequest::class.java)?.isClearanceProbe != true &&
+        request.tag(ActiveSessionRequest::class.java)?.isDisposableBeacon != true &&
         status in setOf(403, 503) && cfMitigated?.contains("challenge", ignoreCase = true) == true
 
 private fun clearanceRequestPurpose(request: okhttp3.Request): String = when {
     request.tag(ActiveSessionRequest::class.java)?.isClearanceProbe == true -> "验证探针"
+    request.url.encodedPath == Transport.BEACON_PV_PATH ||
+        request.tag(ActiveSessionRequest::class.java)?.isDisposableBeacon == true -> "浏览信标"
     request.tag(SiteImageGateInterceptor.ExplicitDownloadRequest::class.java) != null -> "显式下载"
     isCdnHost(request.url.host) -> "CDN资源"
     request.url.encodedPath.startsWith("/uploads/") -> "附件资源"
