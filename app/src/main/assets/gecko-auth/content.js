@@ -480,17 +480,20 @@
       document.querySelector('.mini-app-frame-host, iframe[src*="/mini-app-api/"], #main-outlet iframe')
     );
     const rawWebmailEls = isWebmailOrigin ? findWebmailLoginElements() : null;
-    // 源站主文档容器已渲染时（如轻应用加载器、Discourse 主视图或邮箱界面/Mailu SSO 登录表单），不再误判为全屏 CF 拦截页。
+    // 源站主文档容器已渲染时（如轻应用加载器、Discourse 主视图、邮箱界面或 *.linux.do 子站业务页），不再误判为全屏 CF 拦截页。
     const hasWebmailDom = isWebmailOrigin && (
       !!rawWebmailEls ||
       !!document.querySelector("#submitWebmail, .main-sidebar, #layout, #messagelist, #mailboxlist, #rcmloginuser, #rcmloginsubmit, .RL-App, .buttonLogin, .Application, [data-view='mail']")
     );
-    const hasOriginDom = !!loader || !!miniAppFrame || hasWebmailDom ||
+    const hasSubsiteOriginDom = !isMainForumOrigin && !!document.querySelector(
+      '#__next, script[src*="/_next/"], #app, #root, form[action*="/oauth2/"], a[href*="/oauth2/approve/"]'
+    );
+    const hasOriginDom = !!loader || !!miniAppFrame || hasWebmailDom || hasSubsiteOriginDom ||
       !!document.querySelector("#main-outlet, .d-header, meta[name='discourse_theme_id'], #layout, #rcmloginuser, #rcmloginsubmit, .buttonLogin");
-    const challengeTitle = /^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证|attention required)/i.test((document.title || "").trim());
+    const challengeTitle = /^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证(?:您的浏览器|您是否是真人|$)|attention required)/i.test((document.title || "").trim());
     const challengeDom = !!document.querySelector(
-      '#challenge-running, #challenge-stage, form#challenge-form, #cf-wrapper, script[src*="/cdn-cgi/challenge-platform/"]:not([src*="/jsd/"])'
-    ) || (!hasOriginDom && !!document.querySelector(".cf-turnstile"));
+      "#challenge-running, #challenge-stage, form#challenge-form, #cf-error-details, .cf-error-overview"
+    );
     const challenge = !hasOriginDom && (challengeDom || challengeTitle);
     const presentationRoot = loader || (
       miniAppFrame

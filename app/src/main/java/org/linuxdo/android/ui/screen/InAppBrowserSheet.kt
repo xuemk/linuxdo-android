@@ -205,7 +205,7 @@ internal object InAppViewport {
     }
 
     fun isChallengeTitle(title: String): Boolean = Regex(
-        "^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证)",
+        "^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证(?:您的浏览器|您是否是真人|$)|attention required)",
         RegexOption.IGNORE_CASE,
     ).containsMatchIn(title.trim())
 
@@ -1344,9 +1344,8 @@ object MiniAppSessionPool {
         var lastWebmailFillDocId: String? = null
         var webmailFillingDocId: String? = null
         var lastWebmailDiagSig: String = ""
-        /** 安全验证页循环检测：同一容器在窗口内反复进入验证页且始终未通过时停止自动刷新。 */
-        /** 窗口内每次进入验证页的时间（滑动窗口）。 */
-        val challengeLoadTimes = ArrayDeque<Long>()
+        /** 安全验证页循环检测：按目标路径记录窗口内进入验证页时间，同路径反复未通过才停止自动刷新。 */
+        val challengeLoadTimes = LinkedHashMap<String, ArrayDeque<Long>>()
         var challengeCountedEpoch = -1
         /** 页面脚本按 DOM 判定为验证页的加载代次；标题不匹配时也据此保持验证状态，避免被标题事件刷掉。 */
         var challengeDomEpoch = -1
@@ -1509,7 +1508,13 @@ object MiniAppSessionPool {
         runCatching { holder.session.loadUri("about:blank") }
     }
 
-    /** 每次加载最多计一次进入验证页；滑动窗口内累计达到上限即停止循环。 */
+    private fun challengeLoopTargetKey(rawUrl: String): String {
+        val parsed = rawUrl.toHttpUrlOrNull() ?: return rawUrl.substringBefore('?').take(120)
+        val path = parsed.encodedPath.trimEnd('/').ifEmpty { "/" }
+        return "${parsed.host.lowercase()}$path"
+    }
+
+    /** 每次加载最多计一次进入验证页；按归一化目标路径分桶计数，避免跨站 OAuth 多跳误触发循环拦截。 */
     internal fun noteChallengeState(holder: HeldSession) {
         if (activeHolder !== holder) return
         if (!holder.showChallenge || holder.contentReady || holder.hasRenderedFirstPage) {
@@ -1522,15 +1527,24 @@ object MiniAppSessionPool {
         if (holder.challengeCountedEpoch == holder.loadEpoch) return
         holder.challengeCountedEpoch = holder.loadEpoch
         holder.challengeShownAt = now
-        val times = holder.challengeLoadTimes
+        val targetKey = challengeLoopTargetKey(holder.documentUrl.ifBlank { holder.currentUrl })
+        if (targetKey !in holder.challengeLoadTimes && holder.challengeLoadTimes.size >= 8) {
+            holder.challengeLoadTimes.entries.iterator().let { iter ->
+                if (iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                }
+            }
+        }
+        val times = holder.challengeLoadTimes.getOrPut(targetKey) { ArrayDeque() }
         times.addLast(now)
         while (times.isNotEmpty() && now - times.first() > CHALLENGE_LOOP_WINDOW_MS) times.removeFirst()
         org.linuxdo.android.net.NetDiagnostics.log(
-            "H5 容器进入安全验证页(${CHALLENGE_LOOP_WINDOW_MS / 60_000L} 分钟内第 ${times.size} 次) " +
+            "H5 容器进入安全验证页($targetKey ${CHALLENGE_LOOP_WINDOW_MS / 60_000L} 分钟内第 ${times.size} 次) " +
                 "url=${holder.documentUrl.take(80)}",
         )
         if (times.size >= CHALLENGE_LOOP_LIMIT) {
-            haltChallengeLoop(holder, "${CHALLENGE_LOOP_WINDOW_MS / 60_000L} 分钟内 ${times.size} 次进入验证页且期间未正常打开页面")
+            haltChallengeLoop(holder, "$targetKey ${CHALLENGE_LOOP_WINDOW_MS / 60_000L} 分钟内 ${times.size} 次进入验证页且期间未正常打开页面")
         }
     }
 
@@ -1634,11 +1648,10 @@ object MiniAppSessionPool {
         }
 
         fun isSameContainerHost(urlA: String?, urlB: String?): Boolean {
+            if (isBootstrapLocation(urlA) != isBootstrapLocation(urlB)) return false
             val hostA = urlA?.toHttpUrlOrNull()?.host ?: return false
             val hostB = urlB?.toHttpUrlOrNull()?.host ?: return false
-            if (hostA == hostB) return true
-            val mailHosts = setOf("webmail.linux.do", "mail.linux.do")
-            return hostA in mailHosts && hostB in mailHosts
+            return hostA.equals(hostB, ignoreCase = true) || (isTrustedForumHost(hostA) && isTrustedForumHost(hostB))
         }
 
         fun applyDocumentState(state: JSONObject, bindDocument: Boolean = false) {
