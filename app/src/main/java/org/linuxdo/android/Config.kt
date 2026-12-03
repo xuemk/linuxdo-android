@@ -203,7 +203,7 @@ object Config {
             "3、更新容灾与直连稳定增强：应用内更新支持 CDN 与主备直连节点多级自动回退加速，新增备灾 DoH 并联动内置浏览器同步切线",
             "4、会话风控与微应用修复：实现 _t 凭据双端同步防掉登录、修复新安装徽章无法加载与 cdk 授权误中断，修复专属邮箱重登与微应用保存图片"
           ],
-          "apkUrl": "https://dl.mkx.cc.cd/releases/v1.6.3/linuxdo-1.6.3-release.apk",
+          "apkUrl": "https://dl.mkx.cc.cd/releases/v1.6.3/linuxdo-1.6.3-release.apk?sha=bba071bf",
           "apkSha256": "bba071bfad3f26b5ebeb4add03da6229b59bf848a2d6e61c1fc45d9d33ec474a"
         }
     """
