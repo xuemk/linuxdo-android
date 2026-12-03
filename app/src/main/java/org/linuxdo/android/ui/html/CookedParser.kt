@@ -19,6 +19,7 @@ data class InlineText(
     val emojiUrl: String? = null,
     val isAttachment: Boolean = false,
     val inlineSvg: String? = null,
+    val spoilerId: String? = null,
 )
 
 sealed interface CookedBlock {
@@ -44,6 +45,7 @@ sealed interface CookedBlock {
     ) : CookedBlock
     data class Audio(val url: String, val title: String = "音频", val mimeType: String? = null) : CookedBlock
     data class Details(val id: String, val summary: List<InlineText>, val blocks: List<CookedBlock>, val initiallyOpen: Boolean = false) : CookedBlock
+    data class Spoiler(val id: String, val blocks: List<CookedBlock>) : CookedBlock
     data class ImageGrid(val pictures: List<Picture>, val columns: Int = 2) : CookedBlock
     data class Table(val rows: List<List<TableCell>>, val columns: Int, val caption: List<InlineText> = emptyList(), val headerRows: Int = 0) : CookedBlock
     data class TableCell(
@@ -101,6 +103,7 @@ internal fun segmentCookedBlocks(blocks: List<CookedBlock>, budget: Int = 1400):
         is CookedBlock.Paragraph -> block.runs.sumOf { textCost(it.text).coerceAtLeast(1) }
         is CookedBlock.Code -> textCost(block.text)
         is CookedBlock.Quote -> block.blocks.sumOf { cost(it) }
+        is CookedBlock.Spoiler -> block.blocks.sumOf { cost(it) }.coerceAtLeast(120)
         is CookedBlock.ListBlock -> block.entries.sumOf { entry -> entry.sumOf { cost(it) } }
         is CookedBlock.Picture, is CookedBlock.Video, is CookedBlock.Audio,
         is CookedBlock.ImageGrid, is CookedBlock.Table, is CookedBlock.Poll -> budget / 2
@@ -255,6 +258,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
     private var headingPrefix = "post"
     private var headingOrdinal = 0
     private var detailsOrdinal = 0
+    private var spoilerOrdinal = 0
 
     fun parse(html: String): List<CookedBlock> = parse(html, emptyList(), emptyMap(), "post")
 
@@ -269,11 +273,19 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
         headingPrefix = prefix
         headingOrdinal = 0
         detailsOrdinal = 0
+        spoilerOrdinal = 0
         return blocks(Jsoup.parseBodyFragment(html).body().childNodes())
     }
 
     companion object {
         private const val CONTENT_IMAGES = "img:not(.emoji):not(.avatar)"
+        private val BLOCK_SPOILER_TAGS = setOf(
+            "div", "p", "section", "article", "blockquote", "figure", "figcaption",
+            "aside", "ul", "ol", "pre", "table", "details", "h1", "h2", "h3", "h4", "h5", "h6",
+        )
+        private val GENERIC_SPOILER_CONTAINERS = setOf(
+            "div", "p", "span", "section", "article", "figure", "figcaption",
+        )
         private val blockCache = LruCache<String, List<CookedBlock>>(600)
 
         fun parseCached(html: String, onUnknown: (String) -> Unit = {}): List<CookedBlock> {
@@ -347,10 +359,39 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
             svg.hasClass("hashtag-icon") ||
             isInsideInlineBadgeOrHeader(svg)
 
+    private fun isSpoilerElement(element: Element): Boolean =
+        element.hasClass("spoiler") ||
+            element.hasClass("spoiled") ||
+            element.hasClass("spoiler-blurred")
+
+    private fun isBlockSpoilerElement(element: Element): Boolean =
+        element.normalName() in BLOCK_SPOILER_TAGS ||
+            hasBlockMediaOrContainer(element) ||
+            element.select("p, div, ul, ol, pre, blockquote, table, h1, h2, h3, h4, h5, h6").isNotEmpty()
+
+    private fun extractSpoilerChildren(element: Element): List<CookedBlock> {
+        val isGenericContainer = element.normalName() in GENERIC_SPOILER_CONTAINERS &&
+            !element.hasClass("d-image-grid") &&
+            !element.hasClass("lightbox-wrapper") &&
+            !element.hasClass("lightbox") &&
+            !element.hasClass("onebox") &&
+            !element.hasClass("poll") &&
+            !element.hasClass("lazy-video-container") &&
+            !element.hasClass("video-placeholder-container")
+        return if (isGenericContainer) {
+            blocks(element.childNodes(), inSpoiler = true)
+        } else {
+            blocks(listOf(element), inSpoiler = true)
+        }
+    }
+
     private fun hasBlockMediaOrContainer(element: Element): Boolean =
         element.select(CONTENT_IMAGES).any { !isInlineImage(it) } ||
             element.select("svg").any { !isInlineSvg(it) } ||
-            element.select("iframe, video, audio, details, table, .lazy-video-container, .video-placeholder-container, .d-image-grid").isNotEmpty()
+            element.select(
+                "iframe, video, audio, details, table, .lazy-video-container, .video-placeholder-container, .d-image-grid, " +
+                    "div.spoiler, div.spoiled, div.spoiler-blurred, p.spoiler, p.spoiled, p.spoiler-blurred",
+            ).isNotEmpty()
 
     private fun extractInlineBadgeColor(element: Element): String? {
         val candidates = listOf(element) + element.parents()
@@ -549,7 +590,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
         )
     }
 
-    private fun tableOf(element: Element): CookedBlock.Table {
+    private fun tableOf(element: Element, inSpoiler: Boolean = false): CookedBlock.Table {
         val htmlRows = element.select("tr").filter { row ->
             row.parents().firstOrNull { it.normalName() == "table" } === element
         }
@@ -564,19 +605,19 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                 }
                 while (occupiedUntil.size < column + columnSpan) occupiedUntil += 0
                 for (index in column until column + columnSpan) occupiedUntil[index] = rowIndex + rowSpan
-                CookedBlock.TableCell(blocks(cell.childNodes()), column, columnSpan, rowSpan, cell.normalName() == "th")
+                CookedBlock.TableCell(blocks(cell.childNodes(), inSpoiler), column, columnSpan, rowSpan, cell.normalName() == "th")
                     .also { column += columnSpan }
             }
         }
         val caption = element.children().firstOrNull { it.normalName() == "caption" }
-            ?.childNodes()?.flatMap { inline(it) }.orEmpty()
+            ?.childNodes()?.flatMap { inline(it, inSpoiler = inSpoiler) }.orEmpty()
         val explicitHeaders = htmlRows.takeWhile { it.parent()?.normalName() == "thead" }.size
         val headerRows = if (explicitHeaders > 0) explicitHeaders
             else if (rows.firstOrNull()?.let { row -> row.isNotEmpty() && row.all { it.header } } == true) 1 else 0
         return CookedBlock.Table(rows, occupiedUntil.size.coerceAtLeast(1), caption, headerRows)
     }
 
-    private fun blocks(nodes: List<Node>): List<CookedBlock> {
+    private fun blocks(nodes: List<Node>, inSpoiler: Boolean = false): List<CookedBlock> {
         val output = mutableListOf<CookedBlock>()
         val pending = mutableListOf<InlineText>()
         fun flush() {
@@ -586,6 +627,15 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
         for (node in nodes) {
             val element = node as? Element
             if (element != null && (isLightboxMeta(element) || element.hasClass("quote-controls"))) continue
+            if (!inSpoiler && element != null && isSpoilerElement(element) && isBlockSpoilerElement(element)) {
+                flush()
+                val children = extractSpoilerChildren(element)
+                if (children.isNotEmpty()) {
+                    val id = "$headingPrefix-spoiler-${spoilerOrdinal++}"
+                    output += CookedBlock.Spoiler(id, children)
+                }
+                continue
+            }
             if (element?.hasClass("d-image-grid") == true) {
                 flush()
                 val pictures = element.select(CONTENT_IMAGES).mapNotNull(::pictureBlockOf)
@@ -626,7 +676,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     element.hasClass("audio-onebox") ||
                     element.select("video, audio, .video-placeholder-container, .lazy-video-container").isNotEmpty()
                 ) {
-                    output += blocks(element.childNodes())
+                    output += blocks(element.childNodes(), inSpoiler)
                 } else if (element.normalName() != "aside" && element.select(CONTENT_IMAGES).isNotEmpty()) {
                     element.select(CONTENT_IMAGES).mapNotNullTo(output, ::pictureBlockOf)
                 } else {
@@ -647,7 +697,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                         flush()
                         output += pic
                     } else {
-                        pending += inline(element)
+                        pending += inline(element, inSpoiler = inSpoiler)
                     }
                 }
                 "iframe" -> {
@@ -714,7 +764,10 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     if (innerPictures.isNotEmpty() && (element.text().isBlank() || !isMediaOrAttachment)) {
                         flush()
                         output += innerPictures
-                        val caption = inline(element.clone().apply { select("$CONTENT_IMAGES, svg").remove() })
+                        val caption = inline(
+                            element.clone().apply { select("$CONTENT_IMAGES, svg").remove() },
+                            inSpoiler = inSpoiler,
+                        )
                         if (caption.any { it.text.isNotBlank() }) {
                             output += CookedBlock.Paragraph(caption)
                         }
@@ -733,7 +786,7 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                         ) {
                             pending += InlineText("  ")
                         }
-                        pending += inline(element)
+                        pending += inline(element, inSpoiler = inSpoiler)
                     }
                 }
                 "details" -> {
@@ -742,14 +795,15 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     val summary = element.children().firstOrNull { it.normalName() == "summary" }
                     output += CookedBlock.Details(
                         id,
-                        summary?.childNodes()?.flatMap { inline(it) }?.takeIf { it.any { run -> run.text.isNotBlank() } }
+                        summary?.childNodes()?.flatMap { inline(it, inSpoiler = inSpoiler) }
+                            ?.takeIf { it.any { run -> run.text.isNotBlank() } }
                             ?: listOf(InlineText("展开详情")),
-                        blocks(element.childNodes().filterNot { it === summary }),
+                        blocks(element.childNodes().filterNot { it === summary }, inSpoiler),
                         element.hasAttr("open"),
                     )
                 }
                 "pre" -> { flush(); output += CookedBlock.Code(element.wholeText().trimEnd()) }
-                "blockquote" -> { flush(); output += CookedBlock.Quote(blocks(element.childNodes())) }
+                "blockquote" -> { flush(); output += CookedBlock.Quote(blocks(element.childNodes(), inSpoiler)) }
                 "aside" -> {
                     flush()
                     if (element.hasClass("onebox")) {
@@ -758,29 +812,29 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                             element.hasClass("audio-onebox") ||
                             element.select("video, audio, .video-placeholder-container, .lazy-video-container").isNotEmpty()
                         ) {
-                            output += blocks(element.childNodes())
+                            output += blocks(element.childNodes(), inSpoiler)
                         } else {
                             oneboxBlockOf(element)?.let(output::add)
                         }
                     } else {
-                        val children = blocks(element.childNodes())
+                        val children = blocks(element.childNodes(), inSpoiler)
                         output += if (element.hasClass("quote")) listOf(CookedBlock.Quote(children)) else children
                     }
                 }
                 "ul", "ol" -> {
                     flush()
                     output += CookedBlock.ListBlock(
-                        element.children().filter { it.normalName() == "li" }.map { blocks(it.childNodes()) },
+                        element.children().filter { it.normalName() == "li" }.map { blocks(it.childNodes(), inSpoiler) },
                         if (element.normalName() == "ol") element.attr("start").toIntOrNull() ?: 1 else null,
                     )
                 }
                 "hr" -> { flush(); output += CookedBlock.Divider }
                 "table" -> {
                     flush()
-                    output += tableOf(element)
+                    output += tableOf(element, inSpoiler)
                 }
                 "img" -> {
-                    if (isInlineImage(element)) pending += inline(element)
+                    if (isInlineImage(element)) pending += inline(element, inSpoiler = inSpoiler)
                     else {
                         flush()
                         val pic = pictureBlockOf(element)
@@ -797,14 +851,27 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     }
                 }
                 "p", "div", "section", "article", "summary", "figure", "figcaption", "h5", "h6" -> {
+                    if (!inSpoiler && element.normalName() == "p") {
+                        val significant = element.childNodes().filterNot { it is TextNode && it.wholeText.isBlank() }
+                        val onlySpoiler = significant.singleOrNull() as? Element
+                        if (onlySpoiler != null && isSpoilerElement(onlySpoiler)) {
+                            flush()
+                            val children = extractSpoilerChildren(onlySpoiler)
+                            if (children.isNotEmpty()) {
+                                val id = "$headingPrefix-spoiler-${spoilerOrdinal++}"
+                                output += CookedBlock.Spoiler(id, children)
+                            }
+                            continue
+                        }
+                    }
                     flush()
-                    output += blocks(element.childNodes())
+                    output += blocks(element.childNodes(), inSpoiler)
                 }
                 else -> {
                     if (element != null && hasBlockMediaOrContainer(element)) {
                         flush()
-                        output += blocks(element.childNodes())
-                    } else pending += inline(node)
+                        output += blocks(element.childNodes(), inSpoiler)
+                    } else pending += inline(node, inSpoiler = inSpoiler)
                 }
             }
         }
@@ -812,47 +879,56 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
         return output
     }
 
-    private fun inline(node: Node, style: InlineText = InlineText("")): List<InlineText> {
+    private fun inline(
+        node: Node,
+        style: InlineText = InlineText(""),
+        inSpoiler: Boolean = false,
+    ): List<InlineText> {
         if (node is TextNode) return listOf(style.copy(text = node.text()))
         if (node !is Element) return emptyList()
         if (isLightboxMeta(node) || node.hasClass("quote-controls")) return emptyList()
+        val baseStyle = if (!inSpoiler && isSpoilerElement(node) && style.spoilerId == null) {
+            style.copy(spoilerId = "$headingPrefix-spoiler-${spoilerOrdinal++}")
+        } else {
+            style
+        }
         val updated = when (node.normalName()) {
             "script", "style", "noscript" -> return emptyList()
-            "br" -> return listOf(style.copy(text = "\n"))
-            "strong", "b" -> style.copy(bold = true)
-            "em", "i" -> style.copy(italic = true)
-            "code" -> style.copy(code = true)
+            "br" -> return listOf(baseStyle.copy(text = "\n"))
+            "strong", "b" -> baseStyle.copy(bold = true)
+            "em", "i" -> baseStyle.copy(italic = true)
+            "code" -> baseStyle.copy(code = true)
             "a" -> {
                 val resolvedHref = contentUrl(node.attr("href"))
                 val attachment = node.hasClass("attachment") ||
                     node.hasAttr("download") ||
                     (resolvedHref != null && isDownloadableAttachmentUrl(resolvedHref))
-                style.copy(href = resolvedHref, isAttachment = style.isAttachment || attachment)
+                baseStyle.copy(href = resolvedHref, isAttachment = baseStyle.isAttachment || attachment)
             }
             "svg" -> {
                 val svgMarkup = prepareInlineBadgeSvg(node) ?: return emptyList()
                 return listOf(
-                    style.copy(text = "", emojiUrl = "inline-svg://${svgMarkup.hashCode()}", inlineSvg = svgMarkup),
-                    style.copy(text = " "),
+                    baseStyle.copy(text = "", emojiUrl = "inline-svg://${svgMarkup.hashCode()}", inlineSvg = svgMarkup),
+                    baseStyle.copy(text = " "),
                 )
             }
             "img" -> {
                 val imgUrl = contentUrl(node.attr("src"))
                 return if (imgUrl != null && isInsideInlineBadgeOrHeader(node)) {
                     listOf(
-                        style.copy(text = node.attr("alt"), emojiUrl = imgUrl),
-                        style.copy(text = " "),
+                        baseStyle.copy(text = node.attr("alt"), emojiUrl = imgUrl),
+                        baseStyle.copy(text = " "),
                     )
                 } else {
-                    listOf(style.copy(text = node.attr("alt"), emojiUrl = imgUrl))
+                    listOf(baseStyle.copy(text = node.attr("alt"), emojiUrl = imgUrl))
                 }
             }
-            "span", "s", "del", "u", "small", "sup", "sub", "mark", "kbd" -> style
+            "span", "s", "del", "u", "small", "sup", "sub", "mark", "kbd" -> baseStyle
             else -> {
                 if (reported.add(node.normalName())) onUnknown(node.normalName())
-                style
+                baseStyle
             }
         }
-        return node.childNodes().flatMap { inline(it, updated) }
+        return node.childNodes().flatMap { inline(it, updated, inSpoiler) }
     }
 }

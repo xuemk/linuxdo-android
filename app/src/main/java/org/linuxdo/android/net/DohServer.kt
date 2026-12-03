@@ -52,8 +52,16 @@ object DohPresets {
         bootstrapIps = emptyList(),
     )
 
+    /** 自建备灾 DoH（圣何塞核心 + CF 优选 IPv4 边缘引导） */
+    val SELF_BUILT_BACKUP_DOH = DohServer(
+        url = "https://ld.mkx.ccwu.cc/ldo-dns",
+        name = "自建备灾",
+        // 仅填实测对免费域 ld.mkx.ccwu.cc 返回 200 的通用边缘 IPv4，跳过死 IPv6 2s 罚时与 DNS 污染
+        bootstrapIps = listOf("172.64.146.66", "172.67.169.112", "172.64.149.44"),
+    )
+
     /** 全部内置预置节点，按优先级排列 */
-    val ALL: List<DohServer> = listOf(SHIHUANG_DOH, LINUXDO_EDGE)
+    val ALL: List<DohServer> = listOf(SHIHUANG_DOH, LINUXDO_EDGE, SELF_BUILT_BACKUP_DOH)
 
     /** 默认启用的节点（首选） */
     val DEFAULT: DohServer = SHIHUANG_DOH

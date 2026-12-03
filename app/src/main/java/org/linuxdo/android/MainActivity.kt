@@ -55,6 +55,7 @@ class MainActivity : ComponentActivity() {
         (application as App).container.onAppForeground()
         val sessionStore = (application as App).container.sessionStore
         sessionStore.setAppInForeground(true)
+        viewModel.onAppForeground()
         // 回到前台后由前台服务的协程轮询接管，撤掉最小化兜底闹钟
         org.linuxdo.android.service.NotificationKeepAliveService.cancelMinimizedPoll(applicationContext)
         if (sessionStore.isBackgroundNotificationEnabled() && sessionStore.hasSession()) {
@@ -127,6 +128,7 @@ class MainActivity : ComponentActivity() {
         val sessionStore = (application as App).container.sessionStore
         (application as App).container.onAppBackground()
         sessionStore.setAppInForeground(false)
+        viewModel.onAppBackground()
         // 退回桌面（最小化）时立即触发一次即时后台未读检查，不留时间空隙
         org.linuxdo.android.service.NotificationWorker.triggerImmediate(appContext)
         // 亮屏最小化：预约兜底闹钟，补上「亮屏时 Doze 闹钟被取消、只剩协程」的缺口。

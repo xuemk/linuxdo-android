@@ -79,6 +79,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import org.linuxdo.android.data.TopicNotificationLevel
@@ -87,8 +88,11 @@ import org.linuxdo.android.data.AvatarCache
 import org.linuxdo.android.ui.UnreadDotPosition
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.FocusRequester
@@ -103,6 +107,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -126,6 +131,7 @@ import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.Placeholder
@@ -156,6 +162,7 @@ import android.graphics.drawable.ColorDrawable
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.AnimationVector1D
@@ -286,6 +293,7 @@ private val LocalQuoteSelection = compositionLocalOf<((Post, String) -> Unit)?> 
 private val LocalSharePost = compositionLocalOf<(Post) -> Unit> { {} }
 private val LocalCopyPostMarkdown = compositionLocalOf<(Post) -> Unit> { {} }
 private val LocalPostHistory = compositionLocalOf<(Post) -> Unit> { {} }
+private val LocalRevealedSpoilers = compositionLocalOf<SnapshotStateMap<String, Boolean>?> { null }
 
 internal data class TopicShareActions(
     val onShareImage: () -> Unit,
@@ -1352,7 +1360,10 @@ fun TopicDetailScreen(
         }
     }
 
+    val revealedSpoilers = remember(topicId) { mutableStateMapOf<String, Boolean>() }
+
     CompositionLocalProvider(
+        LocalRevealedSpoilers provides revealedSpoilers,
         LocalOpenTopic provides onOpenTopic,
         LocalOpenCategory provides onOpenCategory,
         LocalSelectionResetKey provides selectionResetKey,
@@ -4626,7 +4637,17 @@ private fun PostActions(
                         cornerRadius = 3.dp,
                     )
                     Box(Modifier.padding(start = 4.dp, end = 3.dp)) {
-                        RichParagraph(content.filterIsInstance<CookedBlock.Paragraph>().flatMap { it.runs }, compact = true)
+                        val boostRuns = remember(content) {
+                            fun collectRuns(blocks: List<CookedBlock>): List<InlineText> = blocks.flatMap { block ->
+                                when (block) {
+                                    is CookedBlock.Paragraph -> block.runs
+                                    is CookedBlock.Spoiler -> collectRuns(block.blocks)
+                                    else -> emptyList()
+                                }
+                            }
+                            collectRuns(content)
+                        }
+                        RichParagraph(boostRuns, compact = true)
                     }
                 }
             }
@@ -5660,6 +5681,7 @@ fun extractPostImages(blocks: List<CookedBlock>): List<ImageViewerItem> {
                 is CookedBlock.ImageGrid -> traverse(b.pictures)
                 is CookedBlock.Table -> b.rows.forEach { row -> row.forEach { traverse(it.blocks) } }
                 is CookedBlock.ListBlock -> b.entries.forEach { traverse(it) }
+                // CookedBlock.Spoiler 内的图片隔离在自身独立画廊中，避免滑动普通图片时提前暴露未揭开内容。
                 else -> {}
             }
         }
@@ -5815,6 +5837,7 @@ internal fun CookedContent(
                 is CookedBlock.Video -> InlineMediaCard(block.url, block.title, block.posterUrl, block.mimeType, video = true, width = block.width, height = block.height)
                 is CookedBlock.Audio -> InlineMediaCard(block.url, block.title, mimeType = block.mimeType, video = false)
                 is CookedBlock.Details -> DetailsCard(block, onPicture, postImages, compact, subReply, pollPost)
+                is CookedBlock.Spoiler -> SpoilerBlock(block, onPicture, compact, subReply, pollPost)
                 is CookedBlock.Table -> CookedTable(block, onPicture, postImages, pollPost)
                 is CookedBlock.ImageGrid -> PictureGrid(block, onPicture, postImages)
                 is CookedBlock.Onebox -> OneboxCard(block)
@@ -6124,6 +6147,128 @@ private fun DetailsCard(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 CookedContent(block.blocks, onPicture, postImages, compact, subReply, post)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpoilerBlock(
+    block: CookedBlock.Spoiler,
+    onPicture: (List<ImageViewerItem>, Int) -> Unit,
+    compact: Boolean,
+    subReply: Boolean,
+    post: Post?,
+) {
+    val sharedSpoilers = LocalRevealedSpoilers.current
+    var localRevealed by rememberSaveable(block.id) { mutableStateOf(false) }
+    val revealed = sharedSpoilers?.get(block.id) ?: localRevealed
+    val reveal: () -> Unit = {
+        if (sharedSpoilers != null) {
+            sharedSpoilers[block.id] = true
+        } else {
+            localRevealed = true
+        }
+    }
+    val tocTarget = LocalTocTarget.current
+    LaunchedEffect(tocTarget, block.id) {
+        if (tocTarget != null && containsHeading(block.blocks, tocTarget)) {
+            reveal()
+        }
+    }
+
+    val spoilerImages = remember(block.blocks) { extractPostImages(block.blocks) }
+    val isMediaOnly = remember(block.blocks) {
+        block.blocks.isNotEmpty() && block.blocks.all {
+            it is CookedBlock.Picture || it is CookedBlock.ImageGrid || it is CookedBlock.Video
+        }
+    }
+    val shape = RoundedCornerShape(if (isMediaOnly) 14.dp else 10.dp)
+    val supportsNativeBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val blurRadius by animateDpAsState(
+        targetValue = if (revealed || !supportsNativeBlur) 0.dp else if (isMediaOnly) 22.dp else 10.dp,
+        animationSpec = tween(durationMillis = 220),
+        label = "spoilerBlur",
+    )
+    val fallbackAlpha by animateFloatAsState(
+        targetValue = if (revealed || supportsNativeBlur) 1f else 0.06f,
+        animationSpec = tween(durationMillis = 220),
+        label = "spoilerFallbackAlpha",
+    )
+    val isDark = IosTheme.colors.isDark
+    val containerBase = if (isMediaOnly) {
+        Modifier
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .background(
+                if (subReply) IosTheme.colors.card else IosTheme.colors.fieldBackground.copy(alpha = if (revealed) 0.45f else 0.85f),
+            )
+            .border(
+                0.5.dp,
+                IosTheme.colors.separator.copy(alpha = if (revealed) 0.25f else 0.5f),
+                shape,
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    }
+    val blurModifier = when {
+        supportsNativeBlur && blurRadius > 0.dp ->
+            Modifier.blur(radius = blurRadius, edgeTreatment = BlurredEdgeTreatment.Rectangle)
+        !supportsNativeBlur && fallbackAlpha < 0.999f ->
+            Modifier.graphicsLayer { alpha = fallbackAlpha }
+        else -> Modifier
+    }
+
+    Box(
+        modifier = Modifier.clip(shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(modifier = containerBase.then(blurModifier)) {
+            CookedContent(
+                blocks = block.blocks,
+                onPicture = onPicture,
+                postImages = spoilerImages,
+                compact = compact,
+                subReply = subReply,
+                pollPost = post,
+            )
+        }
+        if (!revealed) {
+            val scrimColor = if (supportsNativeBlur) {
+                if (isDark) Color.Black.copy(alpha = if (isMediaOnly) 0.22f else 0.26f)
+                else Color.White.copy(alpha = if (isMediaOnly) 0.16f else 0.24f)
+            } else {
+                IosTheme.colors.fieldBackground.copy(alpha = 0.96f)
+            }
+            val pillBg = if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.42f)
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(scrimColor)
+                    .then(
+                        if (!supportsNativeBlur) Modifier.border(0.5.dp, IosTheme.colors.separator, shape) else Modifier,
+                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = reveal,
+                    )
+                    .semantics { contentDescription = "已隐藏内容，点击显示" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(pillBg)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = if (supportsNativeBlur) "点击显示" else "点击显示隐藏内容",
+                        style = IosTheme.type.caption,
+                        color = Color.White,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
@@ -7171,6 +7316,7 @@ private fun shareBlockText(blocks: List<CookedBlock>, includeDetails: Boolean = 
         is CookedBlock.Code -> block.text
         is CookedBlock.Quote -> shareBlockText(block.blocks, includeDetails)
         is CookedBlock.Details -> block.summary.joinToString("") { it.text } + if (includeDetails) "\n" + shareBlockText(block.blocks, true) else ""
+        is CookedBlock.Spoiler -> shareBlockText(block.blocks, includeDetails)
         is CookedBlock.ListBlock -> block.entries.joinToString("\n") { shareBlockText(it, includeDetails) }
         is CookedBlock.Table -> block.rows.joinToString("\n") { row -> row.joinToString(" | ") { shareBlockText(it.blocks, includeDetails) } }
         is CookedBlock.Picture -> "[图片：${block.description}]"
@@ -7265,6 +7411,7 @@ private suspend fun generatePostShareImages(context: Context, post: Post, title:
                                 writer.text((if (includeDetails) "▾ " else "▸ ") + block.summary.joinToString("") { it.text }, indent = indent, bold = true)
                                 if (includeDetails) render(block.blocks, depth + 1)
                             }
+                            is CookedBlock.Spoiler -> render(block.blocks, depth)
                             is CookedBlock.ListBlock -> block.entries.forEachIndexed { index, entry ->
                                 val prefix = if (block.continuation && index == 0) "" else block.start?.let { "${it + index}. " } ?: "• "
                                 val first = entry.firstOrNull() as? CookedBlock.Paragraph
@@ -8174,10 +8321,13 @@ private fun PollCard(poll: CookedBlock.Poll, postId: Long?) {
     }
 }
 
+private const val HIDDEN_SPOILER_EMOJI_PREFIX = "spoiler-hidden::"
+
 @Composable
 private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subReply: Boolean = false) {
     val colors = IosTheme.colors
     val context = LocalContext.current
+    val density = LocalDensity.current
     val openTopic = LocalOpenTopic.current
     val updatedOpenTopic by rememberUpdatedState(openTopic)
     val openCategory = LocalOpenCategory.current
@@ -8186,9 +8336,15 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
     val updatedOpenPicture by rememberUpdatedState(openPicture)
     val openExternal = LocalOpenExternalUrl.current
     val updatedOpenExternal by rememberUpdatedState(openExternal)
-    val scope = rememberCoroutineScope()
     val resetKey = LocalSelectionResetKey.current
-    val annotated = remember(runs, colors, context, openExternal) {
+    val sharedSpoilers = LocalRevealedSpoilers.current
+    val localSpoilers = remember(runs) { mutableStateMapOf<String, Boolean>() }
+    val revealedSpoilers = sharedSpoilers ?: localSpoilers
+    val hiddenSpoilerIds = runs.mapNotNull { it.spoilerId }
+        .filter { revealedSpoilers[it] != true }
+        .toSet()
+
+    val (annotated, hiddenRanges) = remember(runs, colors, context, openExternal, hiddenSpoilerIds) {
         fun buildLinkAnnotation(link: String, rawLabel: String, isAttachment: Boolean): LinkAnnotation.Url = LinkAnnotation.Url(
             link, TextLinkStyles(style = SpanStyle(color = colors.accent)),
             linkInteractionListener = {
@@ -8241,8 +8397,54 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
             },
         )
 
-        buildAnnotatedString {
-            runs.forEach { run ->
+        val ranges = mutableListOf<Pair<Int, Int>>()
+        val text = buildAnnotatedString {
+            var index = 0
+            while (index < runs.size) {
+                val sid = runs[index].spoilerId?.takeIf { it in hiddenSpoilerIds }
+                if (sid != null) {
+                    val rangeStart = length
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = sid,
+                            styles = TextLinkStyles(
+                                style = SpanStyle(
+                                    color = Color.Transparent,
+                                    background = Color.Transparent,
+                                ),
+                            ),
+                            linkInteractionListener = { revealedSpoilers[sid] = true },
+                        ),
+                    ) {
+                        while (index < runs.size && runs[index].spoilerId == sid) {
+                            val run = runs[index]
+                            val emoji = run.emojiUrl
+                            if (emoji != null) {
+                                val alt = run.text.ifBlank { "表情" }
+                                appendInlineContent("$HIDDEN_SPOILER_EMOJI_PREFIX$emoji", alt)
+                            } else {
+                                withStyle(
+                                    SpanStyle(
+                                        color = Color.Transparent,
+                                        background = Color.Transparent,
+                                        fontWeight = if (run.bold) FontWeight.Bold else null,
+                                        fontStyle = if (run.italic) FontStyle.Italic else null,
+                                        fontFamily = if (run.code) FontFamily.Monospace else null,
+                                    ),
+                                ) {
+                                    append(run.text)
+                                }
+                            }
+                            index++
+                        }
+                    }
+                    val rangeEnd = length
+                    if (rangeEnd > rangeStart) {
+                        ranges += rangeStart to rangeEnd
+                    }
+                    continue
+                }
+                val run = runs[index++]
                 val emoji = run.emojiUrl
                 if (emoji != null) {
                     val link = run.href
@@ -8254,14 +8456,16 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
                     } else {
                         appendInlineContent(emoji, alt)
                     }
-                    return@forEach
+                    continue
                 }
-                withStyle(SpanStyle(
-                    fontWeight = if (run.bold) FontWeight.Bold else null,
-                    fontStyle = if (run.italic) FontStyle.Italic else null,
-                    fontFamily = if (run.code) FontFamily.Monospace else null,
-                    background = if (run.code) colors.fieldBackground else Color.Unspecified,
-                )) {
+                withStyle(
+                    SpanStyle(
+                        fontWeight = if (run.bold) FontWeight.Bold else null,
+                        fontStyle = if (run.italic) FontStyle.Italic else null,
+                        fontFamily = if (run.code) FontFamily.Monospace else null,
+                        background = if (run.code) colors.fieldBackground else Color.Unspecified,
+                    ),
+                ) {
                     val link = run.href
                     if (link == null) append(run.text) else withLink(buildLinkAnnotation(link, run.text.trim(), run.isAttachment)) {
                         append(run.text)
@@ -8269,24 +8473,34 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
                 }
             }
         }
+        text to ranges.toList()
     }
-    val inline = remember(runs, compact, subReply, context) {
-        runs.filter { it.emojiUrl != null }
-            .distinctBy { it.emojiUrl!! }
-            .associate { run ->
-                val key = run.emojiUrl!!
-                val size = when {
-                    run.inlineSvg != null -> when {
-                        compact -> 13.sp
-                        subReply -> 14.5.sp
-                        else -> 15.5.sp
+    val inline = remember(runs, compact, subReply, context, hiddenSpoilerIds) {
+        fun placeholderSize(run: InlineText) = when {
+            run.inlineSvg != null -> when {
+                compact -> 13.sp
+                subReply -> 14.5.sp
+                else -> 15.5.sp
+            }
+            compact -> 14.sp
+            subReply -> 16.5.sp
+            else -> 18.5.sp
+        }
+        val map = mutableMapOf<String, InlineTextContent>()
+        runs.filter { it.emojiUrl != null }.forEach { run ->
+            val key = run.emojiUrl!!
+            val isHidden = run.spoilerId != null && run.spoilerId in hiddenSpoilerIds
+            val size = placeholderSize(run)
+            if (isHidden) {
+                val hiddenKey = "$HIDDEN_SPOILER_EMOJI_PREFIX$key"
+                if (hiddenKey !in map) {
+                    map[hiddenKey] = InlineTextContent(Placeholder(size, size, PlaceholderVerticalAlign.TextCenter)) {
+                        Box(Modifier.fillMaxSize())
                     }
-                    compact -> 14.sp
-                    subReply -> 16.5.sp
-                    else -> 18.5.sp
                 }
+            } else if (key !in map) {
                 val svgBytes = run.inlineSvg?.toByteArray(StandardCharsets.UTF_8)
-                key to InlineTextContent(Placeholder(size, size, PlaceholderVerticalAlign.TextCenter)) { alt ->
+                map[key] = InlineTextContent(Placeholder(size, size, PlaceholderVerticalAlign.TextCenter)) { alt ->
                     val model: Any = if (svgBytes != null) {
                         remember(key, svgBytes) {
                             ImageRequest.Builder(context)
@@ -8305,22 +8519,101 @@ private fun RichParagraph(runs: List<InlineText>, compact: Boolean = false, subR
                     )
                 }
             }
+        }
+        map.toMap()
+    }
+    var textLayout by remember(annotated) { mutableStateOf<TextLayoutResult?>(null) }
+    val isDark = colors.isDark
+    val spoilerDrawModifier = if (hiddenRanges.isEmpty()) {
+        Modifier
+    } else {
+        Modifier.drawWithContent {
+            drawContent()
+            val layout = textLayout ?: return@drawWithContent
+            if (layout.layoutInput.text.length != annotated.length) return@drawWithContent
+            val padX = with(density) { 2.dp.toPx() }
+            val insetY = with(density) { 1.dp.toPx() }
+            val corner = with(density) { 5.dp.toPx() }
+            val strokeWidth = with(density) { 0.5.dp.toPx() }
+            val topColor = if (isDark) Color(0xFF474C57).copy(alpha = 0.93f) else Color(0xFFE0E5EC).copy(alpha = 0.93f)
+            val bottomColor = if (isDark) Color(0xFF393E48).copy(alpha = 0.95f) else Color(0xFFD0D7E2).copy(alpha = 0.95f)
+            val noiseColor = if (isDark) Color(0xFF8C94A4).copy(alpha = 0.24f) else Color(0xFF8B96A6).copy(alpha = 0.26f)
+            val borderColor = if (isDark) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.72f)
+            hiddenRanges.forEach { (rawStart, rawEnd) ->
+                val start = rawStart.coerceIn(0, layout.layoutInput.text.length - 1)
+                val end = (rawEnd - 1).coerceIn(start, layout.layoutInput.text.length - 1)
+                val startLine = layout.getLineForOffset(start)
+                val endLine = layout.getLineForOffset(end)
+                for (line in startLine..endLine) {
+                    val lineFirst = maxOf(start, layout.getLineStart(line))
+                    val lineLastExcl = minOf(rawEnd, layout.getLineEnd(line, visibleEnd = true))
+                    if (lineLastExcl <= lineFirst) continue
+                    var minX = Float.POSITIVE_INFINITY
+                    var maxX = Float.NEGATIVE_INFINITY
+                    for (offset in lineFirst until lineLastExcl) {
+                        val ch = annotated.text[offset]
+                        if (ch == '\n' || ch == '\r') continue
+                        val box = layout.getBoundingBox(offset)
+                        if (box.right > box.left) {
+                            minX = minOf(minX, box.left)
+                            maxX = maxOf(maxX, box.right)
+                        }
+                    }
+                    if (!minX.isFinite() || maxX <= minX) continue
+                    val top = layout.getLineTop(line) + insetY
+                    val bottom = (layout.getLineBottom(line) - insetY).coerceAtLeast(top + 4f)
+                    val left = (minX - padX).coerceAtLeast(0f)
+                    val width = (maxX + padX - left).coerceAtLeast(4f)
+                    val height = bottom - top
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(listOf(topColor, bottomColor), startY = top, endY = bottom),
+                        topLeft = Offset(left, top),
+                        size = androidx.compose.ui.geometry.Size(width, height),
+                        cornerRadius = CornerRadius(corner, corner),
+                    )
+                    val innerH = (height * 0.34f).coerceAtLeast(3f)
+                    val innerPad = minOf(with(density) { 4.dp.toPx() }, width * 0.2f)
+                    if (width > innerPad * 2 + 2f) {
+                        drawRoundRect(
+                            color = noiseColor,
+                            topLeft = Offset(left + innerPad, top + (height - innerH) / 2f),
+                            size = androidx.compose.ui.geometry.Size(width - innerPad * 2f, innerH),
+                            cornerRadius = CornerRadius(innerH / 2f, innerH / 2f),
+                        )
+                    }
+                    drawRoundRect(
+                        color = borderColor,
+                        topLeft = Offset(left, top),
+                        size = androidx.compose.ui.geometry.Size(width, height),
+                        cornerRadius = CornerRadius(corner, corner),
+                        style = Stroke(width = strokeWidth),
+                    )
+                }
+            }
+        }
+    }
+    val textStyle = when {
+        compact -> IosTheme.type.caption
+        subReply -> IosTheme.type.subheadline.copy(fontSize = 14.sp, lineHeight = 19.5.sp)
+        else -> IosTheme.type.body.copy(fontSize = 15.5.sp, lineHeight = 22.sp)
     }
     key(resetKey) {
-        when {
-            compact -> Text(annotated, style = IosTheme.type.caption, inlineContent = inline)
-            subReply -> DecryptableSelection {
+        if (compact) {
+            Text(
+                annotated,
+                style = textStyle,
+                inlineContent = inline,
+                onTextLayout = { textLayout = it },
+                modifier = spoilerDrawModifier,
+            )
+        } else {
+            DecryptableSelection {
                 Text(
                     annotated,
-                    style = IosTheme.type.subheadline.copy(fontSize = 14.sp, lineHeight = 19.5.sp),
+                    style = textStyle,
                     inlineContent = inline,
-                )
-            }
-            else -> DecryptableSelection {
-                Text(
-                    annotated,
-                    style = IosTheme.type.body.copy(fontSize = 15.5.sp, lineHeight = 22.sp),
-                    inlineContent = inline,
+                    onTextLayout = { textLayout = it },
+                    modifier = spoilerDrawModifier,
                 )
             }
         }
@@ -10590,6 +10883,7 @@ private fun containsHeading(blocks: List<CookedBlock>, anchor: String): Boolean 
         is CookedBlock.Heading -> it.anchor == anchor
         is CookedBlock.Quote -> containsHeading(it.blocks, anchor)
         is CookedBlock.Details -> containsHeading(it.blocks, anchor)
+        is CookedBlock.Spoiler -> containsHeading(it.blocks, anchor)
         is CookedBlock.Table -> it.rows.any { row -> row.any { cell -> containsHeading(cell.blocks, anchor) } }
         is CookedBlock.ListBlock -> it.entries.any { entry -> containsHeading(entry, anchor) }
         else -> false
@@ -10601,6 +10895,7 @@ private fun collectHeadings(blocks: List<CookedBlock>): List<CookedBlock.Heading
         is CookedBlock.Heading -> listOf(it)
         is CookedBlock.Quote -> collectHeadings(it.blocks)
         is CookedBlock.Details -> collectHeadings(it.blocks)
+        is CookedBlock.Spoiler -> collectHeadings(it.blocks)
         is CookedBlock.Table -> it.rows.flatMap { row -> row.flatMap { cell -> collectHeadings(cell.blocks) } }
         is CookedBlock.ListBlock -> it.entries.flatMap(::collectHeadings)
         else -> emptyList()

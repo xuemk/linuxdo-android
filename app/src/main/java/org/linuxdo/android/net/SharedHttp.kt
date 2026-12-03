@@ -919,6 +919,14 @@ internal object ZoneRequestLedger {
     private const val KEEP_MS = 60_000L
     private const val MAX_EVENTS = 3_000
     private const val SNAPSHOT_LOG_INTERVAL_MS = 5_000L
+    private const val FG_WINDOW_10S_MAX = 4
+    private const val FG_WINDOW_30S_MAX = 8
+    private const val FG_POST_OAUTH_30S_MAX = 7
+    private const val FG_MIN_GAP_MS = 380L
+    private const val FG_HIGH_WATER_GAP_MS = 1_400L
+    private const val BG_WINDOW_10S_MAX = 2
+    private const val BG_WINDOW_30S_MAX = 4
+    private const val BG_MIN_GAP_MS = 2_000L
     private val labels = arrayOf("主站接口", "子站接口", "头像/图片", "表情")
     private val imageExtensions = listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg", ".ico")
     private val events = java.util.ArrayDeque<Pair<Long, Int>>()
@@ -928,6 +936,7 @@ internal object ZoneRequestLedger {
         val host = url.host.lowercase()
         if (host != Config.HOST && !host.endsWith(".${Config.HOST}")) return
         val path = url.encodedPath
+        if (host != Config.HOST && path.startsWith("/message-bus/")) return
         val lowerPath = path.lowercase()
         val category = when {
             path.startsWith("/images/emoji/") || path.startsWith("/svg-sprite/") -> 3
@@ -936,8 +945,8 @@ internal object ZoneRequestLedger {
             host == Config.HOST -> 0
             else -> 1
         }
-        val now = android.os.SystemClock.elapsedRealtime()
         synchronized(events) {
+            val now = android.os.SystemClock.elapsedRealtime()
             events.addLast(now to category)
             trimLocked(now)
         }
@@ -965,6 +974,57 @@ internal object ZoneRequestLedger {
         return synchronized(events) {
             trimLocked(now)
             events.count { (time, _) -> now - time <= windowMs }
+        }
+    }
+
+    /** 最近 [windowMs] 内发往 *.linux.do 业务接口（主站/子站，不含静态头像、图片与表情）的请求次数。 */
+    fun recentApiCount(windowMs: Long): Int {
+        val now = android.os.SystemClock.elapsedRealtime()
+        return synchronized(events) {
+            trimLocked(now)
+            events.count { (time, category) -> category <= 1 && now - time <= windowMs }
+        }
+    }
+
+    /**
+     * 基于 *.linux.do 业务接口（主站 + connect/credit/cdk）近 10s/30s 真实滑窗计数，
+     * 返回建议继续等待的毫秒数（0 表示当前安全可立即发出）。静态头像/图片/表情不计入。
+     */
+    fun nextZoneApiWaitMs(present: Boolean, postOAuthActive: Boolean): Long {
+        val now = android.os.SystemClock.elapsedRealtime()
+        return synchronized(events) {
+            trimLocked(now)
+            val apiTimes = mutableListOf<Long>()
+            events.forEach { (time, category) ->
+                if (category <= 1) apiTimes.add(time)
+            }
+            if (apiTimes.isEmpty()) return@synchronized 0L
+            apiTimes.sort()
+            val count30s = apiTimes.count { now - it < 30_000L }
+            val minGapMs = if (present) {
+                if (postOAuthActive || count30s >= 5) FG_HIGH_WATER_GAP_MS else FG_MIN_GAP_MS
+            } else {
+                BG_MIN_GAP_MS
+            }
+            val gapWait = (apiTimes.last() + minGapMs - now).coerceAtLeast(0L)
+
+            val max10s = if (present) FG_WINDOW_10S_MAX else BG_WINDOW_10S_MAX
+            val window10s = apiTimes.filter { now - it < 10_000L }
+            val wait10s = if (window10s.size >= max10s) {
+                (window10s[window10s.size - max10s] + 10_150L - now).coerceAtLeast(0L)
+            } else 0L
+
+            val max30s = when {
+                !present -> BG_WINDOW_30S_MAX
+                postOAuthActive -> FG_POST_OAUTH_30S_MAX
+                else -> FG_WINDOW_30S_MAX
+            }
+            val window30s = apiTimes.filter { now - it < 30_000L }
+            val wait30s = if (window30s.size >= max30s) {
+                (window30s[window30s.size - max30s] + 30_250L - now).coerceAtLeast(0L)
+            } else 0L
+
+            maxOf(gapWait, wait10s, wait30s, 0L)
         }
     }
 

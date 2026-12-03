@@ -139,14 +139,50 @@ object Config {
         return normalized
     }
 
-    /** 应用版本检查与升级（公开 APK 分发仓库 xuemk/linuxdo-android 根目录 version.json）。 */
+    /** 应用版本检查与升级（CF CDN -> OCI-2 直连 -> OCI-1 热备 -> jsDelivr -> GitHub 上游）。 */
     val UPDATE_VERSION_JSON_URLS = listOf(
-        "https://api.github.com/repos/xuemk/linuxdo-android/contents/version.json",
-        "https://raw.githubusercontent.com/xuemk/linuxdo-android/master/version.json",
+        "https://dl.mkx.cc.cd/version.json",
+        "https://dl-us.mkx.cc.cd:8443/version.json",
+        "https://dl-us1.mkx.cc.cd:8443/version.json",
         "https://fastly.jsdelivr.net/gh/xuemk/linuxdo-android@master/version.json",
+        "https://raw.githubusercontent.com/xuemk/linuxdo-android/master/version.json",
+        "https://api.github.com/repos/xuemk/linuxdo-android/contents/version.json",
     )
     const val UPDATE_RELEASES_API_URL = "https://api.github.com/repos/xuemk/linuxdo-android/releases/latest"
     const val UPDATE_RELEASES_PAGE_URL = "https://github.com/xuemk/linuxdo-android/releases/latest"
+
+    private const val MIRROR_CDN_BASE = "https://dl.mkx.cc.cd"
+    private const val MIRROR_DIRECT_PRIMARY = "https://dl-us.mkx.cc.cd:8443"
+    private const val MIRROR_DIRECT_STANDBY = "https://dl-us1.mkx.cc.cd:8443"
+    private const val GITHUB_DOWNLOAD_PREFIX = "https://github.com/xuemk/linuxdo-android/releases/download/"
+
+    /**
+     * 从任意 APK 地址生成有序的 4 级容灾下载列表：
+     * CF CDN -> OCI-2 直连 -> OCI-1 热备 -> GitHub 原链。
+     */
+    fun resolveApkDownloadCandidates(apkUrl: String): List<String> {
+        val trimmed = apkUrl.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val relRaw = when {
+            trimmed.startsWith(GITHUB_DOWNLOAD_PREFIX, ignoreCase = true) ->
+                trimmed.substring(GITHUB_DOWNLOAD_PREFIX.length)
+            trimmed.startsWith("$MIRROR_CDN_BASE/releases/", ignoreCase = true) ->
+                trimmed.substring("$MIRROR_CDN_BASE/releases/".length)
+            trimmed.startsWith("$MIRROR_DIRECT_PRIMARY/releases/", ignoreCase = true) ->
+                trimmed.substring("$MIRROR_DIRECT_PRIMARY/releases/".length)
+            trimmed.startsWith("$MIRROR_DIRECT_STANDBY/releases/", ignoreCase = true) ->
+                trimmed.substring("$MIRROR_DIRECT_STANDBY/releases/".length)
+            else -> return listOf(trimmed)
+        }
+        val rel = relRaw.substringBefore("?").substringBefore("#").trimStart('/')
+        if (rel.isEmpty()) return listOf(trimmed)
+        return listOf(
+            "$MIRROR_CDN_BASE/releases/$rel",
+            "$MIRROR_DIRECT_PRIMARY/releases/$rel",
+            "$MIRROR_DIRECT_STANDBY/releases/$rel",
+            "$GITHUB_DOWNLOAD_PREFIX$rel",
+        ).distinct()
+    }
 
     /**
      * 远端 version.json 尚未推送到仓库时的本地兜底清单（与根目录 version.json 保持一致，便于本地预演测试）。

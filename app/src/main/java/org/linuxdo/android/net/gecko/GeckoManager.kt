@@ -42,6 +42,16 @@ object GeckoManager {
         "COALESCE(originAttributes, '') NOT LIKE '%privateBrowsingId=%'"
     private var runtime: GeckoRuntime? = null
 
+    /**
+     * 取当前实际生效的 DoH 节点 URL：优先取故障转移协调器活跃代次绑定的健康节点，
+     * 避免自动容灾切换后 GeckoView 仍死守用户持久化的旧节点 URL。
+     */
+    private fun resolveEffectiveDohUri(container: org.linuxdo.android.AppContainer?): String {
+        val activeEpochUrl = container?.dohCoordinator?.currentEpoch?.get()?.server?.url?.takeIf { it.isNotBlank() }
+        if (activeEpochUrl != null) return activeEpochUrl
+        return container?.sessionStore?.getDohServerUrl()?.takeIf { it.isNotBlank() } ?: DohPresets.DEFAULT.url
+    }
+
     fun refreshNetworkSettings(context: Context) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             Handler(Looper.getMainLooper()).post { refreshNetworkSettings(context.applicationContext) }
@@ -50,7 +60,7 @@ object GeckoManager {
         val rt = runtime ?: return
         val container = (context.applicationContext as? App)?.container ?: return
         val store = container.sessionStore
-        val dohUri = store.getDohServerUrl()?.takeIf { it.isNotBlank() } ?: DohPresets.DEFAULT.url
+        val dohUri = resolveEffectiveDohUri(container)
         val useDoh = store.isDohEnabled() &&
             !container.networkMonitor.detect().shouldYieldToSystem(store.isDohForceOverProxyEnabled())
         rt.settings.setTrustedRecursiveResolverUri(dohUri)
@@ -68,7 +78,7 @@ object GeckoManager {
         check(Looper.myLooper() == Looper.getMainLooper()) { "只能在主线程初始化 GeckoRuntime" }
         val container = (context.applicationContext as? App)?.container
         val store = container?.sessionStore
-        val dohUri = store?.getDohServerUrl()?.takeIf { it.isNotBlank() } ?: DohPresets.DEFAULT.url
+        val dohUri = resolveEffectiveDohUri(container)
         val useDoh = store?.isDohEnabled() != false &&
             container?.networkMonitor?.detect()?.shouldYieldToSystem(store?.isDohForceOverProxyEnabled() == true) != true
         val trrMode = if (useDoh) GeckoRuntimeSettings.TRR_MODE_ONLY else GeckoRuntimeSettings.TRR_MODE_DISABLED
@@ -122,7 +132,7 @@ object GeckoManager {
     fun runtimeNetworkSummary(context: Context): String {
         val container = (context.applicationContext as? App)?.container
         val store = container?.sessionStore
-        val dohUri = store?.getDohServerUrl()?.takeIf { it.isNotBlank() } ?: DohPresets.DEFAULT.url
+        val dohUri = resolveEffectiveDohUri(container)
         val pauseDoh = container?.networkMonitor?.detect()?.shouldPauseDoh == true
         val forceOverProxy = store?.isDohForceOverProxyEnabled() == true
         val useDoh = store?.isDohEnabled() != false &&

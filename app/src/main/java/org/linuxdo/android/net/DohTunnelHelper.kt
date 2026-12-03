@@ -23,18 +23,39 @@ fun loadDohServers(store: DohConfigProvider): List<DohServer> {
                     } else {
                         rawUrl
                     }
-                    val name = obj.optString("name").ifBlank { url }
-                    val isCustom = obj.optBoolean("isCustom", false)
+                    val matchedPreset = presetsMap[url.trimEnd('/')]
+                    val name = obj.optString("name").ifBlank { matchedPreset?.name ?: url }
+                    // 若 URL 命中官方预设（如测试期手动添加过的同名节点），自动归一为内置预设并继承预设引导 IP
+                    val isCustom = if (matchedPreset != null) false else obj.optBoolean("isCustom", false)
                     val jsonIps = obj.optJSONArray("bootstrapIps")?.let { ipsArr ->
                         (0 until ipsArr.length()).mapNotNull { idx -> ipsArr.optString(idx).takeIf { it.isNotBlank() } }
                     } ?: emptyList()
-                    val matchedPreset = presetsMap[url.trimEnd('/')]
                     val finalIps = if (jsonIps.isNotEmpty()) jsonIps else (matchedPreset?.bootstrapIps ?: emptyList())
-                    DohServer(url = url, name = name, bootstrapIps = finalIps, isCustom = isCustom)
-                }
+                    DohServer(url = matchedPreset?.url ?: url, name = name, bootstrapIps = finalIps, isCustom = isCustom)
+                }.distinctBy { it.id }
             }
         }.getOrNull()
-        if (!parsed.isNullOrEmpty()) return parsed
+        if (!parsed.isNullOrEmpty()) {
+            if (!store.isBackupDohPresetMigrated()) {
+                val existingIds = parsed.map { it.id }.toSet()
+                val missingPresets = DohPresets.ALL.filter { it.id !in existingIds }
+                val merged = if (missingPresets.isNotEmpty()) parsed + missingPresets else parsed
+                val serialized = JSONArray().apply {
+                    merged.forEach { s ->
+                        put(org.json.JSONObject().apply {
+                            put("url", s.url)
+                            put("name", s.name)
+                            put("isCustom", s.isCustom)
+                            if (s.bootstrapIps.isNotEmpty()) put("bootstrapIps", JSONArray(s.bootstrapIps))
+                        })
+                    }
+                }.toString()
+                store.saveMigratedDohServersJson(serialized)
+                store.markBackupDohPresetMigrated()
+                return merged
+            }
+            return parsed
+        }
     }
 
     // 兼容旧版仅存自定义节点的情形
@@ -57,10 +78,12 @@ fun loadDohServers(store: DohConfigProvider): List<DohServer> {
         }.getOrDefault(emptyList())
         if (parsedCustom.isNotEmpty()) {
             val existingIds = parsedCustom.map { it.id }.toSet()
+            if (!store.isBackupDohPresetMigrated()) store.markBackupDohPresetMigrated()
             return parsedCustom + DohPresets.ALL.filter { it.id !in existingIds }
         }
     }
 
+    if (!store.isBackupDohPresetMigrated()) store.markBackupDohPresetMigrated()
     return DohPresets.ALL
 }
 
@@ -77,7 +100,7 @@ fun buildDohDns(store: DohConfigProvider): AdaptiveDohDns {
         bootstrapClient = buildBootstrapClient(),
         autoFailover = autoFailover,
     ).also { dns ->
-        val selected = allServers.firstOrNull { it.url == selectedUrl } ?: allServers.firstOrNull()
+        val selected = allServers.firstOrNull { it.id == selectedUrl.trimEnd('/') } ?: allServers.firstOrNull()
         if (selected != null) dns.primaryServerId = selected.id
     }
 }
@@ -89,7 +112,7 @@ fun buildActiveDohTransport(store: DohConfigProvider): DohTransport? {
     return runCatching {
         val allServers = loadDohServers(store)
         val selectedUrl = store.getDohServerUrl() ?: DohPresets.DEFAULT.url
-        val selected = allServers.firstOrNull { it.url == selectedUrl } ?: allServers.firstOrNull()
+        val selected = allServers.firstOrNull { it.id == selectedUrl.trimEnd('/') } ?: allServers.firstOrNull()
         if (selected != null) {
             DohTransport(selected)
         } else {

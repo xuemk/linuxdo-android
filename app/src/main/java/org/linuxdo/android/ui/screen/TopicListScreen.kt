@@ -2167,6 +2167,9 @@ internal fun cleanExcerpt(rawHtmlOrText: String?): String? {
     val parsed = try {
         val doc = Jsoup.parseBodyFragment(rawHtmlOrText)
         doc.select(".lightbox-wrapper, .lightbox, .meta, .informations, .filename, img:not(.emoji), svg, video, audio").remove()
+        doc.select(".spoiler, .spoiled, .spoiler-blurred").forEach { el ->
+            el.replaceWith(org.jsoup.nodes.TextNode(" [隐藏内容] "))
+        }
         doc.select("img.emoji").forEach { img ->
             val alt = img.attr("alt")
             val converted = renderOrFilterEmojiShortcodes(alt).orEmpty()

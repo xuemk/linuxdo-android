@@ -1738,6 +1738,17 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         }
     }
 
+    override fun isBackupDohPresetMigrated(): Boolean =
+        plainPrefs.getBoolean(KEY_DOH_BACKUP_PRESET_MIGRATED_V1, false)
+
+    override fun markBackupDohPresetMigrated() {
+        plainPrefs.edit().putBoolean(KEY_DOH_BACKUP_PRESET_MIGRATED_V1, true).apply()
+    }
+
+    override fun saveMigratedDohServersJson(json: String) {
+        setDohServersJson(json)
+    }
+
     /**
      * 用户自定义节点的 JSON 序列化串（旧版兼容）。
      */
@@ -1808,6 +1819,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         const val KEY_DOH_SERVERS_JSON = "doh_servers_json"
         const val KEY_DOH_CUSTOM_SERVERS_JSON = "doh_custom_servers_json"
         const val KEY_DOH_FORCE_OVER_PROXY = "doh_force_over_proxy"
+        const val KEY_DOH_BACKUP_PRESET_MIGRATED_V1 = "doh_backup_preset_migrated_v1"
         const val KEY_FEED_GRAPHIC_MODE = "feed_graphic_mode"
         const val KEY_FEED_DISPLAY_MODE = "feed_display_mode"
         const val KEY_SKIN_PRESET = "skin_preset"

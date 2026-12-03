@@ -307,6 +307,7 @@ class AppContainer(context: Context) {
             val label = epochLabel(epoch)
             okHttpTransport.updateClient(epoch.client, label)
             userApiKeyAuthService.updateClient(epoch.client)
+            org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(context)
             diagnostics.log("网络链路: 切换到 $label")
         }
         networkMonitor.onDefaultNetworkChanged = {

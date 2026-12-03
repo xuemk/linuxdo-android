@@ -377,7 +377,7 @@ class DohFailoverCoordinator(
     private fun resolveInitialServer(): DohServer {
         val allServers = loadDohServers(store)
         val selectedUrl = store.getDohServerUrl() ?: DohPresets.DEFAULT.url
-        return allServers.firstOrNull { it.url == selectedUrl } ?: allServers.firstOrNull() ?: DohPresets.DEFAULT
+        return allServers.firstOrNull { it.id == selectedUrl.trimEnd('/') } ?: allServers.firstOrNull() ?: DohPresets.DEFAULT
     }
 
     private fun selectNextHealthyServer(current: DohServer): DohServer {

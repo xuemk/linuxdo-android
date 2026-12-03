@@ -22,6 +22,7 @@ import okhttp3.Request
 import org.linuxdo.android.App
 import org.linuxdo.android.BuildConfig
 import java.io.File
+import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -59,6 +60,11 @@ object ApkUpdateInstaller {
         data class Success(val file: File) : Result
         data class Failure(val message: String) : Result
     }
+
+    data class TextResponse(
+        val finalUrl: String,
+        val body: String,
+    )
 
     sealed interface InstallStartResult {
         data class SessionCommitted(val sessionId: Int) : InstallStartResult
@@ -187,16 +193,86 @@ object ApkUpdateInstaller {
         }
     }
 
+    suspend fun fetchTextResponse(
+        url: String,
+        userAgent: String,
+        accept: String,
+    ): TextResponse = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", accept)
+            .header("Cache-Control", "no-cache")
+            .header("User-Agent", userAgent)
+            .get()
+            .build()
+        manifestClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Manifest HTTP ${resp.code}")
+            }
+            TextResponse(
+                finalUrl = resp.request.url.toString(),
+                body = resp.body?.string().orEmpty(),
+            )
+        }
+    }
+
+    suspend fun fetchText(url: String, userAgent: String, accept: String): String =
+        fetchTextResponse(url = url, userAgent = userAgent, accept = accept).body
+
+    /**
+     * 按候选地址列表顺序尝试下载安装包，单节点失败（建连超时、HTTP 错误、连接中断或校验不一致）
+     * 时自动顺延切换下一备用节点。
+     */
+    suspend fun downloadWithFallback(
+        context: Context,
+        urls: List<String>,
+        expectedSha256: String?,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): Result {
+        val candidates = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (candidates.isEmpty()) {
+            return Result.Failure("下载失败：无可用下载地址")
+        }
+        val appContext = context.applicationContext
+        var lastFailure: Result.Failure? = null
+        for ((index, candidate) in candidates.withIndex()) {
+            coroutineContext.ensureActive()
+            if (index > 0) {
+                logDiag(
+                    appContext,
+                    "[应用内更新] 切换备用下载节点 (${index + 1}/${candidates.size}): $candidate",
+                )
+                onProgress(0L, 0L)
+            }
+            when (val res = download(appContext, candidate, expectedSha256, onProgress)) {
+                is Result.Success -> return res
+                is Result.Failure -> lastFailure = res
+            }
+        }
+        return lastFailure ?: Result.Failure("下载失败：无可用下载地址")
+    }
+
+    private val manifestClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
     /**
      * 外站安装包下载专用客户端，与论坛主站 `container.httpClient` 彻底解耦：
      * - 不经过 `DohTransport`（Rustls ECH / Proxy.NO_PROXY）与 `AnycastDns`；
-     * - 不挂载 `DohFailoverInterceptor`，避免 GitHub 传输抖动误触发论坛 DoH 节点切换；
-     * - 遵循系统 DNS 与系统代理/VPN，并允许连接层失败自动重试。
+     * - 不挂载 `DohFailoverInterceptor`，避免外站传输抖动误触发论坛 DoH 节点切换；
+     * - 遵循系统 DNS 与系统代理/VPN，收紧建连超时以便主节点故障时快速切换热备。
      */
     private val downloadClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.MILLISECONDS)
             .followRedirects(true)

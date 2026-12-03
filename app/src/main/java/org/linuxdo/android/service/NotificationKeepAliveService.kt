@@ -323,11 +323,14 @@ class NotificationKeepAliveService : Service() {
                     break
                 }
 
-                acquireShortWakeLock(12_000L)
-                try {
-                    NotificationWorker.pollOnceWithLagRetry(this@NotificationKeepAliveService, currentStore)
-                } finally {
-                    releaseWakeLockSafely()
+                // App 在前台亮屏时已有前台通知轮询与交互保护，跳过保活服务周期抢锁和重复拉取。
+                if (!currentStore.isAppInForeground()) {
+                    acquireShortWakeLock(12_000L)
+                    try {
+                        NotificationWorker.pollOnceWithLagRetry(this@NotificationKeepAliveService, currentStore)
+                    } finally {
+                        releaseWakeLockSafely()
+                    }
                 }
 
                 val intervalSec = currentStore.getCustomRealtimeSeconds().coerceIn(5, 60)

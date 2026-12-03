@@ -21,4 +21,9 @@ interface DohConfigProvider {
 
     /** 是否在开启系统代理/VPN 时强制保持 DoH + ECH 直连 */
     fun isDohForceOverProxyEnabled(): Boolean = false
+
+    /** 是否已完成新增预设节点的一次性迁移注入（防用户手动删除后被强行复活） */
+    fun isBackupDohPresetMigrated(): Boolean = true
+    fun markBackupDohPresetMigrated() {}
+    fun saveMigratedDohServersJson(json: String) {}
 }

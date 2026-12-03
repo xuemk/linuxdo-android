@@ -544,14 +544,14 @@ fun ProfileScreen(
     val nearEnd by remember { derivedStateOf {
         (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) >= list.layoutInfo.totalItemsCount - 3
     } }
+    LaunchedEffect(active, username) {
+        if (active && !notificationOnly && !username.isNullOrBlank()) onRefreshUserBadges?.invoke()
+    }
     LaunchedEffect(section, active) {
         if (active) {
             onLoad(section, section == ProfileSection.Notifications && !notificationOnly, false)
             if (section != ProfileSection.Summary && !notificationOnly && summaryFields.isEmpty()) {
                 onLoad(ProfileSection.Summary, false, false)
-            }
-            if (section != ProfileSection.Summary && !notificationOnly && userBadges == null && !isUserBadgesLoading) {
-                onRefreshUserBadges?.invoke()
             }
             if (!notificationOnly) {
                 kotlinx.coroutines.delay(600L)
@@ -3655,7 +3655,7 @@ fun SettingsScreen(
                     dohServers.forEachIndexed { idx, server ->
                         if (idx > 0) IosDivider(startIndent = 42.dp)
                         val latencyMs = dohLatencies[server.id]
-                        val isSelected = server.url == selectedDohServerUrl
+                        val isSelected = server.id == selectedDohServerUrl.trimEnd('/')
 
                         Row(
                             modifier = Modifier
@@ -3910,7 +3910,7 @@ fun SettingsScreen(
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { showResetConfirmDialog = false },
                     title = { Text("恢复默认预设") },
-                    text = { Text("确定要将 DoH 节点列表恢复为官方默认预设（始皇DoH、社区优选DoH）吗？此操作将清除自定义节点与修改。") },
+                    text = { Text("确定要将 DoH 节点列表恢复为官方默认预设（始皇DoH、L站专属、自建备灾）吗？此操作将清除自定义节点与修改。") },
                     confirmButton = {
                         androidx.compose.material3.TextButton(
                             onClick = {
@@ -10295,16 +10295,22 @@ fun UserBadgesSectionCard(
                     }
                 }
             } else if (filteredList.isEmpty()) {
+                val canRetry = badges == null && onRefresh != null
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(120.dp),
+                        .height(120.dp)
+                        .then(if (canRetry) Modifier.clickable { onRefresh?.invoke() } else Modifier),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (selectedTab == BadgeFilterTab.Earned) "暂无已解锁的徽章" else "暂无徽章数据",
+                        text = when {
+                            selectedTab == BadgeFilterTab.Earned -> "暂无已解锁的徽章"
+                            canRetry -> "暂无徽章数据，点击重试"
+                            else -> "暂无徽章数据"
+                        },
                         style = IosTheme.type.caption,
-                        color = IosTheme.colors.secondaryLabel,
+                        color = if (canRetry) IosTheme.colors.accent else IosTheme.colors.secondaryLabel,
                     )
                 }
             } else {

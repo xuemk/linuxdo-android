@@ -2428,22 +2428,33 @@ class TopicRepository(
         return legacy
     }
 
-    private val userBadgesCache = java.util.concurrent.ConcurrentHashMap<String, List<UserBadgeItem>>()
+    @Serializable
+    data class CachedUserBadges(val badges: List<UserBadgeItem>, val updatedAt: Long = 0L) {
+        fun isFresh(): Boolean = updatedAt > 0L && System.currentTimeMillis() - updatedAt in 0L until 600_000L
+    }
 
-    fun getCachedUserBadges(username: String): List<UserBadgeItem>? {
+    private val userBadgesCache = ConcurrentHashMap<String, CachedUserBadges>()
+
+    fun getCachedUserBadges(username: String): CachedUserBadges? {
         val key = username.lowercase().trim().removePrefix("@")
         userBadgesCache[key]?.let { return it }
         val raw = sessionStore?.getString("user_badges_$key") ?: return null
-        return runCatching { json.decodeFromString<List<UserBadgeItem>>(raw) }.getOrNull()?.also {
-            userBadgesCache[key] = it
-        }
+        return runCatching {
+            val data = json.parseToJsonElement(raw)
+            if (data is JsonArray) {
+                // 旧版只保存列表，可能在请求失败时写入空数组。
+                val badges = json.decodeFromJsonElement<List<UserBadgeItem>>(data)
+                badges.takeIf { it.isNotEmpty() }?.let { CachedUserBadges(it) }
+            } else {
+                json.decodeFromJsonElement<CachedUserBadges>(data)
+            }
+        }.getOrNull()?.let { userBadgesCache.putIfAbsent(key, it) ?: it }
     }
 
-    fun saveCachedUserBadges(username: String, badges: List<UserBadgeItem>) {
-        val key = username.lowercase().trim().removePrefix("@")
-        userBadgesCache[key] = badges
+    private fun saveCachedUserBadges(key: String, snapshot: CachedUserBadges) {
+        userBadgesCache[key] = snapshot
         runCatching {
-            sessionStore?.putString("user_badges_$key", json.encodeToString(badges))
+            sessionStore?.putString("user_badges_$key", json.encodeToString(snapshot))
         }
     }
 
@@ -3717,11 +3728,12 @@ class TopicRepository(
         cursor: Int,
         notificationFilter: NotificationFilter = NotificationFilter.All,
         excludeIds: Set<String> = emptySet(),
+        present: Boolean = true,
     ): ProfilePage {
         val userPath = encode(username)
         return when (section) {
             ProfileSection.Summary -> {
-                val root = objectRequest("/u/$userPath/summary.json")
+                val root = objectRequest("/u/$userPath/summary.json", present = present)
                 val summary = root["user_summary"] as? JsonObject ?: JsonObject(emptyMap())
                 val metrics = listOf("days_visited" to "访问天数", "time_read" to "阅读时长",
                     "topics_entered" to "浏览话题", "posts_read_count" to "已读帖子",
@@ -3734,13 +3746,13 @@ class TopicRepository(
                 })
             }
             ProfileSection.Account -> {
-                val user = objectRequest("/u/$userPath.json")["user"] as? JsonObject ?: error("账号信息格式不正确")
+                val user = objectRequest("/u/$userPath.json", present = present)["user"] as? JsonObject ?: error("账号信息格式不正确")
                 (user["gamification_score"] as? JsonPrimitive)?.intOrNull?.let { score ->
                     saveCachedGamificationScore(username, score)
                 }
                 // 固定只有这两个请求,第二个走突发间隔。并发没有意义 —— gate 是全局串行锁,
                 // async 出去也只会卡在同一把锁上,真正的开销是锁后的节流等待。
-                val emails = objectRequest("/u/$userPath/emails.json", burst = true)
+                val emails = objectRequest("/u/$userPath/emails.json", burst = true, present = present)
                 ProfilePage(fields = listOf(
                     "用户名" to user.text("username").ifBlank { username },
                     "显示名称" to user.text("name").ifBlank { "未设置" },
@@ -3753,7 +3765,7 @@ class TopicRepository(
                 ))
             }
             ProfileSection.Activity -> {
-                val actions = objectRequest("/user_actions.json?username=$userPath&offset=${cursor * 30}&limit=30").objects("user_actions")
+                val actions = objectRequest("/user_actions.json?username=$userPath&offset=${cursor * 30}&limit=30", present = present).objects("user_actions")
                 ProfilePage(entries = actions.mapIndexed { index, action ->
                     ProfileEntry("${cursor * 30 + index}:${action.text("post_id")}",
                         action.text("title").ifBlank { "社区活动" },
@@ -3763,9 +3775,9 @@ class TopicRepository(
                         postNumber = action.text("post_number").toIntOrNull()?.takeIf { it > 0 })
                 }, hasMore = actions.size >= 30, nextCursor = cursor + 1)
             }
-            ProfileSection.Notifications -> fetchNotifications(cursor, notificationFilter, excludeIds)
+            ProfileSection.Notifications -> fetchNotifications(cursor, notificationFilter, excludeIds, present = present)
             ProfileSection.Messages -> {
-                val result = toPage(json.decodeFromString(request("/topics/private-messages/$userPath.json?page=$cursor")))
+                val result = toPage(json.decodeFromString(request("/topics/private-messages/$userPath.json?page=$cursor", present = present)))
                 ProfilePage(entries = result.items.map { item -> ProfileEntry(item.topic.id.toString(), item.topic.title,
                     "${item.topic.replyCount} 回复 · ${item.topic.lastPostedAt?.take(10).orEmpty()}", item.topic.id,
                     unread = item.topic.unseen, avatarUrl = item.avatarUrl, actor = item.authorUsername) },
@@ -3930,20 +3942,26 @@ class TopicRepository(
         )
     }
 
-    @Volatile private var cachedAllBadgesRaw: Pair<Long, JsonObject?>? = null
+    @Volatile private var cachedAllBadgesRaw: Pair<Long, JsonObject>? = null
     private val allBadgesGate = Mutex()
 
-    private suspend fun getAllBadgesRaw(): JsonObject? {
+    private suspend fun getAllBadgesRaw(present: Boolean = false): JsonObject? {
         val now = SystemClock.elapsedRealtime()
         cachedAllBadgesRaw?.let { (time, data) ->
-            if (now - time < 1_800_000L && data != null) return data
+            if (now - time < 1_800_000L) return data
         }
         return allBadgesGate.withLock {
             val second = cachedAllBadgesRaw
-            if (second != null && SystemClock.elapsedRealtime() - second.first < 1_800_000L && second.second != null) {
+            if (second != null && SystemClock.elapsedRealtime() - second.first < 1_800_000L) {
                 return@withLock second.second
             }
-            val fetched = runCatching { objectRequest("/badges.json", present = false, retryAllowed = false) }.getOrNull()
+            val fetched = try {
+                objectRequest("/badges.json", present = present, retryAllowed = present).takeIf { it["badges"] is JsonArray }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
             if (fetched != null) {
                 cachedAllBadgesRaw = Pair(SystemClock.elapsedRealtime(), fetched)
             }
@@ -3951,52 +3969,41 @@ class TopicRepository(
         }
     }
 
-    private val userBadgesMemoryCache = ConcurrentHashMap<String, Pair<Long, List<UserBadgeItem>>>()
-    private val inFlightUserBadges = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<List<UserBadgeItem>>>()
+    private val userBadgesGates = ConcurrentHashMap<String, Mutex>()
 
     /**
      * 获取用户徽章数据：
-     * 1. 内存 10m 缓存防刷 + In-flight Single-Flight 去重，避免切 Tab 重复拉取触发 429；
+     * 1. 按账号复用 10 分钟内的本地结果，串行更新同一账号；
      * 2. 请求官方接口 /user-badges/{username}.json?grouped=true 获取用户已获得的徽章；
      * 3. 请求全站徽章池 /badges.json (带 30m 内存缓存) 补全未获得的徽章；
      * 4. 严格使用官方名称、描述 (HTML 清洗) 与图标/图片；
      * 5. 优先排序已获取的徽章，后排未获取的徽章。
      */
-    suspend fun fetchUserBadges(username: String, forceRefresh: Boolean = false): List<UserBadgeItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchUserBadges(
+        username: String,
+        forceRefresh: Boolean = false,
+        present: Boolean = false,
+    ): List<UserBadgeItem> = withContext(Dispatchers.IO) {
         val key = username.lowercase().trim().removePrefix("@")
-        val now = SystemClock.elapsedRealtime()
-        if (!forceRefresh) {
-            userBadgesMemoryCache[key]?.let { (time, list) ->
-                if (now - time < 600_000L && list.isNotEmpty()) {
-                    return@withContext list
-                }
-            }
+        userBadgesGates.computeIfAbsent(key) { Mutex() }.withLock {
+            val cached = getCachedUserBadges(key)
+            if (!forceRefresh && cached != null && cached.isFresh()) return@withLock cached.badges
+            doFetchUserBadges(key, cached?.badges.orEmpty(), present = present)
         }
-        val inFlight = inFlightUserBadges[key]
-        if (inFlight != null && inFlight.isActive) {
-            return@withContext inFlight.await()
-        }
-        val deferred = async {
-            try {
-                doFetchUserBadges(username)
-            } finally {
-                inFlightUserBadges.remove(key)
-            }
-        }
-        inFlightUserBadges[key] = deferred
-        deferred.await()
     }
 
-    private suspend fun doFetchUserBadges(username: String): List<UserBadgeItem> {
-        val key = username.lowercase().trim().removePrefix("@")
-        val userPath = URLEncoder.encode(username, "UTF-8")
-        val userBadgesRaw = runCatching {
-            objectRequest("/user-badges/$userPath.json?grouped=true", present = false, retryAllowed = false)
-        }.getOrNull()
+    private suspend fun doFetchUserBadges(
+        key: String,
+        cachedBadges: List<UserBadgeItem>,
+        present: Boolean = false,
+    ): List<UserBadgeItem> {
+        val userPath = encode(key)
+        val userBadgesRaw = objectRequest("/user-badges/$userPath.json?grouped=true", present = present, retryAllowed = present)
+        check(userBadgesRaw["user_badges"] is JsonArray) { "缺少用户徽章数据" }
 
-        val allBadgesRaw = getAllBadgesRaw()
+        val allBadgesRaw = getAllBadgesRaw(present = present)
 
-        val userBadgesList = userBadgesRaw?.objects("user_badges").orEmpty()
+        val userBadgesList = userBadgesRaw.objects("user_badges")
         val earnedMap = mutableMapOf<Long, Pair<String?, Int>>() // badgeId -> (grantedAt, count)
         userBadgesList.forEach { ub ->
             val bId = ub.number("badge_id") ?: return@forEach
@@ -4006,7 +4013,7 @@ class TopicRepository(
         }
 
         val badgeDefMap = mutableMapOf<Long, JsonObject>()
-        userBadgesRaw?.objects("badges")?.forEach { b ->
+        userBadgesRaw.objects("badges").forEach { b ->
             val id = b.number("id") ?: return@forEach
             badgeDefMap[id] = b
         }
@@ -4053,6 +4060,16 @@ class TopicRepository(
             )
         }
 
+        // 全站目录暂不可用时，用上次的徽章定义补齐，获得状态仍以本次用户接口为准。
+        if (allBadgesRaw == null) {
+            val knownIds = result.mapTo(mutableSetOf()) { it.badgeId }
+            cachedBadges.filterNot { it.badgeId in knownIds }.forEach { badge ->
+                val earned = earnedMap[badge.badgeId]
+                result.add(badge.copy(isEarned = earned != null, grantedAt = earned?.first, count = earned?.second ?: 0))
+            }
+            check(result.isNotEmpty()) { "徽章目录暂不可用" }
+        }
+
         // 优先已获得（按获得时间倒序），随后按未获得（按等级与获得人数排序）
         val sorted = result.sortedWith(
             compareByDescending<UserBadgeItem> { it.isEarned }
@@ -4060,8 +4077,9 @@ class TopicRepository(
                 .thenBy { it.badgeTypeId }
                 .thenByDescending { it.grantCount }
         )
-        saveCachedUserBadges(username, sorted)
-        userBadgesMemoryCache[key] = Pair(SystemClock.elapsedRealtime(), sorted)
+        currentCoroutineContext().ensureActive()
+        val completeCatalog = allBadgesRaw != null || result.any { !it.isEarned }
+        saveCachedUserBadges(key, CachedUserBadges(sorted, if (completeCatalog) System.currentTimeMillis() else 0L))
         return sorted
     }
 
@@ -4215,6 +4233,7 @@ class TopicRepository(
         offset: Int,
         filter: NotificationFilter,
         excludeIds: Set<String> = emptySet(),
+        present: Boolean = true,
     ): ProfilePage {
         val typeParam = filter.serverTypes.takeIf { it.isNotBlank() }
             ?.let { "&filter_by_types=${encode(it)}" }.orEmpty()
@@ -4224,7 +4243,8 @@ class TopicRepository(
             val recentPage = try {
                 objectRequest(
                     "/notifications.json?recent=true&limit=$NOTIFICATION_SCAN_LIMIT&silent=true$typeParam",
-                    burst = true,
+                    burst = false,
+                    present = present,
                 )
             } catch (error: CancellationException) {
                 throw error
@@ -4256,9 +4276,8 @@ class TopicRepository(
             rounds++
             val page = objectRequest(
                 "/notifications.json?offset=$scanned&limit=$NOTIFICATION_SCAN_LIMIT$typeParam",
-                // 第 2 轮起走突发间隔。低频分类(私信)可能要连扫几轮才凑够一页,
-                // 每轮都等满 1 秒的话用户要干等 5 秒;轮数有上限,峰值是封顶的。
-                burst = rounds > 1 || offset == 0,
+                burst = false,
+                present = present,
             )
             val notices = page.objects("notifications")
             // 游标按请求的 limit 走,不按返回条数 —— 服务端是先分页、再剔除不可访问的话题,
@@ -4623,6 +4642,7 @@ class TopicRepository(
         val userId = sessionStore?.currentUserId()
         val generation = sessionStore?.sessionGeneration
         val checkSession = { checkSiteSession(userId, generation) }
+        awaitZoneApiBudget(present = present)
         var html = request("https://connect.linux.do/", present = present, beforeDispatch = checkSession,
             followRedirects = allowAuthorization)
         checkSession()
@@ -4640,13 +4660,17 @@ class TopicRepository(
                 html = globalSubsiteOAuthMutex.withLock {
                     subsiteAuthInProgress.incrementAndGet()
                     try {
-                        humanGap(600L, 1_200L)
+                        humanGap(1_100L, 1_700L)
                         checkSession()
                         if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
-                        val ssoResp = request(redirect.toString(), present = false, retryAllowed = false, beforeDispatch = checkSession)
+                        awaitZoneApiBudget(present = true)
+                        val ssoResp = request(redirect.toString(), present = present, retryAllowed = false, beforeDispatch = checkSession)
                         checkSession()
                         if (ssoResp.isNotBlank() && ssoResp.contains("tl3-ring")) ssoResp
-                        else request("https://connect.linux.do/", present = present, beforeDispatch = checkSession)
+                        else {
+                            awaitZoneApiBudget(present = present)
+                            request("https://connect.linux.do/", present = present, beforeDispatch = checkSession)
+                        }
                     } finally {
                         subsiteAuthInProgress.decrementAndGet()
                         enterPostOAuthQuietWindow("Connect SSO")
@@ -4704,11 +4728,11 @@ class TopicRepository(
     /**
      * 获取 LINUX DO Credit 今日已结算入账金额（来自 GET https://credit.linux.do/api/v1/dashboard/stats/daily?days=1）。
      */
-    suspend fun fetchLdcTodayIncome(username: String, throwOnUnauthorized: Boolean = false): String? {
+    suspend fun fetchLdcTodayIncome(username: String, throwOnUnauthorized: Boolean = false, present: Boolean = false): String? {
         val cleanUser = username.trim().removePrefix("@")
         val parsed = try {
             val raw = request("https://credit.linux.do/api/v1/dashboard/stats/daily?days=1",
-                present = false, retryAllowed = false, followRedirects = false)
+                present = present, retryAllowed = false, followRedirects = false)
             val root = json.parseToJsonElement(raw).jsonObject
             val dataArr = root["data"] as? JsonArray
             val lastItem = dataArr?.lastOrNull() as? JsonObject
@@ -4746,8 +4770,8 @@ class TopicRepository(
      * 获取 LINUX DO Credit 用户积分信息。
      * GET https://credit.linux.do/api/v1/oauth/user-info
      */
-    suspend fun fetchLdcUserInfo(includeRemoteGamification: Boolean = false): LdcUserInfo {
-        val raw = request("https://credit.linux.do/api/v1/oauth/user-info", present = false, followRedirects = false)
+    suspend fun fetchLdcUserInfo(includeRemoteGamification: Boolean = false, present: Boolean = false): LdcUserInfo {
+        val raw = request("https://credit.linux.do/api/v1/oauth/user-info", present = present, followRedirects = false)
         val root = json.parseToJsonElement(raw).jsonObject
         val dataElem = root["data"] as? JsonObject ?: throw IllegalStateException("LDC 响应缺少 data 字段")
         fun readStr(key: String): String = (dataElem[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -4755,7 +4779,8 @@ class TopicRepository(
         fun readLong(key: String): Long = (dataElem[key] as? JsonPrimitive)?.longOrNull ?: (readStr(key).toLongOrNull() ?: 0L)
         fun readBool(key: String): Boolean = (dataElem[key] as? JsonPrimitive)?.booleanOrNull ?: (readStr(key).toBooleanStrictOrNull() ?: false)
         val ldcUsername = readStr("username")
-        val todayIncome = fetchLdcTodayIncome(ldcUsername)
+        humanGap(500L, 900L)
+        val todayIncome = fetchLdcTodayIncome(ldcUsername, present = present)
         val gamificationScore = if (includeRemoteGamification) {
             fetchGamificationScore(ldcUsername, present = false)
         } else {
@@ -4789,13 +4814,30 @@ class TopicRepository(
      * GET https://cdk.linux.do/api/v1/oauth/user-info,依赖 CDK 自己的会话 Cookie,
      * 未授权时返回 401,由调用方走 [authorizeCdk] 后重试。
      */
-    suspend fun fetchCdkScore(): Int {
-        val raw = request("https://cdk.linux.do/api/v1/oauth/user-info", present = false, followRedirects = false)
+    suspend fun fetchCdkScore(present: Boolean = false): Int {
+        val raw = request("https://cdk.linux.do/api/v1/oauth/user-info", present = present, followRedirects = false)
         val root = json.parseToJsonElement(raw).jsonObject
         val data = root["data"] as? JsonObject ?: throw IllegalStateException("CDK 响应缺少 data 字段")
         val primitive = data["score"] as? JsonPrimitive ?: throw IllegalStateException("CDK 响应缺少 score 字段")
         return primitive.intOrNull ?: primitive.contentOrNull?.toIntOrNull()
             ?: throw IllegalStateException("CDK score 格式不正确")
+    }
+
+    /**
+     * 在正式发往 *.linux.do 业务请求前校验全局区域级低频预算：
+     * 接近 10s/30s 安全阈值时异步排队等待窗口滑出（UI 正常加载不报错），后台自动请求超阈时直接退让。
+     */
+    private suspend fun awaitZoneApiBudget(present: Boolean) {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val waitMs = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
+                present = present,
+                postOAuthActive = postOAuthQuietRemainingMs() > 0L,
+            )
+            if (waitMs <= 0L) return
+            if (!present && waitMs > 5_000L) throw RateLimitException(waitMs)
+            delay(minOf(waitMs, 1_000L))
+        }
     }
 
     /**
@@ -4813,7 +4855,7 @@ class TopicRepository(
 
     /**
      * OAuth 请求接入进程级双轨调度器：
-     * GET 请求受 [getSemaphore] (3 并发) 与滑动窗口 (6次/3秒) 约束；
+     * GET 请求受 [getSemaphore] (3 并发) 与滑动窗口 (3次/3秒 + 全域 *.linux.do 水位) 约束；
      * POST 请求受 [postGate] (1 并发绝对串行) 约束。
      * 遇到 429 时按响应站点退让，子站限流不改写主站冷却。
      */
@@ -4824,6 +4866,7 @@ class TopicRepository(
         targetHost: String,
         userId: Long,
         generation: Long,
+        present: Boolean = true,
     ): LdcOAuthResponse {
         require(isTrustedOAuthUrl(request.url, targetHost)) { "OAuth 请求地址不受信任" }
         if (sessionStore?.isClearanceRecoveryInProgress() == true) throw RateLimitException(5_000L)
@@ -4883,6 +4926,7 @@ class TopicRepository(
                 )
             }
         }
+        awaitZoneApiBudget(present = present)
         return if (isPost) {
             postGate.withLock {
                 throttlePost(burst = true)
@@ -4909,7 +4953,7 @@ class TopicRepository(
                 var status = -1
                 withMainSiteReadGate(
                     isMainSite = isMainSite,
-                    present = true,
+                    present = present,
                     sessionStore = sessionStore,
                     statusOf = { status },
                 ) { round ->
@@ -4979,7 +5023,7 @@ class TopicRepository(
             if (!redirect.isNullOrBlank()) {
                 val next = request.url.resolve(redirect)
                 require(next != null && isTrustedOAuthUrl(next, targetHost)) { "OAuth 跳转地址不受信任" }
-                humanGap(600L, 1_100L)
+                humanGap(1_100L, 1_700L)
                 checkSiteSession(userId, generation)
                 if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
                 request = Request.Builder().url(next).header("Accept", "text/html,application/json").get().build()
@@ -5012,7 +5056,7 @@ class TopicRepository(
                 }
                 if (nextRequest == null) return response
                 if (!approveLink.isNullOrBlank() || (form != null && !csrf.isNullOrBlank())) {
-                    humanGap(600L, 1_200L)
+                    humanGap(1_100L, 1_700L)
                     checkSiteSession(userId, generation)
                     if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
                 }
@@ -5121,7 +5165,7 @@ class TopicRepository(
                 diagnostics.log("$label OAuth 已取得受信任授权入口")
                 checkSiteSession(userId, generation)
                 if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
-                humanGap(800L, 1_500L)
+                humanGap(1_100L, 1_700L)
                 checkSiteSession(userId, generation)
 
                 // 2. GET authUrl
@@ -5135,7 +5179,7 @@ class TopicRepository(
                 require(authResp.status in 300..399) { "OAuth 未返回有效授权回调" }
                 val (code, state) = parseTrustedOAuthCallback(authResp.location, host, expectedState)
                 checkSiteSession(userId, generation)
-                humanGap(400L, 900L)
+                humanGap(1_100L, 1_700L)
                 checkSiteSession(userId, generation)
 
                 diagnostics.log("$label OAuth 提取到 code 与 state，正在提交 callback...")
@@ -6110,17 +6154,17 @@ class TopicRepository(
     }
 
     companion object {
-        /** 策略二：读请求 (GET) 3 秒滑动窗口上限 6 次（对齐 fluxdo 2req/s），相邻请求最小错峰间隔 120ms。 */
+        /** 策略二：读请求 (GET) 3 秒滑动窗口上限 3 次、相邻间隔 350ms，并叠加全域 *.linux.do 10s/30s 配速。 */
         const val GET_WINDOW_MS = 3_000L
-        const val GET_WINDOW_MAX_REQUESTS = 6
-        const val MIN_GET_SPACING_MS = 120L
+        const val GET_WINDOW_MAX_REQUESTS = 3
+        const val MIN_GET_SPACING_MS = 350L
 
         // ── 进程级读写双轨调度器 (策略二核心) ──
-        // 1. 读轨道 (GET)：全应用进程共享，maxConcurrent = 3（对齐 fluxdo），支持前后台优先级排队，滑动窗口限速 6次/3秒
+        // 1. 读轨道 (GET)：全应用进程共享，maxConcurrent = 3（对齐 fluxdo），支持前后台优先级排队，滑动窗口限速 3次/3秒
         internal val getSemaphore = PriorityCoroutineSemaphore(3)
         private val priorityGetGate = PriorityCoroutineSemaphore(1)
         val getRateLimiterLock = Mutex()
-        val getRequestTimestamps = ArrayDeque<Long>(6)
+        val getRequestTimestamps = ArrayDeque<Long>(4)
 
         // 2. 写轨道 (POST/PUT/DELETE)：全应用进程共享，maxConcurrent = 1 绝对串行
         val postGate = Mutex()
@@ -6430,24 +6474,15 @@ class TopicRepository(
         }
 
         /**
-         * 方案 A：挑战型 429 普通冷却期（非熔断、无服务端 Retry-After 硬截止）满 [CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS] 后，
-         * 允许前台请求每 15s 放行一条无惩罚探针；成功立即解禁，失败保留原倒计时且不升档不计熔断。调用方必须持有 [rateLimitLock]。
+         * 实测冷却未满时提前向 Cloudflare 发送探针会在服务端直接重置 60s 惩罚计时，
+         * 导致用户等满 60s 再操作时必撞第二轮并被升档至 90s，因此冷却期满前严禁提前发送任何探针。
          */
         private fun canClaimEarlyChallengeManualProbeLocked(
             isMainSite: Boolean,
             present: Boolean,
             now: Long,
             allowClaimProbe: Boolean,
-        ): Boolean {
-            if (!isMainSite || !present || !allowClaimProbe) return false
-            if (!rateLimitedByCfChallenge || challengeCircuitOpenUntil > now) return false
-            if (now >= rateLimitedUntil || now < serverRateLimitedUntil) return false
-            if (!rateLimitProbeRequired || rateLimitProbeOwner != 0L) return false
-            val sinceHit = if (lastChallenge429At > 0L) now - lastChallenge429At else Long.MAX_VALUE
-            if (sinceHit < CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS) return false
-            val sinceLastManual = if (lastManualCooldownProbeAt > 0L) now - lastManualCooldownProbeAt else Long.MAX_VALUE
-            return sinceLastManual >= CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS
-        }
+        ): Boolean = false
 
         private fun isEarlyManualProbeInFlightLocked(isMainSite: Boolean): Boolean =
             isMainSite && manualCooldownProbeRound > 0L && rateLimitProbeOwner == manualCooldownProbeRound
@@ -6674,6 +6709,8 @@ class TopicRepository(
         private var lastChallenge429StepDownAt = 0L
         /** 最近一次冷却被到期探针证实已恢复的时间。 */
         private var lastChallengeRecoveredAt = 0L
+        /** 当前连续 429 周期内是否已经历过一次未恢复重试（首次重撞不计入熔断，连续多次完整冷却仍未恢复才触发熔断兜底）。 */
+        private var tailExtensionUsed = false
 
         /**
          * 挑战型 429 熔断：[CHALLENGE_CIRCUIT_WINDOW_MS] 内命中 [CHALLENGE_CIRCUIT_THRESHOLD] 次即熔断
@@ -6736,28 +6773,47 @@ class TopicRepository(
                             nowElapsed - lastChallengeRecoveredAt >= RATE_LIMIT_RECOVERY_MS
                         if (nowElapsed - lastChallenge429At > CHALLENGE_429_STREAK_RESET_MS || recoveredSinceLastHit) {
                             challenge429Streak = 0
+                            tailExtensionUsed = false
                             if (challengeCircuitOpenUntil <= 0L) challengeHitTimes.clear()
                         }
+                        val unrecoveredSinceLastHit = challenge429Streak > 0 && lastChallengeRecoveredAt <= lastChallenge429At
                         postOAuthChallengeSince = takePostOAuthOutcomeLocked(nowElapsed)
                         lastChallenge429At = nowElapsed
-                        val step = CHALLENGE_429_STEPS_MS[challenge429Streak.coerceAtMost(CHALLENGE_429_STEPS_MS.lastIndex)]
-                        challenge429Streak = (challenge429Streak + 1).coerceAtMost(CHALLENGE_429_STEPS_MS.size)
+                        var recordHitForCircuit = true
+                        val step = if (unrecoveredSinceLastHit) {
+                            // 上一轮冷却后仍未通过 2xx 探针证实恢复：保持当前档位继续整段静默（例如维持 60s），绝不误升档到 90s/180s。
+                            // 首次未恢复重撞不计熔断；若连续多次完整冷却仍撞墙，再计入熔断以防真 IP 长期封禁无限撞击。
+                            recordHitForCircuit = tailExtensionUsed
+                            tailExtensionUsed = true
+                            CHALLENGE_429_STEPS_MS[(challenge429Streak - 1).coerceIn(0, CHALLENGE_429_STEPS_MS.lastIndex)]
+                        } else {
+                            tailExtensionUsed = false
+                            val picked = CHALLENGE_429_STEPS_MS[challenge429Streak.coerceAtMost(CHALLENGE_429_STEPS_MS.lastIndex)]
+                            challenge429Streak = (challenge429Streak + 1).coerceAtMost(CHALLENGE_429_STEPS_MS.size)
+                            picked
+                        }
                         activeCooldownRound = if (requestRound >= 0L) requestRound else rateLimitRound
                         activeCooldownStreak = challenge429Streak
 
-                        // 熔断判定：窗口内多次命中，或熔断尚未被成功探针解除（含手动探针再次被挑战）时，重新熔断整段时长。
-                        challengeHitTimes.addLast(nowElapsed)
-                        while (challengeHitTimes.isNotEmpty() && nowElapsed - challengeHitTimes.first() > CHALLENGE_CIRCUIT_WINDOW_MS) {
-                            challengeHitTimes.removeFirst()
-                        }
-                        val circuitWasOpen = challengeCircuitOpenUntil > 0L &&
-                            nowElapsed - challengeCircuitOpenUntil < CHALLENGE_429_STREAK_RESET_MS
-                        val tripCircuit = circuitWasOpen || challengeHitTimes.size >= CHALLENGE_CIRCUIT_THRESHOLD
-                        challengeCircuitManualProbeArmed = false
-                        challengeCircuitManualProbeArmedUntil = 0L
-                        if (tripCircuit) {
-                            challengeCircuitOpenUntil = nowElapsed + CHALLENGE_CIRCUIT_OPEN_MS
-                            challengeCircuitUntilFlow.value = challengeCircuitOpenUntil
+                        var tripCircuit = false
+                        if (recordHitForCircuit) {
+                            // 熔断判定：窗口内多次命中，或熔断尚未被成功探针解除（含手动探针再次被挑战）时，重新熔断整段时长。
+                            challengeHitTimes.addLast(nowElapsed)
+                            while (challengeHitTimes.isNotEmpty() && nowElapsed - challengeHitTimes.first() > CHALLENGE_CIRCUIT_WINDOW_MS) {
+                                challengeHitTimes.removeFirst()
+                            }
+                            val circuitWasOpen = challengeCircuitOpenUntil > 0L &&
+                                nowElapsed - challengeCircuitOpenUntil < CHALLENGE_429_STREAK_RESET_MS
+                            tripCircuit = circuitWasOpen || challengeHitTimes.size >= CHALLENGE_CIRCUIT_THRESHOLD
+                            challengeCircuitManualProbeArmed = false
+                            challengeCircuitManualProbeArmedUntil = 0L
+                            if (tripCircuit) {
+                                challengeCircuitOpenUntil = nowElapsed + CHALLENGE_CIRCUIT_OPEN_MS
+                                challengeCircuitUntilFlow.value = challengeCircuitOpenUntil
+                            }
+                        } else {
+                            challengeCircuitManualProbeArmed = false
+                            challengeCircuitManualProbeArmedUntil = 0L
                         }
 
                         val wasActive = rateLimitedUntil > nowElapsed
@@ -7018,7 +7074,7 @@ class TopicRepository(
         /** 前台请求遇到 429 时允许静默自动等待重放的最大秒数（对齐 fluxdo）。 */
         const val AUTO_RETRY_MAX_WAIT_SECONDS = 15L
         /** 前台请求在冷却 / 授权后静默窗口内最多原地等待的时长：不超过就显示加载中、到点再发，超过才快速提示冷却。 */
-        private const val FOREGROUND_GATE_MAX_WAIT_MS = 6_000L
+        private const val FOREGROUND_GATE_MAX_WAIT_MS = 15_000L
         /** 子站 OAuth 完成后的主站静默时长（实测：授权后 4~14 秒及 17~32 秒仍在被挑战，39 秒时已恢复；仅拦后台）。 */
         private const val POST_OAUTH_QUIET_MS = 40_000L
         /** 授权后多久内的首个主站结果计入校准诊断。 */
@@ -7027,7 +7083,7 @@ class TopicRepository(
         const val RATE_LIMIT_COOLDOWN_MS = 10_000L
         /** 进程重启后恢复已持久化的服务端 Retry-After 冷却上限（24 小时），避免截断长冷却。 */
         private const val MAX_PERSISTED_COOLDOWN_MS = 86_400_000L
-        /** 速率型 429 挑战的递增冷却档位；实测 CF 惩罚窗约 60s，首档对齐 60s 避免第 31s 试探撞尾升档；挑战期间换线无效，只靠时间降温。 */
+        /** 速率型 429 挑战的递增冷却档位；首档对齐 CF 60s 惩罚窗，挑战期间不发提前探针，满 45s 后前台点击直接转圈等到点发出。 */
         private val CHALLENGE_429_STEPS_MS = longArrayOf(60_000L, 90_000L, 180_000L, 300_000L)
         /** 挑战型 429 普通冷却期（非熔断）允许前台每 15s 发起一次无惩罚提前探测。 */
         private const val CHALLENGE_429_MANUAL_PROBE_INTERVAL_MS = 15_000L
@@ -7372,14 +7428,23 @@ class TopicRepository(
                         while (getRequestTimestamps.isNotEmpty() && now - getRequestTimestamps.first() >= GET_WINDOW_MS) {
                             getRequestTimestamps.removeFirst()
                         }
+                        val zoneWait = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
+                            present = highPriority,
+                            postOAuthActive = postOAuthQuietRemainingMs() > 0L,
+                        )
+                        if (!highPriority && zoneWait > 5_000L) {
+                            throw RateLimitException(zoneWait)
+                        }
                         if (getRequestTimestamps.size >= GET_WINDOW_MAX_REQUESTS) {
                             val oldest = getRequestTimestamps.first()
-                            localWaitMs = GET_WINDOW_MS - (now - oldest) + 10L
+                            localWaitMs = maxOf(GET_WINDOW_MS - (now - oldest) + 10L, minOf(zoneWait, 1_000L))
                         } else {
                             val lastReq = getRequestTimestamps.lastOrNull() ?: 0L
                             val elapsedSinceLast = now - lastReq
                             if (elapsedSinceLast < MIN_GET_SPACING_MS) {
-                                localWaitMs = MIN_GET_SPACING_MS - elapsedSinceLast
+                                localWaitMs = maxOf(MIN_GET_SPACING_MS - elapsedSinceLast, minOf(zoneWait, 1_000L))
+                            } else if (zoneWait > 0L) {
+                                localWaitMs = minOf(zoneWait, 1_000L)
                             } else {
                                 val token = tryClaimOnWindowReady(now)
                                 if (token != null) {
