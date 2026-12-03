@@ -467,6 +467,15 @@ class TopicRepository(
         if (remaining > 0L) throw RateLimitException(remaining)
     }
 
+    private fun throwIfSubsiteAutoReadBlockedByChallenge(isMainSite: Boolean, present: Boolean, host: String) {
+        // CF 速率规则按整个 linux.do 区域计数：主站处于挑战型 429 冷却时子站自动读取一并让行。
+        // Discourse 自身的非挑战 429 只管主站应用，不连累子站。
+        if (!isMainSite && !present && host.endsWith(".${Config.HOST}")) {
+            val remaining = challengeOnlyRateLimitRemainingMs()
+            if (remaining > 0L) throw RateLimitException(remaining)
+        }
+    }
+
     private fun noteRequestClearanceChallenged(value: String, path: String) {
         val url = Config.BASE_URL.toHttpUrl().resolve(path) ?: return
         sessionStore?.noteClearanceChallenged(value, host = url.host, source = "request ${url.host}${url.encodedPath}")
@@ -4658,12 +4667,15 @@ class TopicRepository(
                 require(redirect != null && isTrustedOAuthUrl(redirect, "connect.linux.do")) { "Connect SSO 跳转地址不受信任" }
                 diagnostics.log("用户触发 Connect SSO 授权，开始握手")
                 html = globalSubsiteOAuthMutex.withLock {
+                    awaitSubsiteOAuthTurn("Connect SSO", checkSession)
+                    var ssoHandshakeStarted = false
                     subsiteAuthInProgress.incrementAndGet()
                     try {
                         humanGap(1_100L, 1_700L)
                         checkSession()
                         if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
                         awaitZoneApiBudget(present = true)
+                        ssoHandshakeStarted = true
                         val ssoResp = request(redirect.toString(), present = present, retryAllowed = false, beforeDispatch = checkSession)
                         checkSession()
                         if (ssoResp.isNotBlank() && ssoResp.contains("tl3-ring")) ssoResp
@@ -4673,7 +4685,7 @@ class TopicRepository(
                         }
                     } finally {
                         subsiteAuthInProgress.decrementAndGet()
-                        enterPostOAuthQuietWindow("Connect SSO")
+                        if (ssoHandshakeStarted) enterPostOAuthQuietWindow("Connect SSO")
                     }
                 }
             }
@@ -5088,11 +5100,14 @@ class TopicRepository(
         if (!owner) return flight.await().also { checkSiteSession(userId, generation) }
         try {
             val result = globalSubsiteOAuthMutex.withLock {
+                awaitSubsiteOAuthTurn(label) { checkSiteSession(userId, generation) }
                 subsiteAuthInProgress.incrementAndGet()
                 try {
                     performOAuthAuthorization(host, label, userId, generation)
                 } finally {
                     subsiteAuthInProgress.decrementAndGet()
+                    // 必须在释放互斥锁前写入静默窗口；否则已在锁上排队等待的下一个子站授权唤醒后会读到 0ms 直接连跑。
+                    enterPostOAuthQuietWindow("$label OAuth")
                 }
             }
             checkSiteSession(userId, generation)
@@ -5108,8 +5123,21 @@ class TopicRepository(
             throw error
         } finally {
             synchronized(oauthFlights) { if (oauthFlights[key] === flight) oauthFlights.remove(key) }
-            // 无论授权成败，只要真正走过一次 OAuth 握手，主站都先静默一段时间再发请求。
-            enterPostOAuthQuietWindow("$label OAuth")
+        }
+    }
+
+    /**
+     * 子站授权在全局互斥锁内排队：与上一个子站授权至少间隔一个授权后静默窗口，主站处于 429 冷却时不开始新的握手。
+     * 实测两次 OAuth 在 1 分钟内连跑会让整个 linux.do 区域的请求密度超过站点速率规则。调用方必须持有 [globalSubsiteOAuthMutex]。
+     */
+    private suspend fun awaitSubsiteOAuthTurn(label: String, checkSession: () -> Unit) {
+        if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
+        val waitMs = postOAuthQuietRemainingMs()
+        if (waitMs > 0L) {
+            diagnostics.log("子站授权排队($label)：等待上一个子站授权的静默期结束，${(waitMs + 999L) / 1_000L}s 后开始")
+            delay(waitMs)
+            checkSession()
+            if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
         }
     }
 
@@ -6003,10 +6031,12 @@ class TopicRepository(
         val isMainSite = host == Config.HOST
         ensureRequestAllowed()
         throwIfSiteCoolingDown(host)
+        throwIfSubsiteAutoReadBlockedByChallenge(isMainSite = isMainSite, present = present, host = host)
         awaitGetCooldownOrProbeGate(isMainSite = isMainSite, present = present)
         return getSemaphore.withPermit(highPriority = present) {
             ensureRequestAllowed()
             throwIfSiteCoolingDown(host)
+            throwIfSubsiteAutoReadBlockedByChallenge(isMainSite = isMainSite, present = present, host = host)
             awaitGetCooldownOrProbeGate(isMainSite = isMainSite, present = present)
             var attempt = 0
             var staleReplayed = false
@@ -6018,6 +6048,7 @@ class TopicRepository(
                 try {
                     currentCoroutineContext().ensureActive()
                     throwIfSiteCoolingDown(host)
+                    throwIfSubsiteAutoReadBlockedByChallenge(isMainSite = isMainSite, present = present, host = host)
                     // 前台请求发出后，后台计量池在静默窗口内让行，避免与用户操作贴脸叠加
                     if (present) ApiQuotaPool.markForeground()
                     val transport = transportProvider()
@@ -6626,6 +6657,12 @@ class TopicRepository(
             (rateLimitedUntil - SystemClock.elapsedRealtime()) > 0L && rateLimitedByCfChallenge
         }
 
+        fun challengeOnlyRateLimitRemainingMs(): Long = synchronized(rateLimitLock) {
+            val now = SystemClock.elapsedRealtime()
+            expireManualProbeLocked(now)
+            if (rateLimitedByCfChallenge) (rateLimitedUntil - now).coerceAtLeast(0L) else 0L
+        }
+
         fun rateLimitRemainingMs(): Long = synchronized(rateLimitLock) {
             val now = SystemClock.elapsedRealtime()
             expireManualProbeLocked(now)
@@ -7137,7 +7174,7 @@ class TopicRepository(
                 val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(isMainSite, present, now, allowClaimProbe)
                 val earlyManualInFlight = isEarlyManualProbeInFlightLocked(isMainSite)
                 val rem = maxOf(
-                    (rateLimitedUntil - now).coerceAtLeast(0L),
+                    if (isMainSite) (rateLimitedUntil - now).coerceAtLeast(0L) else 0L,
                     // postOAuth 与挑战后台静默窗口只拦后台自动请求，前台用户操作直接放行
                     if (isMainSite && !present) maxOf(
                         postOAuthQuietRemainingLocked(now),
@@ -7202,7 +7239,7 @@ class TopicRepository(
                 val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(isMainSite, present, now, allowClaimProbe)
                 val earlyManualInFlight = isEarlyManualProbeInFlightLocked(isMainSite)
                 val remaining = maxOf(
-                    (rateLimitedUntil - now).coerceAtLeast(0L),
+                    if (isMainSite) (rateLimitedUntil - now).coerceAtLeast(0L) else 0L,
                     // postOAuth 与挑战后台静默窗口只拦后台自动请求，前台用户操作直接放行
                     if (isMainSite && !present) maxOf(
                         postOAuthQuietRemainingLocked(now),
