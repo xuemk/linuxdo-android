@@ -1,15 +1,15 @@
 {
-  "versionCode": 20,
-  "versionName": "1.6.2",
+  "versionCode": 21,
+  "versionName": "1.6.3",
   "forceUpdate": false,
   "minVersionCode": 1,
-  "title": "LINUX DO Android v1.6.2 正式版更新说明",
+  "title": "LINUX DO Android v1.6.3 正式版更新说明",
   "changelog": [
-    "1、修复浏览话题数不增加问题：补齐 Discourse 3.4+ 话题浏览统计请求头（Discourse-Track-View），解决 Connect 浏览话题数不增长问题",
-    "2、合并社区佬友多项 PR 贡献：隐藏本人帖子/回复点赞按钮、点赞受限与全站冷却解耦、优化选楼方式与滑动条跳楼定位、聊天频道免打扰与长按文字复制",
-    "3、消息与浏览交互升级：整合通知与实时聊天横滑切换、恢复大图/小图/无图三种列表模式、列表顶部 1/3 下拉直达小程序与未读蓝点极速消除",
-    "4、429 风控与网络深度治理：静态资源全量 CDN 分流、低峰期串行子站自动授权与冷启动防抖加固"
+    "1、合并社区佬友多项 PR 贡献（#12 #13 #14）：支持帖子 @用户 直达原生主页、个人简介表情渲染与展开，修复导航页点击穿透",
+    "2、阅读与页面交互升级：新增图片与文字磨玻璃遮罩（点击查看）、适配 Discourse 新版 POST /srv/pv 浏览统计、修复最小化回前台新帖自动感知失效",
+    "3、更新容灾与直连稳定增强：应用内更新支持 CDN 与主备直连节点多级自动回退加速，新增备灾 DoH 并联动内置浏览器同步切线",
+    "4、会话风控与微应用修复：实现 _t 凭据双端同步防掉登录、修复新安装徽章无法加载与 cdk 授权误中断，修复专属邮箱重登与微应用保存图片"
   ],
-  "apkUrl": "https://github.com/xuemk/linuxdo-android/releases/download/v1.6.2/linuxdo-1.6.2-release.apk",
-  "apkSha256": "5726077f2618ac526760f764b3d818cb29d77a6e3075259b9267396e44b4044f"
+  "apkUrl": "https://dl.mkx.cc.cd/releases/v1.6.3/linuxdo-1.6.3-release.apk",
+  "apkSha256": "bba071bfad3f26b5ebeb4add03da6229b59bf848a2d6e61c1fc45d9d33ec474a"
 }
