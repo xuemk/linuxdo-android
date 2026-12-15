@@ -24,7 +24,14 @@ data class InlineText(
 
 sealed interface CookedBlock {
     data class Paragraph(val runs: List<InlineText>) : CookedBlock
-    data class Code(val text: String, val copyText: String? = null) : CookedBlock
+    /** [language] 只在需要特殊渲染时标注（目前为 mermaid），普通代码块保持 null。 */
+    data class Code(val text: String, val copyText: String? = null, val language: String? = null) : CookedBlock {
+        val isMermaid: Boolean get() = language == MERMAID_LANGUAGE
+
+        companion object {
+            const val MERMAID_LANGUAGE = "mermaid"
+        }
+    }
     data class Quote(val blocks: List<CookedBlock>) : CookedBlock
     data class Picture(
         val url: String,
@@ -101,7 +108,8 @@ internal fun segmentCookedBlocks(blocks: List<CookedBlock>, budget: Int = 1400):
     }
     fun cost(block: CookedBlock): Int = when (block) {
         is CookedBlock.Paragraph -> block.runs.sumOf { textCost(it.text).coerceAtLeast(1) }
-        is CookedBlock.Code -> textCost(block.text)
+        // 图表渲染成整块卡片，按媒体计重，不参与按字数切段。
+        is CookedBlock.Code -> if (block.isMermaid) budget / 2 else textCost(block.text)
         is CookedBlock.Quote -> block.blocks.sumOf { cost(it) }
         is CookedBlock.Spoiler -> block.blocks.sumOf { cost(it) }.coerceAtLeast(120)
         is CookedBlock.ListBlock -> block.entries.sumOf { entry -> entry.sumOf { cost(it) } }
@@ -130,7 +138,7 @@ internal fun segmentCookedBlocks(blocks: List<CookedBlock>, budget: Int = 1400):
             if (runs.isNotEmpty()) parts += CookedBlock.Paragraph(runs.toList())
             parts.ifEmpty { listOf(block) }
         }
-        is CookedBlock.Code -> {
+        is CookedBlock.Code -> if (block.isMermaid) listOf(block) else {
             val pieces = cut(block.text)
             pieces.mapIndexed { index, text ->
                 CookedBlock.Code(text, if (index == 0 && pieces.size > 1) block.copyText ?: block.text else block.copyText)
@@ -275,6 +283,15 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
         detailsOrdinal = 0
         spoilerOrdinal = 0
         return blocks(Jsoup.parseBodyFragment(html).body().childNodes())
+    }
+
+    /** Discourse 的 ```mermaid 围栏：pre 带 data-code-wrap="mermaid"，或内层 code 带 lang-mermaid / language-mermaid。 */
+    private fun isMermaidPre(element: Element): Boolean {
+        if (element.attr("data-code-wrap").equals(CookedBlock.Code.MERMAID_LANGUAGE, ignoreCase = true)) return true
+        val code = element.children().firstOrNull { it.normalName() == "code" } ?: return false
+        return code.classNames().any {
+            it.equals("lang-mermaid", ignoreCase = true) || it.equals("language-mermaid", ignoreCase = true)
+        }
     }
 
     companion object {
@@ -802,7 +819,11 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                         element.hasAttr("open"),
                     )
                 }
-                "pre" -> { flush(); output += CookedBlock.Code(element.wholeText().trimEnd()) }
+                "pre" -> {
+                    flush()
+                    val language = if (isMermaidPre(element)) CookedBlock.Code.MERMAID_LANGUAGE else null
+                    output += CookedBlock.Code(element.wholeText().trimEnd(), language = language)
+                }
                 "blockquote" -> { flush(); output += CookedBlock.Quote(blocks(element.childNodes(), inSpoiler)) }
                 "aside" -> {
                     flush()
@@ -851,6 +872,13 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
                     }
                 }
                 "p", "div", "section", "article", "summary", "figure", "figcaption", "h5", "h6" -> {
+                    if (element.normalName() == "div" && element.hasClass("mermaid")) {
+                        flush()
+                        element.wholeText().trim().takeIf { it.isNotEmpty() }?.let { source ->
+                            output += CookedBlock.Code(source, language = CookedBlock.Code.MERMAID_LANGUAGE)
+                        }
+                        continue
+                    }
                     if (!inSpoiler && element.normalName() == "p") {
                         val significant = element.childNodes().filterNot { it is TextNode && it.wholeText.isBlank() }
                         val onlySpoiler = significant.singleOrNull() as? Element

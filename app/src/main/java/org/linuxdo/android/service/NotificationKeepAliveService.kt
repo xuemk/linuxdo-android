@@ -26,6 +26,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.linuxdo.android.push.LinuxDoPushSdk
 import org.linuxdo.android.push.ObfHelper
 import org.linuxdo.android.push.PushSessionProvider
+import java.lang.ref.WeakReference
 
 class NotificationKeepAliveService : Service() {
 
@@ -56,6 +57,7 @@ class NotificationKeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = WeakReference(this)
         NotificationHelper.ensureNotificationChannels(this)
         registerScreenReceiver()
     }
@@ -280,22 +282,26 @@ class NotificationKeepAliveService : Service() {
         resetAlarmStep()
         cancelDozeAlarm(this)
 
-        if (!LinuxDoPushSdk.getConfig().sessionProvider(this).isAppInForeground()) {
+        val store = LinuxDoPushSdk.getConfig().sessionProvider(this)
+        val isTestArmed = store.isTestWaitScreenOnArmed() || !store.getPendingTestReplayTag().isNullOrBlank()
+        if (!store.isAppInForeground()) {
             scheduleMinimizedPoll(this)
         }
 
-        if (quickPollJob?.isActive == true) {
+        if (store.isAppInForeground() && !isTestArmed) {
+            logService("亮屏时应用已处于前台，交由前台未读刷新处理")
+        } else if (quickPollJob?.isActive == true) {
             logService("亮屏抢跑已在进行中，跳过重复触发")
         } else {
             quickPollJob = serviceScope.launch {
-                val store = LinuxDoPushSdk.getConfig().sessionProvider(this@NotificationKeepAliveService)
-                if (store.isTestWaitScreenOnArmed()) {
-                    store.setTestWaitScreenOnArmed(false)
-                    store.setPendingTestReplayTag("亮屏抢跑实测")
+                val quickStore = LinuxDoPushSdk.getConfig().sessionProvider(this@NotificationKeepAliveService)
+                if (quickStore.isTestWaitScreenOnArmed()) {
+                    quickStore.setTestWaitScreenOnArmed(false)
+                    quickStore.setPendingTestReplayTag("亮屏抢跑实测")
                 }
-                if (store.isBackgroundNotificationEnabled() && store.hasSession()) {
+                if (quickStore.isBackgroundNotificationEnabled() && quickStore.hasSession()) {
                     val completed = withTimeoutOrNull(QUICK_POLL_TIMEOUT_MS) {
-                        NotificationWorker.pollOnceWithLagRetry(this@NotificationKeepAliveService, store)
+                        NotificationWorker.pollOnceWithLagRetry(this@NotificationKeepAliveService, quickStore)
                     }
                     if (completed == null) {
                         logService("亮屏抢跑超时 ${QUICK_POLL_TIMEOUT_MS / 1000}s，已放弃本轮")
@@ -417,6 +423,9 @@ class NotificationKeepAliveService : Service() {
 
     override fun onDestroy() {
         isStopping = true
+        if (activeInstance?.get() === this) {
+            activeInstance = null
+        }
         logService("服务销毁")
         unregisterScreenReceiver()
         scheduleFallbackPolls(this)
@@ -463,6 +472,21 @@ class NotificationKeepAliveService : Service() {
         /** 已在册的最小化闹钟触发时刻（ELAPSED_REALTIME），0 表示无闹钟在册。 */
         @Volatile
         private var minimizedAlarmDueAt = 0L
+
+        @Volatile
+        private var activeInstance: WeakReference<NotificationKeepAliveService>? = null
+
+        fun cancelNonTestQuickPollOnForeground(context: Context) {
+            val service = activeInstance?.get() ?: return
+            val store = LinuxDoPushSdk.getConfig().sessionProvider(context)
+            val isTestArmed = store.isTestWaitScreenOnArmed() || !store.getPendingTestReplayTag().isNullOrBlank()
+            if (isTestArmed) return
+            if (service.quickPollJob?.isActive == true) {
+                service.quickPollJob?.cancel()
+                service.quickPollJob = null
+                service.logService("已回到前台，取消后台亮屏抢跑（由前台未读刷新接管）")
+            }
+        }
 
         fun isScreenInteractive(context: Context): Boolean {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager

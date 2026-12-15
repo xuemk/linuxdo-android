@@ -27,6 +27,8 @@ sealed interface Route : Serializable {
     data class UserTopics(val username: String, val title: String, val isBookmark: Boolean = false) : Route
     data class UserReplies(val username: String, val title: String = "我的回复", val filter: String = "5") : Route
     data object Drafts : Route
+    data object PendingPosts : Route
+    data object InviteLinks : Route
     data object BrowsingHistory : Route
     data object Chat : Route
     data class ChatRoom(val channelId: Long, val title: String) : Route
@@ -44,8 +46,82 @@ enum class SettingsPage(val title: String) {
     Appearance("外观"),
     Reading("阅读与浏览"),
     FloatingBall("辅助悬浮球"),
+    LauncherShortcuts("桌面长按菜单"),
     Notifications("通知与保活"),
     Network("网络与缓存"),
+}
+
+enum class Pane { Primary, Secondary }
+
+/**
+ * 宽屏分栏时同一个导航栈的两个视图：左栏是第一个话题详情之前的页面，右栏是从它开始的页面。
+ *
+ * 单栏时 Primary 视图与 [NavStack] 行为完全一致。页面代码只通过它导航，同一份路由代码放在任一栏都能正确压栈与返回：
+ * 左栏打开话题会替换右栏内容，打开其他页面留在左栏；右栏里的跳转留在右栏。
+ * 折叠屏开合只是重新划分同一组条目，不搬动、不重建页面。
+ */
+class PaneNavigator(private val stack: NavStack, val pane: Pane, private val split: Boolean) {
+    private val splitIndex: Int get() = splitIndexOf(stack.entries, split)
+
+    val entries: List<NavEntry>
+        get() = when {
+            !split -> if (pane == Pane.Primary) stack.entries else emptyList()
+            pane == Pane.Primary -> stack.entries.take(splitIndex)
+            else -> stack.entries.drop(splitIndex)
+        }
+
+    val current: Route get() = entries.lastOrNull()?.route ?: stack.current
+
+    val canPop: Boolean
+        get() = when {
+            !split -> pane == Pane.Primary && stack.canPop
+            pane == Pane.Primary -> splitIndex > 1
+            else -> splitIndex < stack.entries.size
+        }
+
+    fun push(route: Route) {
+        if (!split || pane == Pane.Secondary) {
+            stack.push(route)
+            return
+        }
+        val index = splitIndex
+        if (route is Route.TopicDetail) {
+            val detail = stack.entries.drop(index)
+            val showing = detail.singleOrNull()?.route as? Route.TopicDetail
+            // 重复点击右栏正在阅读的话题不重建页面，保留阅读位置。
+            if (showing?.topicId == route.topicId && route.postNumber == null) return
+            stack.replaceFrom(index, route)
+        } else {
+            stack.insertAt(index, route)
+        }
+    }
+
+    fun pop(): Boolean {
+        if (!split) return pane == Pane.Primary && stack.pop()
+        val index = splitIndex
+        return when (pane) {
+            Pane.Primary -> if (index > 1) { stack.removeAt(index - 1); true } else false
+            // 右栏至少有一个话题页，且根页面在左栏，栈深必然大于 1，pop 一定成功；右栏清空后自动收起。
+            Pane.Secondary -> index < stack.entries.size && stack.pop()
+        }
+    }
+
+    fun replaceCurrent(route: Route) {
+        if (!split || pane == Pane.Secondary) {
+            stack.replaceCurrent(route)
+            return
+        }
+        stack.replaceAt(splitIndex - 1, route)
+    }
+
+    companion object {
+        /** 第一个话题详情所在下标；不分栏或栈内没有话题详情时返回栈大小（右栏为空）。 */
+        fun splitIndexOf(entries: List<NavEntry>, split: Boolean): Int {
+            if (!split) return entries.size
+            val index = entries.indexOfFirst { it.route is Route.TopicDetail }
+            return if (index > 0) index else entries.size
+        }
+    }
 }
 
 /**
@@ -94,6 +170,26 @@ class NavStack(root: Route) {
         // 新条目 id 隔离 Compose 保存状态；切换暂存不会无限累积返回栈。
         if (current is Route.TopicDetail) entries = entries.dropLast(1) + NavEntry(nextId++, route)
         else push(route)
+    }
+
+    /** 在 [index] 处插入新页面；根页面（下标 0）始终保留在最底层。 */
+    fun insertAt(index: Int, route: Route) {
+        val at = index.coerceIn(1, entries.size)
+        entries = entries.take(at) + NavEntry(nextId++, route) + entries.drop(at)
+    }
+
+    fun removeAt(index: Int) {
+        if (index in 1 until entries.size) entries = entries.filterIndexed { i, _ -> i != index }
+    }
+
+    fun replaceAt(index: Int, route: Route) {
+        if (index in entries.indices) entries = entries.mapIndexed { i, entry -> if (i == index) entry.copy(route = route) else entry }
+    }
+
+    /** 丢弃 [index] 及其上方的页面，换成一个新页面（分栏时切换右栏话题）。 */
+    fun replaceFrom(index: Int, route: Route) {
+        val at = index.coerceIn(1, entries.size)
+        entries = entries.take(at) + NavEntry(nextId++, route)
     }
 
     fun updateTopicTitle(topicId: Long, title: String) {

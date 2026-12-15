@@ -91,6 +91,12 @@ class App : Application(), ImageLoaderFactory {
                         )
                         override suspend fun tryAcquireBackgroundPoll(includeUnreadQuota: Boolean): Boolean {
                             if (backgroundRequestDelayMs() > 0L) return false
+                            val isTestReplay = !store.getPendingTestReplayTag().isNullOrBlank() || store.isTestWaitScreenOnArmed()
+                            if (!isTestReplay && store.isAppInForeground() &&
+                                org.linuxdo.android.data.ApiQuotaPool.sinceAppForegroundMs() < 8_000L
+                            ) {
+                                return false
+                            }
                             val force = !store.getPendingTestReplayTag().isNullOrBlank()
                             if (includeUnreadQuota && !org.linuxdo.android.data.ApiQuotaPool.UNREAD_POLL.tryAcquire(force = force)) {
                                 return false
@@ -142,6 +148,7 @@ class App : Application(), ImageLoaderFactory {
 }
 
 class AppContainer(context: Context) {
+    private val appContext: Context = context.applicationContext
     val preferences = context.getSharedPreferences("display_preferences", Context.MODE_PRIVATE)
     val diagnostics = Diagnostics(File(context.filesDir, "diagnostics.log")).also {
         org.linuxdo.android.net.NetDiagnostics.sink = it
@@ -149,6 +156,9 @@ class AppContainer(context: Context) {
 
     init {
         installCrashHandler(context, diagnostics)
+        Thread({
+            runCatching { diagnostics.recordHistoricalProcessExits(appContext) }
+        }, "diag-exit-harvest").apply { isDaemon = true; start() }
     }
     val sessionStore = SessionStore(context).also {
         org.linuxdo.android.data.TopicRepository.restoreRateLimitCooldown(it, diagnostics)
@@ -254,6 +264,9 @@ class AppContainer(context: Context) {
     val httpClient: okhttp3.OkHttpClient
         get() = dohCoordinator.currentClient
 
+    /** LDC 打赏走动态 Call.Factory，始终使用当前代次的 DoH / ECH / VPN 通道。 */
+    val ldcRewardService = org.linuxdo.android.net.LdcRewardService({ dynamicCallFactory }, diagnostics)
+
     val userApiKeyAuthService: UserApiKeyAuthService = UserApiKeyAuthService(
         sessionStore,
         dohCoordinator.currentClient,
@@ -288,6 +301,62 @@ class AppContainer(context: Context) {
         .respectCacheHeaders(false)
         .build()
 
+    private val mediaCacheLock = Any()
+    @Volatile private var _mediaCache: androidx.media3.datasource.cache.SimpleCache? = null
+
+    /** 话题内嵌视频/音频的本地 LRU 磁盘缓存（256 MB，位于 cacheDir/media_cache）；异常时降级返回 null 不阻断播放。 */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun mediaCacheOrNull(): androidx.media3.datasource.cache.SimpleCache? {
+        _mediaCache?.let { return it }
+        return synchronized(mediaCacheLock) {
+            _mediaCache ?: runCatching {
+                val dir = File(appContext.cacheDir, "media_cache").apply { mkdirs() }
+                androidx.media3.datasource.cache.SimpleCache(
+                    dir,
+                    androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor(256L * 1024 * 1024),
+                    androidx.media3.database.StandaloneDatabaseProvider(appContext),
+                )
+            }.onFailure {
+                android.util.Log.w("AppContainer", "初始化本地视频缓存失败，降级直连播放: ${it.message}")
+            }.getOrNull()?.also { _mediaCache = it }
+        }
+    }
+
+    /** 安全清理本地图片、视频及临时缓存（先在主线程停播内联媒体，避免直接删除持锁缓存根目录）。 */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun clearLocalCaches() {
+        org.linuxdo.android.ui.screen.stopActiveInlineMedia()
+        runCatching { imageLoader.memoryCache?.clear() }
+        runCatching { imageLoader.diskCache?.clear() }
+        val mediaCacheActive: Boolean
+        synchronized(mediaCacheLock) {
+            val cache = _mediaCache
+            mediaCacheActive = cache != null
+            if (cache != null) {
+                runCatching {
+                    cache.keys.toList().forEach { key ->
+                        runCatching { cache.removeResource(key) }
+                    }
+                }
+            }
+        }
+        val managedDirs = buildSet {
+            add("image_cache")
+            if (mediaCacheActive) add("media_cache")
+        }
+        runCatching {
+            appContext.cacheDir?.listFiles()?.forEach { child ->
+                if (child.name !in managedDirs) {
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+            listOfNotNull(appContext.codeCacheDir, appContext.externalCacheDir).forEach { dir ->
+                runCatching { dir.deleteRecursively() }
+            }
+        }
+    }
+
     private val okHttpTransport: OkHttpTransport = OkHttpTransport(
         sessionStore,
         browser,
@@ -303,6 +372,9 @@ class AppContainer(context: Context) {
     @Volatile private var lastShouldPauseDoh: Boolean? = null
 
     init {
+        DohTransport.onVpnBypassDenied = { networkMonitor.noteVpnBypassRejected() }
+        anycastPool.boundNetworkProvider = { networkMonitor.activePhysicalNetwork(sessionStore.isDohForceOverProxyEnabled()) }
+        anycastPool.onBypassDenied = { networkMonitor.noteVpnBypassRejected() }
         dohCoordinator.onEpochChanged = { epoch ->
             val label = epochLabel(epoch)
             okHttpTransport.updateClient(epoch.client, label)
@@ -312,7 +384,10 @@ class AppContainer(context: Context) {
         }
         networkMonitor.onDefaultNetworkChanged = {
             diagnostics.log("网络链路: 默认网络已切换，回收连接")
+            sessionStore.clearChallengedClearances()
+            anycastPool.clearStickyWinner()
             dohCoordinator.recycleConnections("默认网络切换")
+            dohCoordinator.refreshAnycastOnNetworkChange()
             updateWebViewProxyState()
         }
         // 挑战型 429 不再换线降温：换 Anycast 节点不改变出口 IP，实测换线后立即再次被挑战，改由 TopicRepository 递增冷却与熔断处理。
@@ -324,25 +399,41 @@ class AppContainer(context: Context) {
 
     /**
      * 根据当前网络环境自动更新 WebView 代理挂载状态（Task 3.1 / 3.5）。
-     * 检测到系统 VPN/代理开启时，主动释放本地代理，让渡系统网络；纯直连时挂载本地分片代理。
-     * 并在代理与直连状态切换时，自动清除旧网络出口下的 cf_clearance，避免携带异地 IP 凭据撞盾。
+     * 开启 VPN 且启用「代理环境保持 DoH」时挂载物理网卡绕过代理；让渡系统代理时释放本地代理；
+     * 纯直连时挂载本地分片代理。并在代理与直连策略切换时仅清理旧网络出口的判废标记，避免误删原凭据。
      */
     fun updateWebViewProxyState() {
-        val shouldPause = networkMonitor.detect().shouldYieldToSystem(sessionStore.isDohForceOverProxyEnabled())
+        val netState = networkMonitor.detect()
+        val forceOverProxy = sessionStore.isDohForceOverProxyEnabled()
+        val shouldPause = netState.shouldYieldToSystem(forceOverProxy)
+        val bypassVpn = netState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)
         val previousPause = lastShouldPauseDoh
         if (previousPause != null && previousPause != shouldPause) {
             val oldFp = sessionStore.currentCfClearanceFp()
+            sessionStore.clearChallengedClearances()
             if (oldFp != "-") {
-                sessionStore.clearCookie(Config.CF_CLEARANCE_COOKIE)
-                sessionStore.clearChallengedClearances()
-                diagnostics.log("网络链路: 出口代理状态切换(shouldPause: $previousPause -> $shouldPause)，重置旧 cf_clearance(fp=$oldFp) 避免异地 IP 撞盾")
+                diagnostics.log("网络链路: 出口策略切换(shouldPause: $previousPause -> $shouldPause)，清理旧网络判废记录并保留原凭据(fp=$oldFp)")
             }
         }
         lastShouldPauseDoh = shouldPause
-        if (shouldPause) {
-            LocalProxyServer.clearWebViewProxyOverride()
+        if (bypassVpn) {
+            val bypassPort = localProxyServer.updateBypassNetwork(
+                networkMonitor.activePhysicalNetwork(forceOverProxy),
+            ) {
+                networkMonitor.noteVpnBypassRejected()
+            }
+            if (bypassPort > 0) {
+                LocalProxyServer.applyWebViewProxyOverride(bypassPort)
+            } else {
+                LocalProxyServer.clearWebViewProxyOverride()
+            }
         } else {
-            LocalProxyServer.applyWebViewProxyOverride(localProxyServer.port)
+            localProxyServer.updateBypassNetwork(null)
+            if (shouldPause) {
+                LocalProxyServer.clearWebViewProxyOverride()
+            } else {
+                LocalProxyServer.applyWebViewProxyOverride(localProxyServer.port)
+            }
         }
     }
 
@@ -364,6 +455,10 @@ class AppContainer(context: Context) {
         val idleMs = android.os.SystemClock.elapsedRealtime() - since
         if (idleMs < STALE_CONNECTION_IDLE_MS) return
         diagnostics.log("网络链路: 后台 ${idleMs / 60_000L} 分钟后回前台，回收连接")
+        if (idleMs >= 10 * 60_000L) {
+            anycastPool.clearStickyWinner()
+            dohCoordinator.refreshAnycastOnNetworkChange()
+        }
         dohCoordinator.recycleConnections("后台久置回前台")
     }
 

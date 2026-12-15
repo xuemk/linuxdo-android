@@ -712,7 +712,7 @@ class TopicRepository(
             preloadedCustomEmojis.forEach { (name, rawUrl) ->
                 resolveEmojiCdnUrl(rawUrl)?.let { result[name] = it }
             }
-            if (isRateLimitCoolingDown()) {
+            if (isMainSiteGateBusy()) {
                 return@withLock result.toMap()
             }
             fun visit(element: JsonElement) {
@@ -739,7 +739,7 @@ class TopicRepository(
                 diagnostics.log("表情索引加载失败: ${error.message}")
             }
             result.toMap().also { map ->
-                if (fetchedRemote || map.isNotEmpty()) {
+                if (fetchedRemote) {
                     emojiCache = map
                 }
             }
@@ -782,6 +782,29 @@ class TopicRepository(
 
     suspend fun fetchLatest(page: Int, awaitCategories: Boolean = true, present: Boolean = true): TopicPage =
         fetchFeed(HomeFeedType.Latest, page, awaitCategories, present = present)
+
+    /**
+     * 按 topic_ids 批量静默获取话题最新统计快照（单次最多 20 条，对齐 FluxDO getTopicsByIds）。
+     * 固定走 present = false 后台读轨道，不自动重试、不触发交互式安全验证弹窗。
+     */
+    suspend fun fetchTopicsByIds(
+        topicIds: List<Long>,
+        beforeDispatch: (() -> Unit)? = null,
+    ): List<Topic> {
+        val ids = topicIds.filter { it > 0L }.distinct().take(20)
+        if (ids.isEmpty()) return emptyList()
+        val joined = ids.joinToString(",")
+        val body = request(
+            "/latest.json?topic_ids=$joined",
+            burst = false,
+            present = false,
+            retryAllowed = false,
+            beforeDispatch = beforeDispatch,
+        )
+        return withContext(Dispatchers.Default) {
+            json.decodeFromString<TopicListResponse>(body).topicList.topics
+        }
+    }
 
     suspend fun fetchCategoryTopics(
         slug: String,
@@ -906,26 +929,52 @@ class TopicRepository(
                     AvatarCache.record(post.username, post.animatedAvatar)
                 }
                 detail.postStream.posts.firstOrNull { it.postNumber == 1 }?.let { firstPost ->
-                    val doc = Jsoup.parseBodyFragment(firstPost.cooked)
-                    val firstImg = doc.select("img").firstOrNull { img ->
-                        val src = img.attr("src")
-                        !img.hasClass("emoji") &&
-                        !img.hasClass("avatar") &&
-                        !src.contains("/user_avatar/") &&
-                        !src.contains("/images/emoji/") &&
-                        (src.startsWith("http") || src.startsWith("/"))
+                    val rawDoc = Jsoup.parseBodyFragment(firstPost.cooked).apply {
+                        select("aside.quote").remove()
                     }
-                    val coverUrl = firstImg?.attr("src")?.let { src ->
+                    fun org.jsoup.nodes.Element.isValidCoverImg(): Boolean {
+                        val src = attr("src")
+                        val lowerSrc = src.lowercase()
+                        return !hasClass("emoji") &&
+                            !hasClass("avatar") &&
+                            !hasClass("site-icon") &&
+                            !hasClass("d-icon") &&
+                            !hasClass("hashtag-icon") &&
+                            !src.contains("/user_avatar/") &&
+                            !src.contains("/images/emoji/") &&
+                            !lowerSrc.substringBefore('?').endsWith(".svg") &&
+                            (src.startsWith("http") || src.startsWith("/") || src.startsWith("//"))
+                    }
+                    fun resolveImgSrc(src: String): String {
                         val resolved = when {
                             src.startsWith("//") -> "https:$src"
                             src.startsWith("/") -> "${Config.BASE_URL}$src"
                             else -> src
                         }
-                        Config.resolveUrlWithCdn(resolved)
+                        return Config.resolveUrlWithCdn(resolved)
                     }
-                    doc.select(".lightbox-wrapper, .lightbox, .meta, .informations, .filename, img, svg, video, audio").remove()
-                    val plainText = doc.text().trim()
-                    ExcerptCache.record(detail.id, plainText, coverUrl)
+                    val publicDoc = rawDoc.clone().apply {
+                        select("details, .spoiler, .spoiled, .spoiler-blurred").remove()
+                    }
+                    val publicImg = publicDoc.select("img").firstOrNull { it.isValidCoverImg() }
+                    val spoilerImg = if (publicImg == null) {
+                        rawDoc.select(".spoiler img, .spoiled img, .spoiler-blurred img")
+                            .firstOrNull { img ->
+                                img.parents().none { it.normalName() == "details" } && img.isValidCoverImg()
+                            }
+                    } else null
+                    val hasDetailsImg = if (publicImg == null && spoilerImg == null) {
+                        rawDoc.select("details img").any { it.isValidCoverImg() }
+                    } else false
+                    val (coverUrl, coverVisibility) = when {
+                        publicImg != null -> resolveImgSrc(publicImg.attr("src")) to TopicOpStore.COVER_PUBLIC
+                        spoilerImg != null -> resolveImgSrc(spoilerImg.attr("src")) to TopicOpStore.COVER_BLURRED_SPOILER
+                        hasDetailsImg -> null to TopicOpStore.COVER_HIDDEN_DETAILS
+                        else -> null to TopicOpStore.COVER_PUBLIC
+                    }
+                    publicDoc.select(".lightbox-wrapper, .lightbox, .meta, .informations, .filename, img, svg, video, audio").remove()
+                    val plainText = publicDoc.text().trim()
+                    ExcerptCache.record(detail.id, plainText, coverUrl, coverVisibility)
                 }
             }
         }
@@ -938,14 +987,35 @@ class TopicRepository(
     private val prefetchingIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
 
 
-    private suspend fun fetchRawOp(topicId: Long, beforeDispatch: () -> Unit): Pair<String?, String?> {
+    private suspend fun fetchRawOp(topicId: Long, beforeDispatch: () -> Unit): Triple<String?, String?, Int> {
         // 不带楼层号的 /raw/{id} 会导出整篇话题；重试只由预览调度器统一计量。
         val raw = request("/raw/$topicId/1", present = false, retryAllowed = false, beforeDispatch = beforeDispatch)
         return withContext(Dispatchers.Default) {
-            val plainText = rawExcerptToPlainText(raw).take(150).takeIf { it.isNotEmpty() }
-            val coverUrl = extractMarkdownFirstImage(raw)
-            plainText to coverUrl
+            val withoutHidden = raw
+                .replace(Regex("""(?is)\[details[^\]]*].*?\[/details]|<details\b[^>]*>.*?</details>"""), " ")
+                .replace(Regex("""(?is)\[spoiler].*?\[/spoiler]"""), " ")
+            val plainText = rawExcerptToPlainText(withoutHidden).take(150).takeIf { it.isNotEmpty() }
+            val (coverUrl, coverVisibility) = extractMarkdownCover(raw)
+            Triple(plainText, coverUrl, coverVisibility)
         }
+    }
+
+    private fun extractMarkdownCover(raw: String): Pair<String?, Int> {
+        val withoutQuotes = raw.replace(Regex("""(?is)\[quote[^\]]*].*?\[/quote]"""), " ")
+        val detailsRegex = Regex("""(?is)\[details[^\]]*].*?\[/details]|<details\b[^>]*>.*?</details>""")
+        val spoilerRegex = Regex("""(?is)\[spoiler].*?\[/spoiler]|<(span|div)\b[^>]*class=["'][^"']*\bspoiler(?:-blurred)?\b[^"']*["'][^>]*>.*?</\1>""")
+        val publicRaw = withoutQuotes.replace(detailsRegex, " ").replace(spoilerRegex, " ")
+        extractMarkdownFirstImage(publicRaw)?.let { return it to TopicOpStore.COVER_PUBLIC }
+
+        val nonDetailsRaw = withoutQuotes.replace(detailsRegex, " ")
+        val spoilerCandidate = spoilerRegex.findAll(nonDetailsRaw)
+            .mapNotNull { extractMarkdownFirstImage(it.value) }
+            .firstOrNull()
+        if (spoilerCandidate != null) return spoilerCandidate to TopicOpStore.COVER_BLURRED_SPOILER
+
+        val hasDetailsImage = detailsRegex.findAll(withoutQuotes).any { extractMarkdownFirstImage(it.value) != null }
+        if (hasDetailsImage) return null to TopicOpStore.COVER_HIDDEN_DETAILS
+        return null to TopicOpStore.COVER_PUBLIC
     }
 
     private fun extractMarkdownFirstImage(raw: String): String? {
@@ -970,20 +1040,26 @@ class TopicRepository(
      */
     internal suspend fun prefetchExcerpt(topicId: Long, beforeDispatch: () -> Unit = {}): ExcerptFetchResult {
         if (topicId <= 0L) return ExcerptFetchResult(ExcerptFetchOutcome.PERMANENT_FAILURE)
-        if (ExcerptCache.get(topicId) != null) return ExcerptFetchResult(ExcerptFetchOutcome.COMPLETE)
+        if (ExcerptCache.get(topicId) != null || ExcerptCache.getCoverVisibility(topicId) != null) {
+            return ExcerptFetchResult(ExcerptFetchOutcome.COMPLETE)
+        }
         if (isSilentPrefetchBackingOff() || isRateLimitCoolingDown()) return ExcerptFetchResult(ExcerptFetchOutcome.BLOCKED)
         if (!ApiQuotaPool.EXCERPT_PREFETCH.tryAcquire() || !prefetchingIds.add(topicId)) {
             return ExcerptFetchResult(ExcerptFetchOutcome.DEFERRED, ApiQuotaPool.EXCERPT_PREFETCH.remainingWaitMs().coerceAtLeast(1_000L))
         }
         return try {
-            val op = fetchRawOp(topicId, beforeDispatch)
-            val plainText = op.first
-            val coverUrl = op.second
-            if (!plainText.isNullOrBlank() || !coverUrl.isNullOrBlank()) {
-                ExcerptCache.record(topicId, plainText, coverUrl)
+            val (plainText, coverUrl, coverVisibility) = fetchRawOp(topicId, beforeDispatch)
+            if (!plainText.isNullOrBlank() || !coverUrl.isNullOrBlank() || coverVisibility != TopicOpStore.COVER_PUBLIC) {
+                ExcerptCache.record(topicId, plainText, coverUrl, coverVisibility)
             }
             ApiQuotaPool.EXCERPT_PREFETCH.onSuccess()
-            ExcerptFetchResult(if (plainText == null && coverUrl == null) ExcerptFetchOutcome.EMPTY else ExcerptFetchOutcome.COMPLETE)
+            ExcerptFetchResult(
+                if (plainText == null && coverUrl == null && coverVisibility == TopicOpStore.COVER_PUBLIC) {
+                    ExcerptFetchOutcome.EMPTY
+                } else {
+                    ExcerptFetchOutcome.COMPLETE
+                },
+            )
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -1073,6 +1149,17 @@ class TopicRepository(
 
     /** 会话接口同步到网页端「启用签名」(see_signatures) 偏好时回调。 */
     var onUserSeeSignaturesSynced: ((userId: Long, enabled: Boolean) -> Unit)? = null
+
+    /** 主站任意接口同步到最新活跃度积分 (gamification_score) 时回调。 */
+    var onGamificationScoreSynced: ((username: String, score: Int, updatedAt: Long) -> Unit)? = null
+
+    private fun mainSiteGateBusyReason(): String = when {
+        rateLimitRemainingMs() > 0L -> "发送前进入 429 冷却"
+        isSubsiteAuthInProgress() -> "发送前正在进行子站授权"
+        postOAuthQuietRemainingMs() > 0L -> "发送前处于子站授权静默期"
+        backgroundChallengeQuietRemainingMs() > 0L -> "发送前处于挑战后台静默期"
+        else -> "发送前主站通道忙碌"
+    }
 
     private fun markTimingsSynced() {
         timingsCooldownUntil = 0L
@@ -1512,6 +1599,10 @@ class TopicRepository(
             }
 
             // ── 尝试路径 A (OkHttp) ──
+            if (isMainSiteGateBusy()) {
+                diagnostics.log("[诊断] 阅读进度跳过: ${mainSiteGateBusyReason()}")
+                return false
+            }
             val csrfStartedAt = SystemClock.elapsedRealtime()
             val primaryCsrf = cachedCsrf()
             val csrfElapsedMs = SystemClock.elapsedRealtime() - csrfStartedAt
@@ -1550,14 +1641,7 @@ class TopicRepository(
                     "排队 ${requestStartedAt - queuedAt}ms, POST ${SystemClock.elapsedRealtime() - requestStartedAt}ms",
             )
             if (primaryResult == null) {
-                val reason = when {
-                    rateLimitRemainingMs() > 0L -> "发送前进入 429 冷却"
-                    isSubsiteAuthInProgress() -> "发送前正在进行子站授权"
-                    postOAuthQuietRemainingMs() > 0L -> "发送前处于子站授权静默期"
-                    backgroundChallengeQuietRemainingMs() > 0L -> "发送前处于挑战后台静默期"
-                    else -> "发送前主站通道忙碌"
-                }
-                diagnostics.log("[诊断] 阅读进度跳过: $reason")
+                diagnostics.log("[诊断] 阅读进度跳过: ${mainSiteGateBusyReason()}")
                 return false
             }
 
@@ -1713,7 +1797,7 @@ class TopicRepository(
         diagnostics.log("[诊断] Cookie清单($stage): $inventory")
     }
 
-    private suspend fun obtainCsrf(forceRefresh: Boolean = false): String = csrfGate.withLock {
+    private suspend fun obtainCsrf(forceRefresh: Boolean = false, present: Boolean = true): String = csrfGate.withLock {
         val generation = sessionStore?.sessionGeneration ?: 0L
         val userId = sessionStore?.currentUserId() ?: 0L
         if (!forceRefresh) {
@@ -1735,7 +1819,7 @@ class TopicRepository(
             throw IOException("CSRF 获取处于冷却期，请在 ${remainSec}s 后重试")
         }
         val token = try {
-            objectRequest("/session/csrf.json").text("csrf").also { require(it.isNotBlank()) }
+            objectRequest("/session/csrf.json", present = present).text("csrf").also { require(it.isNotBlank()) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -1752,7 +1836,7 @@ class TopicRepository(
         token
     }
 
-    private suspend fun cachedCsrf(): String? = try { obtainCsrf() }
+    private suspend fun cachedCsrf(): String? = try { obtainCsrf(present = false) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (error: NeedsInteractiveVerification) {
             timingsCooldownUntil = SystemClock.elapsedRealtime() + 180_000L
@@ -2218,6 +2302,28 @@ class TopicRepository(
      * 用户资料卡。对齐 fluxdo：请求轻量的 /u/{username}/card.json，配合 burst 模式快速返回，
      * 绝不同步阻塞动图探测，配合内存缓存与 AvatarCache 实现 0ms 秒开。
      */
+    /**
+     * 已登录端确认跨设备分享 Key 是否仍存活：数据来自本人 /u/{username}.json 的 user_api_keys（只列未吊销的 Key）。
+     * 对方兑换后会自我吊销，Key 从列表消失即表示已登录成功。返回 null 表示本轮查询失败，调用方忽略即可。
+     * 只在用户打开登录码弹窗期间低频调用，撞盾或限流时不补签、不重试。
+     */
+    suspend fun isUserApiKeyAlive(username: String, applicationName: String): Boolean? = try {
+        val root = objectRequest("/u/${encode(username)}.json", present = true, retryAllowed = false)
+        val user = root["user"] as? JsonObject
+        when (val keys = user?.get("user_api_keys")) {
+            // 字段缺失说明不是本人视角（或接口变化），无法判断，不能误报为已登录。
+            null -> null
+            is JsonArray -> keys.any { (it as? JsonObject)?.text("application_name") == applicationName }
+            // 本人视角下没有任何存活 Key 时服务端返回 null。
+            is kotlinx.serialization.json.JsonNull -> false
+            else -> null
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+
     suspend fun fetchUserCard(username: String, forceRefresh: Boolean = false): UserCardData {
         val key = username.lowercase().trim().removePrefix("@")
         val existingCached = userCardCache[key]
@@ -2490,44 +2596,67 @@ class TopicRepository(
         }
     }
 
-    private val gamificationScoreMemoryCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val gamificationScoreMemoryCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Long>>()
     private val ldcTodayIncomeMemoryCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
 
-    private fun currentLocalDateStr(): String =
-        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+    internal fun currentCreditDateStr(): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        }.format(java.util.Date())
 
-    fun getCachedGamificationScore(username: String): Int? {
+    private fun normalizeCreditStatsDate(raw: String?, todayStr: String): String? {
+        val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        Regex("^(\\d{4})[-/](\\d{2})[-/](\\d{2})").find(clean)?.let { m ->
+            return "${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}"
+        }
+        Regex("^(\\d{1,2})[-/](\\d{1,2})$").find(clean)?.let { m ->
+            val year = todayStr.substring(0, 4)
+            val month = m.groupValues[1].padStart(2, '0')
+            val day = m.groupValues[2].padStart(2, '0')
+            return "$year-$month-$day"
+        }
+        return clean
+    }
+
+    fun getCachedGamificationScoreEntry(username: String): Pair<Int, Long>? {
         val key = username.lowercase().trim().removePrefix("@")
         if (key.isEmpty()) return null
         gamificationScoreMemoryCache[key]?.let { return it }
         val saved = sessionStore?.getString("gamification_score_$key")?.toIntOrNull() ?: return null
-        gamificationScoreMemoryCache[key] = saved
-        return saved
+        val savedTime = sessionStore?.getString("gamification_score_time_$key")?.toLongOrNull() ?: 0L
+        return (saved to savedTime).also { gamificationScoreMemoryCache[key] = it }
     }
 
-    fun saveCachedGamificationScore(username: String, score: Int?) {
+    fun getCachedGamificationScore(username: String): Int? = getCachedGamificationScoreEntry(username)?.first
+
+    fun saveCachedGamificationScore(username: String, score: Int?, updatedAt: Long = System.currentTimeMillis()) {
         if (score == null) return
         val key = username.lowercase().trim().removePrefix("@")
         if (key.isEmpty()) return
-        gamificationScoreMemoryCache[key] = score
+        gamificationScoreMemoryCache[key] = score to updatedAt
         runCatching {
             sessionStore?.putString("gamification_score_$key", score.toString())
+            sessionStore?.putString("gamification_score_time_$key", updatedAt.toString())
         }
         ldcUserInfoMemoryCache[key]?.let { (cachedInfo, cachedTime) ->
-            if (cachedInfo.gamificationScore != score) {
-                val updated = cachedInfo.copy(gamificationScore = score)
+            if (cachedInfo.gamificationScore != score || updatedAt > cachedInfo.gamificationScoreUpdatedAt) {
+                val updated = cachedInfo.copy(
+                    gamificationScore = score,
+                    gamificationScoreUpdatedAt = maxOf(cachedInfo.gamificationScoreUpdatedAt, updatedAt),
+                )
                 ldcUserInfoMemoryCache[key] = updated to cachedTime
                 runCatching {
                     sessionStore?.putString("ldc_user_info_$key", json.encodeToString(updated))
                 }
             }
         }
+        onGamificationScoreSynced?.invoke(key, score, updatedAt)
     }
 
     fun getCachedLdcTodayIncome(username: String): String? {
         val key = username.lowercase().trim().removePrefix("@")
         if (key.isEmpty()) return null
-        val today = currentLocalDateStr()
+        val today = currentCreditDateStr()
         ldcTodayIncomeMemoryCache[key]?.let { (date, income) ->
             if (date == today) return income
         }
@@ -2545,14 +2674,16 @@ class TopicRepository(
         val cleanIncome = income?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val key = username.lowercase().trim().removePrefix("@")
         if (key.isEmpty()) return
-        val effectiveDate = dateStr?.trim()?.takeIf { it.isNotEmpty() } ?: currentLocalDateStr()
+        val today = currentCreditDateStr()
+        val effectiveDate = normalizeCreditStatsDate(dateStr, today) ?: today
+        if (effectiveDate != today) return
         ldcTodayIncomeMemoryCache[key] = effectiveDate to cleanIncome
         runCatching {
             sessionStore?.putString("ldc_today_income_$key", "$effectiveDate|$cleanIncome")
         }
         ldcUserInfoMemoryCache[key]?.let { (cachedInfo, cachedTime) ->
-            if (cachedInfo.todayIncome != cleanIncome) {
-                val updated = cachedInfo.copy(todayIncome = cleanIncome)
+            if (cachedInfo.todayIncome != cleanIncome || cachedInfo.todayIncomeDate != effectiveDate) {
+                val updated = cachedInfo.copy(todayIncome = cleanIncome, todayIncomeDate = effectiveDate)
                 ldcUserInfoMemoryCache[key] = updated to cachedTime
                 runCatching {
                     sessionStore?.putString("ldc_user_info_$key", json.encodeToString(updated))
@@ -2563,39 +2694,57 @@ class TopicRepository(
 
     fun getCachedLdcUserInfo(username: String): Pair<LdcUserInfo, Long>? {
         val key = username.lowercase().trim().removePrefix("@")
-        val fallbackScore = getCachedGamificationScore(key)
+        val today = currentCreditDateStr()
+        val scoreEntry = getCachedGamificationScoreEntry(key)
         val fallbackIncome = getCachedLdcTodayIncome(key)
-        ldcUserInfoMemoryCache[key]?.let { (info, time) ->
-            val patched = info.copy(
-                gamificationScore = info.gamificationScore ?: fallbackScore,
-                todayIncome = fallbackIncome ?: info.todayIncome,
+        fun patchInfo(info: LdcUserInfo, cachedAt: Long): LdcUserInfo {
+            val useScoreEntry = scoreEntry != null &&
+                (info.gamificationScore == null || scoreEntry.second >= info.gamificationScoreUpdatedAt)
+            val effectiveScore = if (useScoreEntry) scoreEntry!!.first else info.gamificationScore
+            val effectiveScoreTime = if (useScoreEntry) scoreEntry!!.second else info.gamificationScoreUpdatedAt
+            val validTodayIncome = fallbackIncome ?: info.todayIncome?.takeIf { info.todayIncomeDate == today }
+            val validTodayDate = if (validTodayIncome != null) today else null
+            val effectiveFetchedAt = if (info.userInfoFetchedAt > 0L) info.userInfoFetchedAt else cachedAt
+            return info.copy(
+                gamificationScore = effectiveScore,
+                gamificationScoreUpdatedAt = effectiveScoreTime,
+                todayIncome = validTodayIncome,
+                todayIncomeDate = validTodayDate,
+                userInfoFetchedAt = effectiveFetchedAt,
             )
-            return patched to time
+        }
+        ldcUserInfoMemoryCache[key]?.let { (info, time) ->
+            return patchInfo(info, time) to time
         }
         val raw = sessionStore?.getString("ldc_user_info_$key") ?: return null
         val time = sessionStore?.getString("ldc_user_info_time_$key")?.toLongOrNull() ?: 0L
         return runCatching { json.decodeFromString<LdcUserInfo>(raw) }.getOrNull()?.let { info ->
-            val patched = info.copy(
-                gamificationScore = info.gamificationScore ?: fallbackScore,
-                todayIncome = fallbackIncome,
-            )
-            (patched to time).also { ldcUserInfoMemoryCache[key] = it }
+            (patchInfo(info, time) to time).also { ldcUserInfoMemoryCache[key] = it }
         }
     }
 
     fun saveCachedLdcUserInfo(username: String, info: LdcUserInfo) {
         val key = username.lowercase().trim().removePrefix("@")
-        if (info.gamificationScore != null) {
-            saveCachedGamificationScore(key, info.gamificationScore)
+        val today = currentCreditDateStr()
+        val existingScore = getCachedGamificationScoreEntry(key)
+        if (info.gamificationScore != null && info.gamificationScoreUpdatedAt > (existingScore?.second ?: -1L)) {
+            saveCachedGamificationScore(key, info.gamificationScore, info.gamificationScoreUpdatedAt)
         }
-        if (info.todayIncome != null) {
-            saveCachedLdcTodayIncome(key, info.todayIncome)
+        if (info.todayIncome != null && (info.todayIncomeDate == null || info.todayIncomeDate == today)) {
+            saveCachedLdcTodayIncome(key, info.todayIncome, info.todayIncomeDate ?: today)
         }
-        val effectiveInfo = info.copy(
-            gamificationScore = info.gamificationScore ?: getCachedGamificationScore(key),
-            todayIncome = info.todayIncome ?: getCachedLdcTodayIncome(key),
-        )
+        val latestScore = getCachedGamificationScoreEntry(key)
+        val useInfoScore = info.gamificationScore != null &&
+            (latestScore == null || info.gamificationScoreUpdatedAt >= latestScore.second)
+        val validIncome = info.todayIncome?.takeIf { info.todayIncomeDate == today } ?: getCachedLdcTodayIncome(key)
         val now = System.currentTimeMillis()
+        val effectiveInfo = info.copy(
+            gamificationScore = if (useInfoScore) info.gamificationScore else latestScore?.first,
+            gamificationScoreUpdatedAt = if (useInfoScore) info.gamificationScoreUpdatedAt else (latestScore?.second ?: 0L),
+            todayIncome = validIncome,
+            todayIncomeDate = if (validIncome != null) today else null,
+            userInfoFetchedAt = if (info.userInfoFetchedAt > 0L) info.userInfoFetchedAt else now,
+        )
         ldcUserInfoMemoryCache[key] = effectiveInfo to now
         runCatching {
             sessionStore?.putString("ldc_user_info_$key", json.encodeToString(effectiveInfo))
@@ -2797,7 +2946,16 @@ class TopicRepository(
         replyToPostNumber?.takeIf { it > 0 }?.let { fields["reply_to_post_number"] = JsonPrimitive(it) }
         draftKey?.takeIf { it.isNotBlank() }?.let { fields["draft_key"] = JsonPrimitive(it) }
         val responseText = mutate("/posts.json", "POST", JsonObject(fields).toString())
-        return PostResult.decode(json.parseToJsonElement(responseText), json)
+        val parsed = json.parseToJsonElement(responseText)
+        val decoded = PostResult.decode(parsed, json)
+        if (decoded is PostResult.Enqueued) {
+            val reviewId = decoded.pendingId
+                ?: (parsed as? JsonObject)?.let { (it["pending_post"] as? JsonObject)?.number("id") }
+            if (reviewId != null && reviewId > 0L) {
+                pendingReplyTargets[reviewId] = replyToPostNumber?.takeIf { it > 0 } ?: 0
+            }
+        }
+        return decoded
     }
 
     /**
@@ -2827,7 +2985,16 @@ class TopicRepository(
         }
         draftKey?.takeIf { it.isNotBlank() }?.let { fields["draft_key"] = JsonPrimitive(it) }
         val responseText = mutate("/posts.json", "POST", JsonObject(fields).toString())
-        return PostResult.decode(json.parseToJsonElement(responseText), json)
+        val parsed = json.parseToJsonElement(responseText)
+        val decoded = PostResult.decode(parsed, json)
+        if (decoded is PostResult.Enqueued) {
+            val reviewId = decoded.pendingId
+                ?: (parsed as? JsonObject)?.let { (it["pending_post"] as? JsonObject)?.number("id") }
+            if (reviewId != null && reviewId > 0L && cleanTags.isNotEmpty()) {
+                pendingTopicTags[reviewId] = cleanTags
+            }
+        }
+        return decoded
     }
 
     /**
@@ -3279,6 +3446,11 @@ class TopicRepository(
         return request("/raw/$topicId/$postNumber")
     }
 
+    suspend fun fetchTopicMarkdownPage(topicId: Long, page: Int = 1): String {
+        require(topicId > 0 && page > 0)
+        return request("/raw/$topicId?page=$page")
+    }
+
     suspend fun fetchPostRevision(postId: Long, revision: Int? = null): PostRevision {
         require(postId > 0 && (revision == null || revision > 0))
         val body = request("/posts/$postId/revisions/${revision?.toString() ?: "latest"}.json")
@@ -3349,7 +3521,7 @@ class TopicRepository(
             unreadFilters = byFilter.filterValues { it > 0 }.keys,
             unreadByFilter = byFilter,
             recentEntries = recentEntries,
-            hasMore = page.hasMore(0, NOTIFICATION_SCAN_LIMIT),
+            hasMore = page.hasMore(0, 50),
         )
     }
 
@@ -3387,6 +3559,7 @@ class TopicRepository(
         contentType: String = Transport.JSON_CONTENT_TYPE,
         beforeAttempt: () -> Unit = {},
         reactionToggle: Boolean = false,
+        actionQuotaOnly: Boolean = false,
     ): String {
         ensureRequestAllowed()
         val expectedUserId = sessionStore?.currentUserId()
@@ -3405,6 +3578,7 @@ class TopicRepository(
                 throttlePost(burst = true)
                 checkWriteSession(expectedUserId, expectedGeneration)
                 beforeAttempt()
+                awaitZoneApiBudget(present = true, isSubsite = !mainSite)
                 // 每次实际发送（含重试）都重新经过冷却/探针/恢复期闸门，缓存的 CSRF 不能绕过。
                 val ticket = if (mainSite) acquireWriteTicket { sessionStore?.sessionGeneration ?: -1L } else null
                 var status = -1
@@ -3439,10 +3613,11 @@ class TopicRepository(
                                 csrfRefreshed = true
                                 continue
                             }
-                            if (result.sentClearanceFp == "-" && !isRateLimitCoolingDown() &&
-                                transportProvider().revalidate(path, "-", requestHost = Config.HOST)
+                            if (result.sentClearanceFp == "-" &&
+                                !isRateLimitCoolingDown() &&
+                                SystemClock.elapsedRealtime() >= getRevalidateBlockedUntil &&
+                                silentRevalidateForGet(path, result.sentClearanceFp, invalidateBeforeAcquire = false)
                             ) {
-                                clearCachedCsrfToken()
                                 revalidated = true
                                 csrfRefreshed = true
                                 continue
@@ -3457,13 +3632,21 @@ class TopicRepository(
                             receivedAtElapsedMs = receivedAt,
                         )
                     }
-                    // Discourse 的点赞额度属于帖子回应。全站请求限流和 Cloudflare 响应继续走原有冷却。
-                    if (reactionToggle && !result.challenged &&
+                    // Discourse 的点赞额度与邀请冷却等单接口业务限流独立处理，避免误触发全站请求冷却。
+                    if ((reactionToggle || actionQuotaOnly) && !result.challenged &&
                         result.cfMitigated?.contains("challenge", ignoreCase = true) != true
                     ) {
                         val error = parseErrorBody(result.body)
                         if ((error?.get("error_type") as? JsonPrimitive)?.contentOrNull == "rate_limit") {
-                            throw ReactionRateLimitException(error.serverErrorMessage() ?: "回应次数已达上限，请稍后重试")
+                            val serverMsg = error.serverErrorMessage()
+                            if (reactionToggle) {
+                                throw ReactionRateLimitException(serverMsg ?: "回应次数已达上限，请稍后重试")
+                            }
+                            val extras = error["extras"] as? JsonObject
+                            val waitSec = (extras?.get("wait_seconds") as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+                                ?: (extras?.get("time_left") as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+                                ?: result.retryAfterSeconds
+                            throw HttpStatusException(429, serverMsg ?: "您执行此操作的次数过多，请稍后再试", waitSec)
                         }
                     }
                     val cooldownEx = enterRateLimitCooldown(
@@ -3608,7 +3791,7 @@ class TopicRepository(
         if (actualUserId != userId) {
             withContext(Dispatchers.Main) {
                 checkWriteSession(userId, generation)
-                store.clearSessionCookie()
+                store.clearSessionCookie("恢复的登录账号ID不一致(expected=$userId, actual=$actualUserId)")
             }
             throw LoginRejectedException("恢复的登录账号不一致，请重新登录")
         }
@@ -3738,6 +3921,7 @@ class TopicRepository(
         notificationFilter: NotificationFilter = NotificationFilter.All,
         excludeIds: Set<String> = emptySet(),
         present: Boolean = true,
+        nextPath: String? = null,
     ): ProfilePage {
         val userPath = encode(username)
         return when (section) {
@@ -3784,7 +3968,7 @@ class TopicRepository(
                         postNumber = action.text("post_number").toIntOrNull()?.takeIf { it > 0 })
                 }, hasMore = actions.size >= 30, nextCursor = cursor + 1)
             }
-            ProfileSection.Notifications -> fetchNotifications(cursor, notificationFilter, excludeIds, present = present)
+            ProfileSection.Notifications -> fetchNotifications(cursor, nextPath, notificationFilter, excludeIds, present = present)
             ProfileSection.Messages -> {
                 val result = toPage(json.decodeFromString(request("/topics/private-messages/$userPath.json?page=$cursor", present = present)))
                 ProfilePage(entries = result.items.map { item -> ProfileEntry(item.topic.id.toString(), item.topic.title,
@@ -4229,17 +4413,36 @@ class TopicRepository(
         return items to (if (reactionList.size >= 20) minId else null)
     }
 
+    private fun normalizeNotificationsPath(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) } ?: return null
+        val uri = android.net.Uri.parse(trimmed)
+        val rawPath = uri.encodedPath?.takeIf { it.isNotBlank() } ?: return null
+        val prefixedPath = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+        val jsonPath = if (prefixedPath.endsWith(".json", ignoreCase = true)) {
+            prefixedPath
+        } else {
+            "$prefixedPath.json"
+        }
+        val queryPairs = uri.encodedQuery
+            ?.split('&')
+            ?.filter { part ->
+                part.isNotBlank() && !part.substringBefore('=').equals("offset", ignoreCase = true)
+            }
+            .orEmpty()
+        return if (queryPairs.isEmpty()) jsonPath else "$jsonPath?${queryPairs.joinToString("&")}"
+    }
+
     /**
      * 按类型取通知。
      *
-     * 首屏(offset == 0)对齐 PC 端右上角通知菜单，优先请求 `recent=true&silent=true`：
+     * 首屏(cursor == 0 && nextPath == null)对齐 PC 端右上角通知菜单，优先请求 `recent=true&silent=true`：
      * Discourse 后端仅在 `recent=true` 时走 `Notification.prioritized_list`，将未读的高优通知与所有非点赞类未读通知
      * （包括关注的人发帖 801、关注的人回复 802、新增关注 800、徽章 12、回复/提及等）置顶排列，且仅在此时生效 `filter_by_types`；
-     * 若不带 `recent=true`，服务端按纯 `created_at DESC` 排序且忽略 `filter_by_types`，早期未读的关注提醒会被近期大量点赞淹没。
-     * 继续向下翻页(offset > 0)时切回 `offset` 全量历史流，并用 `seenIds` 自动去重已展示条目。
+     * 向下翻页时使用新版 Discourse `load_more_notifications` 游标分页（`before_created_at` + `before_id`，已彻底废弃 `offset`），并用 `seenIds` 去重。
      */
     private suspend fun fetchNotifications(
-        offset: Int,
+        cursor: Int,
+        nextPath: String?,
         filter: NotificationFilter,
         excludeIds: Set<String> = emptySet(),
         present: Boolean = true,
@@ -4248,7 +4451,7 @@ class TopicRepository(
             ?.let { "&filter_by_types=${encode(it)}" }.orEmpty()
         val seenIds = excludeIds.toMutableSet()
         val collected = mutableListOf<ProfileEntry>()
-        if (offset == 0) {
+        if (cursor == 0 && nextPath.isNullOrBlank()) {
             val recentPage = try {
                 objectRequest(
                     "/notifications.json?recent=true&limit=$NOTIFICATION_SCAN_LIMIT&silent=true$typeParam",
@@ -4274,31 +4477,38 @@ class TopicRepository(
                         entries = collected,
                         hasMore = recentNotices.size >= PAGE_TARGET,
                         nextCursor = 1,
+                        nextPath = null,
                     )
                 }
             }
         }
-        var scanned = if (offset <= 1) 0 else offset
+        var requestPath: String? = normalizeNotificationsPath(nextPath)
+            ?: "/notifications.json?limit=$NOTIFICATION_SCAN_LIMIT$typeParam"
+        var nextCursorValue = cursor.coerceAtLeast(1)
         var hasMore = true
         var rounds = 0
-        while (hasMore && collected.size < PAGE_TARGET && rounds < MAX_SCAN_ROUNDS) {
+        while (hasMore && collected.size < PAGE_TARGET && rounds < MAX_SCAN_ROUNDS && requestPath != null) {
             rounds++
+            val currentPath = requestPath
             val page = objectRequest(
-                "/notifications.json?offset=$scanned&limit=$NOTIFICATION_SCAN_LIMIT$typeParam",
+                currentPath,
                 burst = false,
                 present = present,
             )
             val notices = page.objects("notifications")
-            // 游标按请求的 limit 走,不按返回条数 —— 服务端是先分页、再剔除不可访问的话题,
-            // 按返回条数累加会让游标落后、下一页重复拉同一批。
-            scanned += NOTIFICATION_SCAN_LIMIT
-            val total = page.number("total_rows_notifications")
-            // 同理,"这一页不满"不能当作已到末尾,有总数就按总数判断。
-            hasMore = total?.let { scanned < it } ?: (notices.size >= NOTIFICATION_SCAN_LIMIT)
+            val serverNextPath = normalizeNotificationsPath(page.text("load_more_notifications"))
+            requestPath = serverNextPath?.takeIf { it != currentPath }
+            hasMore = requestPath != null && notices.isNotEmpty()
+            nextCursorValue++
             collected += notices.map(::toNotificationEntry)
                 .filter { filter.includes(it.notificationType) && seenIds.add(it.id) }
         }
-        return ProfilePage(entries = collected, hasMore = hasMore, nextCursor = scanned)
+        return ProfilePage(
+            entries = collected,
+            hasMore = hasMore,
+            nextCursor = nextCursorValue,
+            nextPath = requestPath,
+        )
     }
 
     private fun toNotificationEntry(notice: JsonObject): ProfileEntry {
@@ -4398,12 +4608,16 @@ class TopicRepository(
      */
     private suspend fun mergeSiteCategoryMetadata(categories: List<Category>, present: Boolean = true): List<Category> {
         val currentGen = sessionStore?.sessionGeneration ?: 0L
-        val siteById = runCatching {
+        val siteById = try {
             val site = objectRequest("/site.json", present = present)
             site.objects("categories")
                 .map { json.decodeFromJsonElement(Category.serializer(), it) }
                 .associateBy { it.id }
-        }.getOrDefault(emptyMap())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            emptyMap()
+        }
         if (siteById.isEmpty()) return categories
         categoryPermissionsSyncedGeneration = currentGen
         lastCategoriesRefreshAt = SystemClock.elapsedRealtime()
@@ -4454,21 +4668,47 @@ class TopicRepository(
         runCatching { json.encodeToString(CategoryListResponse(CategoryListPayload(list))) }.getOrNull()
     }
 
+    /** 拉取轻量 /categories.json 时保留内存里已从 /site.json 或首页预加载同步过的发帖权限与标签规则。 */
+    private fun preserveKnownCategoryPermissions(categories: List<Category>): List<Category> {
+        val known = categoryCache ?: return categories
+        fun mergeKnown(category: Category): Category {
+            val prev = known[category.id]
+            val mergedSubs = category.subcategoryList.map { sub ->
+                mergeKnown(if (sub.parentCategoryId == null) sub.copy(parentCategoryId = category.id) else sub)
+            }
+            return if (prev != null) {
+                category.copy(
+                    permission = prev.permission ?: category.permission,
+                    parentCategoryId = category.parentCategoryId ?: prev.parentCategoryId,
+                    allowedTags = category.allowedTags.ifEmpty { prev.allowedTags },
+                    minimumRequiredTags = maxOf(category.minimumRequiredTags, prev.minimumRequiredTags),
+                    requiredTagGroups = category.requiredTagGroups.ifEmpty { prev.requiredTagGroups },
+                    allowedTagGroups = category.allowedTagGroups.ifEmpty { prev.allowedTagGroups },
+                    allowGlobalTags = category.allowGlobalTags || prev.allowGlobalTags,
+                    subcategoryList = mergedSubs,
+                )
+            } else {
+                category.copy(subcategoryList = mergedSubs)
+            }
+        }
+        return categories.map(::mergeKnown)
+    }
+
     /**
-     * 向服务端探测最新分类树（Stale-While-Revalidate）。
-     * 若与本地缓存不一致（新增/改名/改色/子分类调整/发帖权限更新），更新内存缓存并返回最新数据与原始 JSON 供持久化落盘；
-     * 若完全一致则返回 null，避免无意义的界面重组。
+     * 向服务端探测最新分类树（Stale-While-Revalidate，仅拉轻量 /categories.json，不捆绑 /site.json）。
+     * 发帖权限 / 标签规则由点开发帖或编辑页时通过 [ensureCategoryPermissionsFromSite] 按需拉取。
      */
     suspend fun refreshCategoriesFromServer(present: Boolean = true): Pair<List<Category>, String>? = categoryGate.withLock {
         val nowElapsed = SystemClock.elapsedRealtime()
-        if (categoryListCache != null && hasSyncedCategoryPermissions() &&
+        if (categoryListCache != null &&
             lastCategoriesRefreshAt > 0L && nowElapsed - lastCategoriesRefreshAt < 5 * 60_000L
         ) {
             return@withLock null
         }
         val raw = request("/categories.json?include_subcategories=true", present = present)
         val decoded = json.decodeFromString<CategoryListResponse>(raw).categoryList.categories
-        val freshList = mergeSiteCategoryMetadata(decoded, present = present)
+        val freshList = preserveKnownCategoryPermissions(decoded)
+        lastCategoriesRefreshAt = SystemClock.elapsedRealtime()
         val freshMap = flattenCategories(freshList).associateBy { it.id }
         val changed = categoryListCache != freshList || categoryCache != freshMap
         categoryListCache = freshList
@@ -4503,7 +4743,8 @@ class TopicRepository(
         categoryListCache ?: run {
             val raw = request("/categories.json?include_subcategories=true")
             val decoded = json.decodeFromString<CategoryListResponse>(raw).categoryList.categories
-            mergeSiteCategoryMetadata(decoded).also { freshList ->
+            preserveKnownCategoryPermissions(decoded).also { freshList ->
+                lastCategoriesRefreshAt = SystemClock.elapsedRealtime()
                 categoryListCache = freshList
                 categoryCache = flattenCategories(freshList).associateBy { it.id }
             }
@@ -4651,6 +4892,10 @@ class TopicRepository(
         val userId = sessionStore?.currentUserId()
         val generation = sessionStore?.sessionGeneration
         val checkSession = { checkSiteSession(userId, generation) }
+        checkSession()
+        if (!allowAuthorization && !SessionStore.hasSubsiteAuthCookie("connect.linux.do")) {
+            throw org.linuxdo.android.net.SiteAuthorizationRequiredException()
+        }
         awaitZoneApiBudget(present = present)
         var html = request("https://connect.linux.do/", present = present, beforeDispatch = checkSession,
             followRedirects = allowAuthorization)
@@ -4667,20 +4912,21 @@ class TopicRepository(
                 require(redirect != null && isTrustedOAuthUrl(redirect, "connect.linux.do")) { "Connect SSO 跳转地址不受信任" }
                 diagnostics.log("用户触发 Connect SSO 授权，开始握手")
                 html = globalSubsiteOAuthMutex.withLock {
-                    awaitSubsiteOAuthTurn("Connect SSO", checkSession)
+                    awaitSubsiteOAuthTurn(Config.HOST, "Connect SSO", checkSession)
                     var ssoHandshakeStarted = false
                     subsiteAuthInProgress.incrementAndGet()
                     try {
                         humanGap(1_100L, 1_700L)
                         checkSession()
                         if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
-                        awaitZoneApiBudget(present = true)
+                        awaitZoneApiBudget(present = true, isSubsite = false)
                         ssoHandshakeStarted = true
                         val ssoResp = request(redirect.toString(), present = present, retryAllowed = false, beforeDispatch = checkSession)
+                        enterSubsiteAuthCriticalPhase()
                         checkSession()
                         if (ssoResp.isNotBlank() && ssoResp.contains("tl3-ring")) ssoResp
                         else {
-                            awaitZoneApiBudget(present = present)
+                            awaitZoneApiBudget(present = present, isSubsite = true)
                             request("https://connect.linux.do/", present = present, beforeDispatch = checkSession)
                         }
                     } finally {
@@ -4699,13 +4945,17 @@ class TopicRepository(
     }
 
     /**
-     * 获取主站用户的实时 gamification_score（用于计算昨日到今日增长的 LDC）。
+     * 获取主站用户的实时 gamification_score（用于计算今日凌晨结算后新增长的待结 LDC）。
      * 优先走轻量的 /u/{username}/card.json 接口并写入缓存。
      */
-    suspend fun fetchGamificationScore(username: String, present: Boolean = false): Int? {
+    suspend fun fetchGamificationScore(
+        username: String,
+        present: Boolean = false,
+        fallbackToCache: Boolean = true,
+    ): Int? {
         val cleanUser = username.trim().removePrefix("@")
         if (cleanUser.isBlank()) return null
-        if (isRateLimitCoolingDown()) return getCachedGamificationScore(cleanUser)
+        if (isRateLimitCoolingDown()) return if (fallbackToCache) getCachedGamificationScore(cleanUser) else null
         val fetchFromCard = try {
             val root = objectRequest("/u/${encode(cleanUser)}/card.json", burst = false, present = present, retryAllowed = false)
             val user = root["user"] as? JsonObject ?: root
@@ -4713,14 +4963,14 @@ class TopicRepository(
         } catch (error: CancellationException) {
             throw error
         } catch (error: RateLimitException) {
-            return getCachedGamificationScore(cleanUser)
+            return if (fallbackToCache) getCachedGamificationScore(cleanUser) else null
         } catch (error: NeedsInteractiveVerification) {
-            return getCachedGamificationScore(cleanUser)
+            return if (fallbackToCache) getCachedGamificationScore(cleanUser) else null
         } catch (_: Exception) {
             null
         }
         val score = fetchFromCard ?: run {
-            if (isRateLimitCoolingDown()) return getCachedGamificationScore(cleanUser)
+            if (isRateLimitCoolingDown()) return if (fallbackToCache) getCachedGamificationScore(cleanUser) else null
             try {
                 val root = objectRequest("/u/${encode(cleanUser)}.json", burst = false, present = present, retryAllowed = false)
                 val user = root["user"] as? JsonObject ?: root
@@ -4733,30 +4983,41 @@ class TopicRepository(
         }
         if (score != null) {
             saveCachedGamificationScore(cleanUser, score)
+            return score
         }
-        return score ?: getCachedGamificationScore(cleanUser)
+        return if (fallbackToCache) getCachedGamificationScore(cleanUser) else null
     }
 
     /**
-     * 获取 LINUX DO Credit 今日已结算入账金额（来自 GET https://credit.linux.do/api/v1/dashboard/stats/daily?days=1）。
+     * 获取 LINUX DO Credit 今日已结算入账金额（来自 GET https://credit.linux.do/api/v1/dashboard/stats/daily?days=7）。
+     * 按 Asia/Shanghai 当日日期精确匹配，避免 UTC 跨天把昨日记录误当今日；当接口返回成功但无当日流水时明确视为 0。
      */
     suspend fun fetchLdcTodayIncome(username: String, throwOnUnauthorized: Boolean = false, present: Boolean = false): String? {
         val cleanUser = username.trim().removePrefix("@")
-        val parsed = try {
-            val raw = request("https://credit.linux.do/api/v1/dashboard/stats/daily?days=1",
+        val today = currentCreditDateStr()
+        val fetchedIncome = try {
+            val raw = request("https://credit.linux.do/api/v1/dashboard/stats/daily?days=7",
                 present = present, retryAllowed = false, followRedirects = false)
             val root = json.parseToJsonElement(raw).jsonObject
             val dataArr = root["data"] as? JsonArray
-            val lastItem = dataArr?.lastOrNull() as? JsonObject
-            val incomeStr = (lastItem?.get("income") as? JsonPrimitive)?.contentOrNull?.trim()
-                ?.takeIf { it.isNotEmpty() }
-            if (incomeStr != null) {
-                val dateStr = (lastItem["date"] as? JsonPrimitive)?.contentOrNull?.trim()
-                val normalized = runCatching {
-                    val bd = java.math.BigDecimal(incomeStr)
-                    if (bd.compareTo(java.math.BigDecimal.ZERO) == 0) "0" else bd.stripTrailingZeros().toPlainString()
-                }.getOrDefault(incomeStr)
-                normalized to dateStr
+            if (dataArr != null) {
+                var sum = java.math.BigDecimal.ZERO
+                var hasMatchedIncome = false
+                for (el in dataArr) {
+                    val obj = el as? JsonObject ?: continue
+                    val dateRaw = (obj["date"] as? JsonPrimitive)?.contentOrNull
+                    if (normalizeCreditStatsDate(dateRaw, today) != today) continue
+                    val incomeStr = (obj["income"] as? JsonPrimitive)?.contentOrNull?.trim()
+                        ?.takeIf { it.isNotEmpty() } ?: continue
+                    val bd = runCatching { java.math.BigDecimal(incomeStr) }.getOrNull() ?: continue
+                    sum = sum.add(bd)
+                    hasMatchedIncome = true
+                }
+                if (hasMatchedIncome) {
+                    if (sum.compareTo(java.math.BigDecimal.ZERO) == 0) "0" else sum.stripTrailingZeros().toPlainString()
+                } else {
+                    "0"
+                }
             } else {
                 null
             }
@@ -4771,9 +5032,9 @@ class TopicRepository(
         } catch (_: Exception) {
             null
         }
-        if (parsed != null) {
-            saveCachedLdcTodayIncome(cleanUser, parsed.first, parsed.second)
-            return parsed.first
+        if (fetchedIncome != null) {
+            saveCachedLdcTodayIncome(cleanUser, fetchedIncome, today)
+            return fetchedIncome
         }
         return getCachedLdcTodayIncome(cleanUser)
     }
@@ -4782,7 +5043,11 @@ class TopicRepository(
      * 获取 LINUX DO Credit 用户积分信息。
      * GET https://credit.linux.do/api/v1/oauth/user-info
      */
-    suspend fun fetchLdcUserInfo(includeRemoteGamification: Boolean = false, present: Boolean = false): LdcUserInfo {
+    suspend fun fetchLdcUserInfo(
+        includeRemoteGamification: Boolean = false,
+        present: Boolean = false,
+        skipTodayIncomeFetch: Boolean = false,
+    ): LdcUserInfo {
         val raw = request("https://credit.linux.do/api/v1/oauth/user-info", present = present, followRedirects = false)
         val root = json.parseToJsonElement(raw).jsonObject
         val dataElem = root["data"] as? JsonObject ?: throw IllegalStateException("LDC 响应缺少 data 字段")
@@ -4791,13 +5056,22 @@ class TopicRepository(
         fun readLong(key: String): Long = (dataElem[key] as? JsonPrimitive)?.longOrNull ?: (readStr(key).toLongOrNull() ?: 0L)
         fun readBool(key: String): Boolean = (dataElem[key] as? JsonPrimitive)?.booleanOrNull ?: (readStr(key).toBooleanStrictOrNull() ?: false)
         val ldcUsername = readStr("username")
-        humanGap(500L, 900L)
-        val todayIncome = fetchLdcTodayIncome(ldcUsername, present = present)
-        val gamificationScore = if (includeRemoteGamification) {
-            fetchGamificationScore(ldcUsername, present = false)
+        val today = currentCreditDateStr()
+        val fetchedAt = System.currentTimeMillis()
+        val todayIncome = if (skipTodayIncomeFetch) {
+            getCachedLdcTodayIncome(ldcUsername)
         } else {
-            getCachedGamificationScore(ldcUsername)
+            humanGap(500L, 900L)
+            fetchLdcTodayIncome(ldcUsername, present = present)
         }
+        val cachedScoreEntry = getCachedGamificationScoreEntry(ldcUsername)
+        val remoteScore = if (includeRemoteGamification) {
+            fetchGamificationScore(ldcUsername, present = present, fallbackToCache = false)
+        } else {
+            null
+        }
+        val effectiveScore = remoteScore ?: cachedScoreEntry?.first
+        val effectiveScoreTime = if (remoteScore != null) System.currentTimeMillis() else (cachedScoreEntry?.second ?: 0L)
         return LdcUserInfo(
             id = readLong("id"),
             username = ldcUsername,
@@ -4816,8 +5090,11 @@ class TopicRepository(
             remainQuota = readStr("remain_quota").ifBlank { "0" },
             payLevel = readInt("pay_level"),
             dailyLimit = readInt("daily_limit"),
-            gamificationScore = gamificationScore,
+            gamificationScore = effectiveScore,
+            gamificationScoreUpdatedAt = effectiveScoreTime,
             todayIncome = todayIncome,
+            todayIncomeDate = if (todayIncome != null) today else null,
+            userInfoFetchedAt = fetchedAt,
         )
     }
 
@@ -4839,12 +5116,13 @@ class TopicRepository(
      * 在正式发往 *.linux.do 业务请求前校验全局区域级低频预算：
      * 接近 10s/30s 安全阈值时异步排队等待窗口滑出（UI 正常加载不报错），后台自动请求超阈时直接退让。
      */
-    private suspend fun awaitZoneApiBudget(present: Boolean) {
+    private suspend fun awaitZoneApiBudget(present: Boolean, isSubsite: Boolean = true) {
         while (true) {
             currentCoroutineContext().ensureActive()
             val waitMs = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
                 present = present,
                 postOAuthActive = postOAuthQuietRemainingMs() > 0L,
+                isSubsite = isSubsite,
             )
             if (waitMs <= 0L) return
             if (!present && waitMs > 5_000L) throw RateLimitException(waitMs)
@@ -4881,16 +5159,16 @@ class TopicRepository(
         present: Boolean = true,
     ): LdcOAuthResponse {
         require(isTrustedOAuthUrl(request.url, targetHost)) { "OAuth 请求地址不受信任" }
-        if (sessionStore?.isClearanceRecoveryInProgress() == true) throw RateLimitException(5_000L)
+        val isMainSite = request.url.host == Config.HOST
+        if (isMainSite && sessionStore?.isClearanceRecoveryInProgress() == true) throw RateLimitException(5_000L)
         val isPost = request.method.equals("POST", ignoreCase = true)
         require(!isPost || (request.url.host == targetHost && request.url.encodedPath == "/api/v1/oauth/callback") ||
             (request.url.host == "connect.linux.do" && (request.url.encodedPath == "/oauth2/authorize" ||
                 request.url.encodedPath.startsWith("/oauth2/approve/")))) { "OAuth 表单目标不受信任" }
-        val isMainSite = request.url.host == Config.HOST
         val executeCall: suspend (Long) -> LdcOAuthResponse = { requestRound ->
             currentCoroutineContext().ensureActive()
             checkSiteSession(userId, generation)
-            if (sessionStore?.isClearanceRecoveryInProgress() == true) throw RateLimitException(5_000L)
+            if (isMainSite && sessionStore?.isClearanceRecoveryInProgress() == true) throw RateLimitException(5_000L)
             throwIfSiteCoolingDown(request.url.host)
             if (isMainSite) throwIfRateLimitCoolingDown()
             val taggedRequest = request.newBuilder()
@@ -4938,10 +5216,11 @@ class TopicRepository(
                 )
             }
         }
-        awaitZoneApiBudget(present = present)
+        awaitZoneApiBudget(present = present, isSubsite = !isMainSite)
         return if (isPost) {
             postGate.withLock {
                 throttlePost(burst = true)
+                awaitZoneApiBudget(present = present, isSubsite = !isMainSite)
                 var status = -1
                 try {
                     if (isMainSite) {
@@ -5037,7 +5316,8 @@ class TopicRepository(
                 require(next != null && isTrustedOAuthUrl(next, targetHost)) { "OAuth 跳转地址不受信任" }
                 humanGap(1_100L, 1_700L)
                 checkSiteSession(userId, generation)
-                if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
+                throwIfSiteCoolingDown(next.host)
+                if (next.host == Config.HOST) throwIfRateLimitCoolingDown()
                 request = Request.Builder().url(next).header("Accept", "text/html,application/json").get().build()
             } else if (response.status == 200 && request.url.host == "connect.linux.do") {
                 val document = Jsoup.parse(response.body)
@@ -5070,7 +5350,8 @@ class TopicRepository(
                 if (!approveLink.isNullOrBlank() || (form != null && !csrf.isNullOrBlank())) {
                     humanGap(1_100L, 1_700L)
                     checkSiteSession(userId, generation)
-                    if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
+                    throwIfSiteCoolingDown(nextRequest.url.host)
+                    if (nextRequest.url.host == Config.HOST) throwIfRateLimitCoolingDown()
                 }
                 request = nextRequest.newBuilder().header("Accept", "text/html,application/json").build()
             } else {
@@ -5100,7 +5381,7 @@ class TopicRepository(
         if (!owner) return flight.await().also { checkSiteSession(userId, generation) }
         try {
             val result = globalSubsiteOAuthMutex.withLock {
-                awaitSubsiteOAuthTurn(label) { checkSiteSession(userId, generation) }
+                awaitSubsiteOAuthTurn(host, label) { checkSiteSession(userId, generation) }
                 subsiteAuthInProgress.incrementAndGet()
                 try {
                     performOAuthAuthorization(host, label, userId, generation)
@@ -5127,17 +5408,34 @@ class TopicRepository(
     }
 
     /**
-     * 子站授权在全局互斥锁内排队：与上一个子站授权至少间隔一个授权后静默窗口，主站处于 429 冷却时不开始新的握手。
-     * 实测两次 OAuth 在 1 分钟内连跑会让整个 linux.do 区域的请求密度超过站点速率规则。调用方必须持有 [globalSubsiteOAuthMutex]。
+     * 子站授权在全局互斥锁内排队：与上一个子站授权保持最小手势间隔（10s）及区域 30s 滑窗安全余量；
+     * 仅按目标站点（以及必定经主站的 Connect SSO）拦截对应冷却，不因主站冷却误伤 connect 已登录的纯子站 OAuth。
+     * 调用方必须持有 [globalSubsiteOAuthMutex]。
      */
-    private suspend fun awaitSubsiteOAuthTurn(label: String, checkSession: () -> Unit) {
-        if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
-        val waitMs = postOAuthQuietRemainingMs()
-        if (waitMs > 0L) {
-            diagnostics.log("子站授权排队($label)：等待上一个子站授权的静默期结束，${(waitMs + 999L) / 1_000L}s 后开始")
-            delay(waitMs)
+    private suspend fun awaitSubsiteOAuthTurn(targetHost: String, label: String, checkSession: () -> Unit) {
+        fun checkCoolingDown() {
+            throwIfSiteCoolingDown(targetHost)
+            if (targetHost != "connect.linux.do" && targetHost != Config.HOST) {
+                throwIfSiteCoolingDown("connect.linux.do")
+            }
+            if (targetHost == Config.HOST) throwIfRateLimitCoolingDown()
+        }
+        checkCoolingDown()
+        var logged = false
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val waitMs = maxOf(
+                subsiteOAuthTurnWaitMs(),
+                org.linuxdo.android.net.ZoneRequestLedger.subsiteOAuthQueueWaitMs(),
+            )
+            if (waitMs <= 0L) break
+            if (!logged) {
+                logged = true
+                diagnostics.log("子站授权排队($label)：等待安全窗口 ${(waitMs + 999L) / 1_000L}s 后开始")
+            }
+            delay(minOf(waitMs, 1_000L))
             checkSession()
-            if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
+            checkCoolingDown()
         }
     }
 
@@ -5165,6 +5463,9 @@ class TopicRepository(
                     .url("https://$host/api/v1/oauth/login")
                     .header("Accept", "application/json")
                     .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Sec-Fetch-Mode", "cors")
+                    .header("Sec-Fetch-Dest", "empty")
                     .get()
                     .build()
 
@@ -5192,7 +5493,8 @@ class TopicRepository(
                 require(!expectedState.isNullOrBlank()) { "OAuth 授权入口缺少 state" }
                 diagnostics.log("$label OAuth 已取得受信任授权入口")
                 checkSiteSession(userId, generation)
-                if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
+                throwIfSiteCoolingDown(host)
+                throwIfSiteCoolingDown(parsedAuthUrl.host)
                 humanGap(1_100L, 1_700L)
                 checkSiteSession(userId, generation)
 
@@ -5206,6 +5508,7 @@ class TopicRepository(
                 val authResp = executeTrustedOAuthNavigation(client, authReq, host, "$label OAuth authorize", userId, generation)
                 require(authResp.status in 300..399) { "OAuth 未返回有效授权回调" }
                 val (code, state) = parseTrustedOAuthCallback(authResp.location, host, expectedState)
+                enterSubsiteAuthCriticalPhase()
                 checkSiteSession(userId, generation)
                 humanGap(1_100L, 1_700L)
                 checkSiteSession(userId, generation)
@@ -5219,6 +5522,9 @@ class TopicRepository(
                     .header("X-Requested-With", "XMLHttpRequest")
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Sec-Fetch-Mode", "cors")
+                    .header("Sec-Fetch-Dest", "empty")
                     .post(callbackJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
 
@@ -5792,6 +6098,54 @@ class TopicRepository(
             !store.isClearanceChallenged(currentClearance)
     }
 
+    /** 前台 GET 若当前通道连续撞盾且内置 WebView 已就绪，切换浏览器网络栈做一次无重验兜底重放。 */
+    private suspend fun tryFallbackGetWithoutRevalidate(path: String): String? {
+        if (isRateLimitCoolingDown()) return null
+        val primary = transportProvider()
+        val fallback = fallbackTransportProvider?.invoke()?.takeIf { it.name != primary.name }
+        if (fallback == null || !fallback.isReady()) return null
+        diagnostics.log("前台 GET 尝试单次切换 ${fallback.name} 兜底重放: $path")
+        val fbResult = getSemaphore.withPermit {
+            var fbStatus = -1
+            withMainSiteReadGate(
+                isMainSite = true,
+                present = true,
+                sessionStore = sessionStore,
+                statusOf = { fbStatus },
+            ) { fbRound ->
+                val res = fallback.getWithoutRevalidate(path, present = true)
+                val recvAt = res.receivedAtElapsedMs.takeIf { it > 0L } ?: SystemClock.elapsedRealtime()
+                diagnostics.recordStatus(fallback.name, res.status, path)
+                if (res.status == 429) {
+                    fbStatus = 429
+                    val cf429 = ChallengeDetector.isChallenge429(res.status, res.cfMitigated, res.body) ||
+                        isCfChallengeBody(res.body)
+                    throw if (cf429) {
+                        enterChallenge429Cooldown(
+                            path = path,
+                            retryAfterSeconds = res.retryAfterSeconds,
+                            sentClearanceFp = res.sentClearanceFp,
+                            requestRound = fbRound,
+                            requestGeneration = sessionStore?.sessionGeneration ?: -1L,
+                            receivedAtElapsedMs = recvAt,
+                        )
+                    } else {
+                        enterRateLimitCooldown(
+                            path = path,
+                            retryAfterSeconds = res.retryAfterSeconds,
+                            requestRound = fbRound,
+                            requestGeneration = sessionStore?.sessionGeneration ?: -1L,
+                            receivedAtElapsedMs = recvAt,
+                        )
+                    }
+                }
+                fbStatus = if (res.challenged) 403 else res.status
+                res
+            }
+        }
+        return fbResult.body.takeIf { fbResult.status in 200..299 && !fbResult.challenged }
+    }
+
     private suspend fun request(
         path: String,
         burst: Boolean = false,
@@ -5826,21 +6180,30 @@ class TopicRepository(
             try {
                 // 服务端已明确给出等待时间时，补签（同样会发请求）和重放都必须等到截止后，这里直接进入冷却。
                 val serverWaitRequired = challenge.isFrom429 && (challenge.retryAfterSeconds ?: 0L) > 0L
-                if (serverWaitRequired || !silentRevalidateForGet(path, challenge.failedClearanceFp)) {
-                    // 仅当服务端要求等待或本次已携带有效凭据时，才把 429 质询收口为限流冷却；
-                    // 若当前 0 份 cf_clearance 裸奔(failedClearanceFp == "-")且静默补签无法自动通过，
-                    // 必须抛出 NeedsInteractiveVerification 拉起可见验证页补发凭据，否则会永不验证、无限循环提示“请求过于频繁”。
-                    if (challenge.isFrom429 && (serverWaitRequired || challenge.failedClearanceFp != "-")) {
-                        val cooldownEx = enterChallenge429Cooldown(
-                            path = path,
-                            retryAfterSeconds = challenge.retryAfterSeconds,
-                            sentClearanceFp = challenge.failedClearanceFp,
-                            requestRound = challenge.requestRound,
-                            requestGeneration = challenge.requestGeneration,
-                            receivedAtElapsedMs = challenge.receivedAtElapsedMs,
-                        )
-                        probeHandedOff = true
-                        throw cooldownEx
+                val silentCleared = !serverWaitRequired && silentRevalidateForGet(
+                    path = path,
+                    failedClearanceFp = challenge.failedClearanceFp,
+                    invalidateBeforeAcquire = !challenge.isFrom429,
+                )
+                if (!silentCleared) {
+                    if (challenge.isFrom429) {
+                        if (!serverWaitRequired && challenge.failedClearanceFp != "-") {
+                            releaseGetProbeForRound(challenge.requestRound)
+                            probeHandedOff = true
+                            tryFallbackGetWithoutRevalidate(path)?.let { return it }
+                        }
+                        if (serverWaitRequired || challenge.failedClearanceFp != "-") {
+                            val cooldownEx = enterChallenge429Cooldown(
+                                path = path,
+                                retryAfterSeconds = challenge.retryAfterSeconds,
+                                sentClearanceFp = challenge.failedClearanceFp,
+                                requestRound = challenge.requestRound,
+                                requestGeneration = challenge.requestGeneration,
+                                receivedAtElapsedMs = challenge.receivedAtElapsedMs,
+                            )
+                            probeHandedOff = true
+                            throw cooldownEx
+                        }
                     }
                     throw challenge
                 }
@@ -5848,11 +6211,18 @@ class TopicRepository(
                 probeHandedOff = true
                 return try {
                     pacedGet(path, burst, present, allow429Challenge = false, beforeDispatch = beforeDispatch)
+                } catch (rateLimitAfterRevalidate: RateLimitException) {
+                    if (challenge.isFrom429) {
+                        getRevalidateBlockedUntil = maxOf(
+                            getRevalidateBlockedUntil,
+                            SystemClock.elapsedRealtime() + 90_000L,
+                        )
+                    }
+                    throw rateLimitAfterRevalidate
                 } catch (retryChallenge: NeedsInteractiveVerification) {
                     releaseGetProbeForRound(retryChallenge.requestRound)
                     // P0-4: CLEARED 后重放立撞 403/503 交互挑战 -> 判定为 cf_clearance 对 OkHttp 通道无效（典型：分应用代理/双栈出口不一致）
                     // 静默过盾进入 60s 熔断，避免后续请求反复空转重载 WebView；仅对前台 GET (present=true) 尝试单次切浏览器栈重放。
-                    // 速率型 429 挑战在 dispatchGet 已转为递增冷却（RateLimitException），不会走到这里。
                     getRevalidateBlockedUntil = maxOf(
                         getRevalidateBlockedUntil,
                         SystemClock.elapsedRealtime() + CLEARANCE_MISMATCH_COOLDOWN_MS,
@@ -5861,54 +6231,7 @@ class TopicRepository(
                         "静默过盾后重放仍被挑战(sent=${retryChallenge.failedClearanceFp})，判定凭据与 OkHttp 出口不匹配，" +
                             "熔断静默过盾 ${CLEARANCE_MISMATCH_COOLDOWN_MS / 1_000L}s: $path",
                     )
-                    if (present && !isRateLimitCoolingDown()) {
-                        val primary = transportProvider()
-                        val fallback = fallbackTransportProvider?.invoke()?.takeIf { it.name != primary.name }
-                        if (fallback != null && fallback.isReady()) {
-                            diagnostics.log("前台 GET 尝试单次切换 ${fallback.name} 兜底重放: $path")
-                            val fbResult = getSemaphore.withPermit {
-                                var fbStatus = -1
-                                withMainSiteReadGate(
-                                    isMainSite = true,
-                                    present = true,
-                                    sessionStore = sessionStore,
-                                    statusOf = { fbStatus },
-                                ) { fbRound ->
-                                    val res = fallback.getWithoutRevalidate(path, present = true)
-                                    val recvAt = res.receivedAtElapsedMs.takeIf { it > 0L } ?: SystemClock.elapsedRealtime()
-                                    diagnostics.recordStatus(fallback.name, res.status, path)
-                                    if (res.status == 429) {
-                                        fbStatus = 429
-                                        val cf429 = ChallengeDetector.isChallenge429(res.status, res.cfMitigated, res.body) ||
-                                            isCfChallengeBody(res.body)
-                                        throw if (cf429) {
-                                            enterChallenge429Cooldown(
-                                                path = path,
-                                                retryAfterSeconds = res.retryAfterSeconds,
-                                                sentClearanceFp = res.sentClearanceFp,
-                                                requestRound = fbRound,
-                                                requestGeneration = sessionStore?.sessionGeneration ?: -1L,
-                                                receivedAtElapsedMs = recvAt,
-                                            )
-                                        } else {
-                                            enterRateLimitCooldown(
-                                                path = path,
-                                                retryAfterSeconds = res.retryAfterSeconds,
-                                                requestRound = fbRound,
-                                                requestGeneration = sessionStore?.sessionGeneration ?: -1L,
-                                                receivedAtElapsedMs = recvAt,
-                                            )
-                                        }
-                                    }
-                                    fbStatus = if (res.challenged) 403 else res.status
-                                    res
-                                }
-                            }
-                            if (fbResult.status in 200..299 && !fbResult.challenged) {
-                                return fbResult.body
-                            }
-                        }
-                    }
+                    tryFallbackGetWithoutRevalidate(path)?.let { return it }
                     throw retryChallenge
                 }
             } finally {
@@ -5950,7 +6273,11 @@ class TopicRepository(
      * 仅真实业务 429 限流时阻断静默补签；若冷却仅由 CF 质询型 429 引起（如后台探测刚因缺凭据撞上 429 challenge），
      * 允许执行一次后台静默补签，避免把本可无感过盾的请求直接短路进全屏验证页。
      */
-    private suspend fun silentRevalidateForGet(path: String, failedClearanceFp: String = "-"): Boolean {
+    private suspend fun silentRevalidateForGet(
+        path: String,
+        failedClearanceFp: String = "-",
+        invalidateBeforeAcquire: Boolean = true,
+    ): Boolean {
         if (requestHost(path) != Config.HOST) return false
         if (sessionStore?.sessionChanging == true || isRateLimitCoolingDown()) return false
         if (SystemClock.elapsedRealtime() < getRevalidateBlockedUntil) {
@@ -5989,7 +6316,12 @@ class TopicRepository(
                         false
                     }
                     else -> {
-                        val revalidated = transportProvider().revalidate(path, failedClearanceFp, requestHost = requestHost(path))
+                        val revalidated = transportProvider().revalidate(
+                            path,
+                            failedClearanceFp,
+                            requestHost = requestHost(path),
+                            invalidateBeforeAcquire = invalidateBeforeAcquire,
+                        )
                         if (generation != null && generation != sessionStore?.sessionGeneration) {
                             throw CancellationException("会话已切换")
                         }
@@ -6110,12 +6442,16 @@ class TopicRepository(
                                     diagnostics.log("429 CF 挑战携带过期凭据(sent=${result.sentClearanceFp})，换新值直接重放: $path")
                                     continue
                                 }
-                                if (allow429Challenge && retryAllowed && present && result.sentClearanceFp == "-") {
-                                    diagnostics.log("429 CF 挑战当前无有效 cf_clearance(sent=-)，先尝试一次静默补签: $path")
+                                val serverWait = (result.retryAfterSeconds ?: 0L) > 0L
+                                if (allow429Challenge && retryAllowed && present && !serverWait &&
+                                    result.sentClearanceFp == "-" &&
+                                    SystemClock.elapsedRealtime() >= getRevalidateBlockedUntil
+                                ) {
+                                    diagnostics.log("429 CF 挑战尝试静默过盾无感恢复(sent=${result.sentClearanceFp}): $path")
                                     if (ticket.isProbe) probeSettled = true
                                     throw NeedsInteractiveVerification(
                                         "请求 $path 遇到 Cloudflare 速率验证",
-                                        failedClearanceFp = "-",
+                                        failedClearanceFp = result.sentClearanceFp,
                                         isFrom429 = true,
                                         readProbePath = path,
                                         requestRound = ticket.round,
@@ -6184,7 +6520,157 @@ class TopicRepository(
         }
     }
 
+    /** 切换「俺也一样」(discourse-solved shared_issue) 状态，单次显式写操作。 */
+    suspend fun toggleSharedIssue(topicId: Long): SharedIssueResult {
+        val responseText = mutate(
+            path = "/solution/shared_issue",
+            method = "POST",
+            body = "topic_id=$topicId",
+            contentType = "application/x-www-form-urlencoded; charset=UTF-8",
+        )
+        val root = json.parseToJsonElement(responseText) as? JsonObject
+            ?: error("共鸣状态解析失败")
+        val count = (root["count"] as? JsonPrimitive)?.intOrNull ?: 0
+        val marked = (root["user_created_shared_issue"] as? JsonPrimitive)?.booleanOrNull == true
+        return SharedIssueResult(count = count, userCreatedSharedIssue = marked)
+    }
+
+    /** 手动查看当前用户的待审核内容列表（GET /posts/{username}/pending.json）。 */
+    suspend fun fetchPendingPosts(username: String, burst: Boolean = false): List<PendingPostItem> {
+        val cleanUser = username.trim()
+        require(cleanUser.isNotBlank()) { "请先登录后查看待审核内容" }
+        val encodedUser = android.net.Uri.encode(cleanUser)
+        val root = objectRequest("/posts/$encodedUser/pending.json", burst = burst, present = true, retryAllowed = false)
+        return root.objects("pending_posts").mapNotNull { obj ->
+            val id = obj.number("id") ?: return@mapNotNull null
+            val rawText = obj.text("raw_text").ifBlank { obj.text("raw") }
+            val title = obj.text("title")
+            val topicId = obj.number("topic_id")
+            val categoryId = obj.number("category_id")?.toInt()
+            val createdAt = obj.text("created_at").takeIf { it.isNotBlank() }
+            val rawTags = (obj["tags"] as? JsonArray)
+                ?: ((obj["payload"] as? JsonObject)?.get("tags") as? JsonArray)
+            val parsedTags = rawTags.orEmpty().mapNotNull { el ->
+                when (el) {
+                    is JsonPrimitive -> el.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    is JsonObject -> el.text("name").ifBlank { el.text("id") }.trim().takeIf { it.isNotEmpty() }
+                    else -> null
+                }
+            }.distinct().ifEmpty { pendingTopicTags[id].orEmpty() }
+            val (targetKnown, replyTo) = lookupPendingReplyTarget(id)
+            PendingPostItem(
+                id = id,
+                raw = rawText,
+                title = title,
+                topicId = topicId,
+                categoryId = categoryId,
+                createdAt = createdAt,
+                tags = parsedTags,
+                replyToPostNumber = replyTo,
+                replyTargetKnown = targetKnown,
+            )
+        }
+    }
+
+    /** 撤回本人待审核内容（DELETE /review/{id}）；404 视为已被审核或已撤回。 */
+    suspend fun withdrawPendingPost(reviewableId: Long) {
+        try {
+            mutate("/review/$reviewableId", "DELETE", null)
+        } catch (error: HttpStatusException) {
+            if (error.status != 404) throw error
+        } finally {
+            pendingReplyTargets.remove(reviewableId)
+            pendingTopicTags.remove(reviewableId)
+        }
+    }
+
+    /** 手动获取待使用的邀请链接列表（GET /u/{username}/invited/pending.json）。 */
+    suspend fun fetchPendingInvites(username: String, burst: Boolean = false): List<InviteItem> {
+        val cleanUser = username.trim()
+        require(cleanUser.isNotBlank()) { "请先登录" }
+        val encodedUser = android.net.Uri.encode(cleanUser)
+        val body = request("/u/$encodedUser/invited/pending.json", burst = burst, present = true, retryAllowed = false)
+        val rootEl = json.parseToJsonElement(body)
+        val items = mutableListOf<JsonObject>()
+        when (rootEl) {
+            is JsonArray -> rootEl.mapNotNullTo(items) { it as? JsonObject }
+            is JsonObject -> {
+                val arr = (rootEl["invites"] as? JsonArray)
+                    ?: (rootEl["pending_invites"] as? JsonArray)
+                    ?: (rootEl["invited"] as? JsonArray)
+                    ?: (rootEl["pending"] as? JsonArray)
+                if (arr != null) {
+                    arr.mapNotNullTo(items) { it as? JsonObject }
+                } else if (rootEl.containsKey("invite") || rootEl.containsKey("invite_link") || rootEl.containsKey("invite_key")) {
+                    items += rootEl
+                }
+            }
+            else -> Unit
+        }
+        return items.map { parseInviteItem(it) }
+    }
+
+    /** 手动生成邀请链接（POST /invites.json）。 */
+    suspend fun createInviteLink(
+        maxRedemptionsAllowed: Int = 1,
+        expiresAtIso: String? = null,
+        description: String? = null,
+        email: String? = null,
+    ): InviteItem {
+        val fields = mutableMapOf<String, JsonElement>(
+            "max_redemptions_allowed" to JsonPrimitive(1),
+        )
+        expiresAtIso?.takeIf { it.isNotBlank() }?.let { fields["expires_at"] = JsonPrimitive(it) }
+        description?.trim()?.takeIf { it.isNotEmpty() }?.let { fields["description"] = JsonPrimitive(it) }
+        email?.trim()?.takeIf { it.isNotEmpty() }?.let { fields["email"] = JsonPrimitive(it) }
+        val responseText = mutate("/invites.json", "POST", JsonObject(fields).toString(), actionQuotaOnly = true)
+        val obj = json.parseToJsonElement(responseText) as? JsonObject
+            ?: error("邀请链接返回格式异常")
+        return parseInviteItem(obj)
+    }
+
+    /** 销毁/撤回待用邀请链接（DELETE /invites.json?id={id}）。 */
+    suspend fun revokeInviteLink(inviteId: Long) {
+        if (inviteId <= 0L) return
+        mutate("/invites.json?id=$inviteId", "DELETE", null)
+    }
+
+    private fun parseInviteItem(obj: JsonObject): InviteItem {
+        val nested = (obj["invite"] as? JsonObject) ?: obj
+        val rawLink = obj.text("invite_link")
+            .ifBlank { obj.text("invite_url") }
+            .ifBlank { obj.text("url") }
+            .ifBlank { obj.text("link") }
+            .ifBlank { nested.text("invite_link") }
+            .ifBlank { nested.text("link") }
+        val key = nested.text("invite_key").ifBlank { obj.text("invite_key") }
+        val link = rawLink.ifBlank {
+            if (key.isNotBlank()) "${Config.BASE_URL}/invites/$key" else ""
+        }
+        return InviteItem(
+            id = nested.number("id") ?: obj.number("id") ?: 0L,
+            inviteKey = key,
+            inviteLink = link,
+            maxRedemptionsAllowed = (nested["max_redemptions_allowed"] as? JsonPrimitive)?.intOrNull ?: 1,
+            redemptionCount = (nested["redemption_count"] as? JsonPrimitive)?.intOrNull ?: 0,
+            expired = (nested["expired"] as? JsonPrimitive)?.booleanOrNull == true,
+            createdAt = nested.text("created_at").takeIf { it.isNotBlank() },
+            expiresAt = nested.text("expires_at").takeIf { it.isNotBlank() },
+            description = nested.text("description").takeIf { it.isNotBlank() },
+            email = nested.text("email").takeIf { it.isNotBlank() },
+        )
+    }
+
     companion object {
+        /** 会话期待审评论的目标楼层补记：0 = 已知直接回复话题，>0 = 已知回复指定楼层，不存在 = 冷启动未知。 */
+        private val pendingReplyTargets = ConcurrentHashMap<Long, Int>()
+        /** 会话期待审新话题的标签补记（reviewableId -> tags）。 */
+        private val pendingTopicTags = ConcurrentHashMap<Long, List<String>>()
+
+        fun lookupPendingReplyTarget(reviewableId: Long): Pair<Boolean, Int?> {
+            val recorded = pendingReplyTargets[reviewableId] ?: return false to null
+            return true to recorded.takeIf { it > 0 }
+        }
         /** 策略二：读请求 (GET) 3 秒滑动窗口上限 3 次、相邻间隔 350ms，并叠加全域 *.linux.do 10s/30s 配速。 */
         const val GET_WINDOW_MS = 3_000L
         const val GET_WINDOW_MAX_REQUESTS = 3
@@ -6359,11 +6845,13 @@ class TopicRepository(
 
         /**
          * 子站 OAuth（credit / cdk 经 connect 的 /oauth2/authorize → approve）完成后的主站静默窗口。
-         * 实测 4 次主站挑战型 429 全部出现在一次子站 OAuth 完成后 4~14 秒内；而冷启动 18 秒内连发 12 个主站请求并未触发。
-         * 窗口内主站自动请求直接退让；前台请求在闸门内等到窗口结束再发（显示加载中，不报错，也不会重发被挑战的请求）。
+         * 实测 4 次主站挑战型 429 全部出现在一次子站 OAuth 完成后 4~14 秒内；12-16 又见回调当刻发出的主站请求被挑战。
+         * 窗口从拿到 code 起算（[enterSubsiteAuthCriticalPhase]），到完成后 [POST_OAUTH_QUIET_MS] 结束：主站自动请求直接退让；
+         * 前台请求剩余不超过 [FOREGROUND_GATE_MAX_WAIT_MS] 就原地等到点再发，超过则直接提示稍后再试，不发请求。
          * 子站自身请求不受影响。以下字段受 [rateLimitLock] 保护。
          */
         private var postOAuthQuietUntil = 0L
+        private var subsiteAuthCriticalSince = 0L
         private var lastOAuthCompletedAt = 0L
         private var postOAuthOutcomeLogged = true
         /** timings 等非锁死前台的可丢弃请求遇 CF 速率挑战后的后台静默窗口，阻止 card.json / 子站回补继续补刀。 */
@@ -6385,24 +6873,48 @@ class TopicRepository(
         private fun backgroundChallengeQuietRemainingLocked(now: Long): Long =
             (backgroundChallengeQuietUntil - now).coerceAtLeast(0L)
 
+        /** 子站 OAuth 拿到 code、即将提交回调时调用：从这一刻起主站即进入静默，直到 [enterPostOAuthQuietWindow] 结算。 */
+        fun enterSubsiteAuthCriticalPhase() {
+            synchronized(rateLimitLock) { subsiteAuthCriticalSince = SystemClock.elapsedRealtime() }
+        }
+
         fun enterPostOAuthQuietWindow(reason: String) {
             val now = SystemClock.elapsedRealtime()
             synchronized(rateLimitLock) {
                 postOAuthQuietUntil = maxOf(postOAuthQuietUntil, now + POST_OAUTH_QUIET_MS)
+                subsiteAuthCriticalSince = 0L
                 lastOAuthCompletedAt = now
                 postOAuthOutcomeLogged = false
             }
             org.linuxdo.android.net.NetDiagnostics.log(
-                "子站授权完成($reason)：后台自动请求静默 ${POST_OAUTH_QUIET_MS / 1_000L}s，前台操作不受影响 | " +
-                    "linux.do 区域近30秒请求 ${org.linuxdo.android.net.ZoneRequestLedger.summary(30_000L)}",
+                "子站授权完成($reason)：后台自动请求静默 ${POST_OAUTH_QUIET_MS / 1_000L}s，" +
+                    "前台浏览不受影响 | linux.do 区域近30秒请求 ${org.linuxdo.android.net.ZoneRequestLedger.summary(30_000L)}",
             )
+        }
+
+        fun subsiteOAuthTurnWaitMs(): Long = synchronized(rateLimitLock) {
+            if (lastOAuthCompletedAt <= 0L) 0L
+            else (lastOAuthCompletedAt + SUBSITE_OAUTH_TURN_GAP_MS - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         }
 
         fun postOAuthQuietRemainingMs(): Long = synchronized(rateLimitLock) {
             postOAuthQuietRemainingLocked(SystemClock.elapsedRealtime())
         }
 
-        private fun postOAuthQuietRemainingLocked(now: Long): Long = (postOAuthQuietUntil - now).coerceAtLeast(0L)
+        /** 子站授权进行中及完成后静默期内供后台自动请求退让；收尾阶段超过上限视为残留。 */
+        private fun postOAuthQuietRemainingLocked(now: Long): Long {
+            if (subsiteAuthInProgress.get() > 0) return POST_OAUTH_QUIET_MS
+            val critical = subsiteAuthCriticalSince > 0L && now - subsiteAuthCriticalSince in 0L until SUBSITE_AUTH_CRITICAL_MAX_MS
+            return if (critical) POST_OAUTH_QUIET_MS else (postOAuthQuietUntil - now).coerceAtLeast(0L)
+        }
+
+        /** 前台等待超过上限时的提示：子站授权窗口占主导就说明原因，不混同为服务端限流。 */
+        private fun foregroundGateLimit(remainingMs: Long, oauthQuietMs: Long): RateLimitException =
+            if (oauthQuietMs > 0L && oauthQuietMs >= remainingMs) {
+                RateLimitException(remainingMs, detail = "子站授权冷却中，请约 ${(remainingMs + 999L) / 1_000L} 秒后再试")
+            } else {
+                RateLimitException(remainingMs)
+            }
 
         /** 授权后首个主站结果（成功或被挑战）只取一次，写进诊断用来校准静默窗口长度。调用方必须持有 [rateLimitLock]。 */
         private fun takePostOAuthOutcomeLocked(now: Long): Long? {
@@ -7112,8 +7624,12 @@ class TopicRepository(
         const val AUTO_RETRY_MAX_WAIT_SECONDS = 15L
         /** 前台请求在冷却 / 授权后静默窗口内最多原地等待的时长：不超过就显示加载中、到点再发，超过才快速提示冷却。 */
         private const val FOREGROUND_GATE_MAX_WAIT_MS = 15_000L
-        /** 子站 OAuth 完成后的主站静默时长（实测：授权后 4~14 秒及 17~32 秒仍在被挑战，39 秒时已恢复；仅拦后台）。 */
-        private const val POST_OAUTH_QUIET_MS = 40_000L
+        /** 子站 OAuth 完成后主站后台自动轮询退让时长（前台浏览不受影响，与 FluxDO 一致按 Host 解耦）。 */
+        private const val POST_OAUTH_QUIET_MS = 30_000L
+        /** 连续两次手动子站授权间的最小安全间隔（配合全局区域预算限速）。 */
+        private const val SUBSITE_OAUTH_TURN_GAP_MS = 10_000L
+        /** 拿到 code 后回调收尾的最长计时；正常几秒内就会结算，超过视为残留，防止主站被永久静默。 */
+        private const val SUBSITE_AUTH_CRITICAL_MAX_MS = 60_000L
         /** 授权后多久内的首个主站结果计入校准诊断。 */
         private const val POST_OAUTH_OUTCOME_TRACK_MS = 3 * 60_000L
         /** 429 后后台任务默认静默退让时长（无 Retry-After 提示时的兜底值）。 */
@@ -7169,17 +7685,17 @@ class TopicRepository(
             allowClaimProbe: Boolean = true,
         ): Long {
             val now = SystemClock.elapsedRealtime()
+            var oauthQuiet = 0L
             val remaining = synchronized(rateLimitLock) {
                 expireManualProbeLocked(now)
                 val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(isMainSite, present, now, allowClaimProbe)
                 val earlyManualInFlight = isEarlyManualProbeInFlightLocked(isMainSite)
+                oauthQuiet = if (isMainSite && !present) postOAuthQuietRemainingLocked(now) else 0L
                 val rem = maxOf(
                     if (isMainSite) (rateLimitedUntil - now).coerceAtLeast(0L) else 0L,
-                    // postOAuth 与挑战后台静默窗口只拦后台自动请求，前台用户操作直接放行
-                    if (isMainSite && !present) maxOf(
-                        postOAuthQuietRemainingLocked(now),
-                        backgroundChallengeQuietRemainingLocked(now),
-                    ) else 0L,
+                    // 子站授权窗口只让后台自动请求礼让，前台浏览不受影响；挑战后台静默窗口同样只拦后台
+                    oauthQuiet,
+                    if (isMainSite && !present) backgroundChallengeQuietRemainingLocked(now) else 0L,
                 )
                 when {
                     rem > 0L && !earlyManualReady -> if (earlyManualInFlight && present) -1L else rem
@@ -7195,7 +7711,7 @@ class TopicRepository(
                 if (!isMainSite) return 0L
                 // 不超过上限就原地等待（界面显示加载中），到点作为首个请求发出；超过才提示用户稍后重试。
                 if (remaining > FOREGROUND_GATE_MAX_WAIT_MS) {
-                    throw RateLimitException(remaining)
+                    throw foregroundGateLimit(remaining, oauthQuiet)
                 }
                 return minOf(remaining, 500L)
             }
@@ -7238,19 +7754,18 @@ class TopicRepository(
                 expireManualProbeLocked(now)
                 val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(isMainSite, present, now, allowClaimProbe)
                 val earlyManualInFlight = isEarlyManualProbeInFlightLocked(isMainSite)
+                val oauthQuiet = if (isMainSite && !present) postOAuthQuietRemainingLocked(now) else 0L
                 val remaining = maxOf(
                     if (isMainSite) (rateLimitedUntil - now).coerceAtLeast(0L) else 0L,
-                    // postOAuth 与挑战后台静默窗口只拦后台自动请求，前台用户操作直接放行
-                    if (isMainSite && !present) maxOf(
-                        postOAuthQuietRemainingLocked(now),
-                        backgroundChallengeQuietRemainingLocked(now),
-                    ) else 0L,
+                    // 子站授权窗口只让后台自动请求礼让，前台浏览不受影响；挑战后台静默窗口同样只拦后台
+                    oauthQuiet,
+                    if (isMainSite && !present) backgroundChallengeQuietRemainingLocked(now) else 0L,
                 )
                 if (remaining > 0L && !earlyManualReady) {
                     if (!present) throw RateLimitException(remaining)
                     if (isMainSite && earlyManualInFlight) return@synchronized null
                     if (isMainSite && remaining > FOREGROUND_GATE_MAX_WAIT_MS) {
-                        throw RateLimitException(remaining)
+                        throw foregroundGateLimit(remaining, oauthQuiet)
                     }
                     if (isMainSite) return@synchronized null
                 }
@@ -7327,7 +7842,7 @@ class TopicRepository(
             val now = SystemClock.elapsedRealtime()
             expireManualProbeLocked(now)
             now < rateLimitedUntil || rateLimitProbeRequired || now < rateLimitRecoveryUntil ||
-                now < postOAuthQuietUntil || now < backgroundChallengeQuietUntil ||
+                postOAuthQuietRemainingLocked(now) > 0L || now < backgroundChallengeQuietUntil ||
                 subsiteAuthInProgress.get() > 0
         }
 
@@ -7337,6 +7852,17 @@ class TopicRepository(
             expireManualProbeLocked(now)
             now >= maxOf(rateLimitedUntil, serverRateLimitedUntil) && rateLimitProbeRequired &&
                 rateLimitProbeOwner == 0L && !challengeCircuitManualProbeArmed
+        }
+
+        /** 站内图片仅跟随真实主站 429 冷却、恢复期与到期探针等待，不受子站授权静默窗牵连。 */
+        fun mainSiteImageHoldMs(): Long = synchronized(rateLimitLock) {
+            val now = SystemClock.elapsedRealtime()
+            expireManualProbeLocked(now)
+            maxOf(
+                (rateLimitedUntil - now).coerceAtLeast(0L),
+                (rateLimitRecoveryUntil - now).coerceAtLeast(0L),
+                if (rateLimitProbeRequired) PROBE_WAIT_BACKOFF_MS else 0L,
+            )
         }
 
         /** 图片等被动请求只等待业务探针和恢复期结束，不领取探针票据。 */
@@ -7369,7 +7895,7 @@ class TopicRepository(
                     expireManualProbeLocked(now)
                     val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(true, present = true, now, allowClaimProbe = true)
                     val earlyManualInFlight = isEarlyManualProbeInFlightLocked(true)
-                    // 写请求是用户主动操作，不受 postOAuth 静默窗口阻拦
+                    // 子站授权窗口已在上方等待或提示；这里只看服务端冷却
                     val remaining = (rateLimitedUntil - now).coerceAtLeast(0L)
                     if (remaining > 0L && !earlyManualReady) {
                         if (!earlyManualInFlight && remaining > FOREGROUND_GATE_MAX_WAIT_MS) {
@@ -7448,6 +7974,7 @@ class TopicRepository(
 
         private suspend fun <T> acquireGetPacedSlot(
             highPriority: Boolean = true,
+            isSubsite: Boolean = false,
             awaitPreGate: suspend () -> Unit,
             tryClaimOnWindowReady: (now: Long) -> T?,
         ): T {
@@ -7468,6 +7995,7 @@ class TopicRepository(
                         val zoneWait = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
                             present = highPriority,
                             postOAuthActive = postOAuthQuietRemainingMs() > 0L,
+                            isSubsite = isSubsite,
                         )
                         if (!highPriority && zoneWait > 5_000L) {
                             throw RateLimitException(zoneWait)
@@ -7529,6 +8057,7 @@ class TopicRepository(
             sessionGenerationProvider: () -> Long,
         ): GetSlotTicket = acquireGetPacedSlot(
             highPriority = present,
+            isSubsite = !isMainSite,
             awaitPreGate = {
                 awaitGetCooldownOrProbeGate(
                     isMainSite = isMainSite,
@@ -7627,30 +8156,33 @@ class NativeMailRepository(
     private fun socketFactory(port: Int): javax.net.SocketFactory {
         ensureOwner()
         val store = container.sessionStore
+        val forceOverProxy = store.isDohForceOverProxyEnabled()
         val network = container.networkMonitor.detect()
-        val useDoh = store.isDohEnabled() && !network.shouldYieldToSystem(store.isDohForceOverProxyEnabled())
+        val yieldToSystem = network.shouldYieldToSystem(forceOverProxy)
+        val bypassNetwork = container.networkMonitor.activePhysicalNetwork(forceOverProxy)
+        val useDoh = store.isDohEnabled() && !yieldToSystem
         val dns = if (useDoh) {
             org.linuxdo.android.net.AdaptiveDohDns(
                 servers = org.linuxdo.android.net.loadDohServers(store),
-                bootstrapClient = OkHttpClient.Builder()
-                    .proxy(java.net.Proxy.NO_PROXY)
-                    .cookieJar(CookieJar.NO_COOKIES)
-                    .connectTimeout(5, TimeUnit.SECONDS)
-                    .readTimeout(6, TimeUnit.SECONDS)
-                    .callTimeout(8, TimeUnit.SECONDS)
-                    .retryOnConnectionFailure(false)
-                    .build(),
+                bootstrapClient = org.linuxdo.android.net.buildBootstrapClient(bypassNetwork),
                 autoFailover = store.isDohAutoFailoverEnabled(),
+                fallbackDns = bypassNetwork?.let { org.linuxdo.android.net.networkBoundDns(it) } ?: okhttp3.Dns.SYSTEM,
             ).apply { primaryServerId = store.getDohServerUrl() ?: org.linuxdo.android.net.DohPresets.DEFAULT.id }
         } else okhttp3.Dns.SYSTEM
-        val route = if (network.isProxy) "系统代理" else if (useDoh) "DoH解析+邮件TLS" else "系统网络+邮件TLS"
-        val proxy = if (network.isProxy) java.net.ProxySelector.getDefault()
+        val useSystemProxy = yieldToSystem && network.isProxy
+        val route = when {
+            bypassNetwork != null -> "物理网络绕过VPN+邮件TLS"
+            useSystemProxy -> "系统代理"
+            useDoh -> "DoH解析+邮件TLS"
+            else -> "系统网络+邮件TLS"
+        }
+        val proxy = if (useSystemProxy) java.net.ProxySelector.getDefault()
             ?.select(URI("https://$HOST:$port"))?.firstOrNull() ?: throw IOException("系统代理无法提供邮件连接") else null
         NetDiagnostics.log("邮箱连接准备 route=$route server=$HOST port=$port")
         return object : javax.net.SocketFactory() {
             override fun createSocket(): java.net.Socket {
                 ensureOwner()
-                val socket = NativeMailSocket(dns, proxy, port) { sockets.remove(it) }
+                val socket = NativeMailSocket(dns, proxy, bypassNetwork, port) { sockets.remove(it) }
                 sockets.add(socket)
                 if (closed.get()) {
                     socket.close()
@@ -7838,6 +8370,7 @@ class NativeMailRepository(
 private class NativeMailSocket(
     private val dns: okhttp3.Dns,
     private val proxy: java.net.Proxy?,
+    private val bypassNetwork: android.net.Network?,
     private val expectedPort: Int,
     private val onClose: (java.net.Socket) -> Unit,
 ) : java.net.Socket(proxy?.takeIf { it.type() == java.net.Proxy.Type.SOCKS } ?: java.net.Proxy.NO_PROXY) {
@@ -7869,6 +8402,9 @@ private class NativeMailSocket(
             else dns.lookup(NativeMailRepository.HOST)
         val address = addresses.sortedBy { if (it is java.net.Inet4Address) 0 else 1 }.firstOrNull()
             ?: throw java.net.UnknownHostException(NativeMailRepository.HOST)
+        if (proxyAddress == null && bypassNetwork != null) {
+            bypassNetwork.bindSocket(this)
+        }
         // 保留真实 SocketImpl，Android TLS 包装需要从该 Socket 获取底层文件描述符。
         super.connect(java.net.InetSocketAddress(address, proxyAddress?.port ?: target.port), timeout)
         if (proxyAddress != null) {
@@ -8012,5 +8548,605 @@ fun describeNativeMailError(error: Throwable): String {
         error is jakarta.mail.internet.AddressException -> "邮箱地址格式不正确"
         causes.any { it is IOException } -> "邮件服务器连接失败，请刷新或切换网络"
         else -> "邮箱操作失败（${error.javaClass.simpleName}），请重试"
+    }
+}
+
+/**
+ * 纯本地 Markdown 导出转换器（零额外论坛请求）：
+ * 复用详情页内存中已加载的楼层，结构化提取标题、代码块、引用、列表、超链接与真实图片地址。
+ */
+object TopicMarkdownExporter {
+    fun buildTopicMarkdown(
+        topic: TopicDetail,
+        posts: List<Post>,
+        firstPostOnly: Boolean,
+        firstPostRawOverride: String? = null,
+    ): String {
+        val selected = if (firstPostOnly) {
+            posts.filter { it.postNumber == 1 }.ifEmpty { posts.take(1) }
+        } else {
+            posts.sortedBy { it.postNumber }
+        }
+        val slugSegment = topic.slug.trim().takeIf { it.isNotEmpty() } ?: "topic"
+        val sourceUrl = "${Config.BASE_URL}/t/$slugSegment/${topic.id}"
+        return buildString {
+            append("# ").appendLine(topic.title.trim())
+            appendLine()
+            append("> ").appendLine(sourceUrl)
+            appendLine()
+            appendLine("---")
+            appendLine()
+            selected.forEach { post ->
+                val author = post.username.ifBlank { post.name.orEmpty().ifBlank { "匿名" } }
+                append("## #").append(post.postNumber).append(" @").appendLine(author)
+                appendLine()
+                val body = if (post.postNumber == 1 && !firstPostRawOverride.isNullOrBlank()) {
+                    resolveUploadShortUrls(firstPostRawOverride.trim(), post.cooked)
+                } else {
+                    cookedToMarkdown(post.cooked)
+                }
+                appendLine(body.ifBlank { "（无文本内容）" })
+                appendLine()
+                appendLine("---")
+                appendLine()
+            }
+        }.trimEnd() + "\n"
+    }
+
+    private val RAW_PAGE_DIVIDER = Regex("""\r?\n-{20,}\r?\n""")
+    private val RAW_POST_HEADER = Regex("""^([^|\r\n]+)\s*\|\s*([^|\r\n]+)\s*\|\s*#(\d+)\s*$""")
+
+    fun buildTopicMarkdownFromRawPages(
+        topic: TopicDetail,
+        rawPages: List<String>,
+        loadedPostsByNumber: Map<Int, Post>,
+    ): Pair<String, Int> {
+        data class ParsedRawPost(val postNumber: Int, val author: String, val body: String)
+        val parsedByNum = linkedMapOf<Int, ParsedRawPost>()
+        rawPages.forEach { pageText ->
+            if (pageText.isBlank()) return@forEach
+            pageText.split(RAW_PAGE_DIVIDER).forEach { chunk ->
+                val trimmed = chunk.trim()
+                if (trimmed.isEmpty()) return@forEach
+                val firstNewline = trimmed.indexOf('\n')
+                val headerLine = (if (firstNewline >= 0) trimmed.substring(0, firstNewline) else trimmed).trim()
+                val match = RAW_POST_HEADER.matchEntire(headerLine)
+                if (match != null) {
+                    val author = match.groupValues[1].trim().ifBlank { "匿名" }
+                    val postNum = match.groupValues[3].toIntOrNull() ?: return@forEach
+                    val rawBody = if (firstNewline >= 0) trimmed.substring(firstNewline + 1).trim() else ""
+                    val cooked = loadedPostsByNumber[postNum]?.cooked
+                    val resolvedBody = if (!cooked.isNullOrBlank() && rawBody.isNotEmpty()) {
+                        resolveUploadShortUrls(rawBody, cooked)
+                    } else {
+                        rawBody
+                    }
+                    parsedByNum[postNum] = ParsedRawPost(postNum, author, resolvedBody)
+                }
+            }
+        }
+        if (parsedByNum.isEmpty()) {
+            val fallbackPosts = loadedPostsByNumber.values.sortedBy { it.postNumber }
+            return buildTopicMarkdown(topic, fallbackPosts, firstPostOnly = false) to fallbackPosts.size.coerceAtLeast(1)
+        }
+        val ordered = parsedByNum.values.sortedBy { it.postNumber }
+        val slugSegment = topic.slug.trim().takeIf { it.isNotEmpty() } ?: "topic"
+        val sourceUrl = "${Config.BASE_URL}/t/$slugSegment/${topic.id}"
+        val md = buildString {
+            append("# ").appendLine(topic.title.trim())
+            appendLine()
+            append("> ").appendLine(sourceUrl)
+            appendLine()
+            appendLine("---")
+            appendLine()
+            ordered.forEach { post ->
+                append("## #").append(post.postNumber).append(" @").appendLine(post.author)
+                appendLine()
+                appendLine(post.body.ifBlank { "（无文本内容）" })
+                appendLine()
+                appendLine("---")
+                appendLine()
+            }
+        }.trimEnd() + "\n"
+        return md to ordered.size
+    }
+
+    /** 将 Discourse 原始 Markdown 中的 upload:// 短链按 cooked 中已渲染的真实图片链接补全。 */
+    private fun resolveUploadShortUrls(raw: String, cooked: String): String {
+        val renderedImgs = Jsoup.parseBodyFragment(cooked)
+            .select("a.lightbox[href], img")
+            .mapNotNull { el ->
+                val url = when {
+                    el.normalName() == "a" -> el.attr("href")
+                    else -> el.attr("src")
+                }.trim()
+                if (url.isBlank() || url.contains("/images/emoji/") || url.contains("/user_avatar/")) null
+                else resolveAbsoluteUrl(url)
+            }.distinct()
+        if (renderedImgs.isEmpty()) return raw
+        var idx = 0
+        return Regex("""!\[([^\]]*)]\(upload://[^)\s]+(?:\|[^)]*)?\)""").replace(raw) { match ->
+            val resolved = renderedImgs.getOrNull(idx++)
+            if (resolved != null) "![${match.groupValues[1]}]($resolved)" else match.value
+        }
+    }
+
+    fun cookedToMarkdown(cooked: String): String {
+        if (cooked.isBlank()) return ""
+        val doc = Jsoup.parseBodyFragment(cooked)
+        doc.select("script, style, .quote-controls, .meta, .informations, .filename").remove()
+        val out = StringBuilder()
+        fun appendNode(node: org.jsoup.nodes.Node, inPre: Boolean = false) {
+            when (node) {
+                is org.jsoup.nodes.TextNode -> {
+                    val text = if (inPre) node.wholeText else node.text()
+                    out.append(text)
+                }
+                is org.jsoup.nodes.Element -> {
+                    val tag = node.normalName()
+                    when (tag) {
+                        "br" -> out.append('\n')
+                        "hr" -> out.append("\n---\n\n")
+                        "h1", "h2", "h3", "h4", "h5", "h6" -> {
+                            val level = tag.drop(1).toIntOrNull()?.coerceIn(1, 6) ?: 3
+                            out.append("\n").append("#".repeat(level)).append(' ')
+                            node.childNodes().forEach { appendNode(it, inPre) }
+                            out.append("\n\n")
+                        }
+                        "p" -> {
+                            node.childNodes().forEach { appendNode(it, inPre) }
+                            out.append("\n\n")
+                        }
+                        "pre" -> {
+                            val codeEl = node.selectFirst("code")
+                            val lang = codeEl?.classNames()
+                                ?.firstOrNull { it.startsWith("lang-") || it.startsWith("language-") }
+                                ?.removePrefix("language-")
+                                ?.removePrefix("lang-")
+                                ?.takeIf { it != "auto" && it != "plaintext" }
+                                .orEmpty()
+                            val codeText = (codeEl ?: node).wholeText().trimEnd('\n')
+                            out.append("\n```").append(lang).append('\n')
+                                .append(codeText).append("\n```\n\n")
+                        }
+                        "code" -> {
+                            if (node.parent()?.normalName() == "pre") {
+                                out.append(node.wholeText())
+                            } else {
+                                out.append('`').append(node.text()).append('`')
+                            }
+                        }
+                        "strong", "b" -> {
+                            out.append("**")
+                            node.childNodes().forEach { appendNode(it, inPre) }
+                            out.append("**")
+                        }
+                        "em", "i" -> {
+                            out.append('*')
+                            node.childNodes().forEach { appendNode(it, inPre) }
+                            out.append('*')
+                        }
+                        "del", "s" -> {
+                            out.append("~~")
+                            node.childNodes().forEach { appendNode(it, inPre) }
+                            out.append("~~")
+                        }
+                        "blockquote", "aside" -> {
+                            val inner = buildString {
+                                val sub = cookedToMarkdown(node.html())
+                                sub.lines().forEach { line ->
+                                    append("> ").appendLine(line)
+                                }
+                            }.trimEnd()
+                            out.append('\n').append(inner).append("\n\n")
+                        }
+                        "details" -> {
+                            val summary = node.selectFirst("summary")?.text()?.trim().orEmpty()
+                            val clone = node.clone().apply { selectFirst("summary")?.remove() }
+                            if (summary.isNotEmpty()) out.append("\n**").append(summary).append("**\n\n")
+                            out.append(cookedToMarkdown(clone.html())).append("\n\n")
+                        }
+                        "ul" -> {
+                            out.append('\n')
+                            node.children().filter { it.normalName() == "li" }.forEach { li ->
+                                out.append("- ").append(cookedToMarkdown(li.html()).trim().replace("\n", "\n  ")).append('\n')
+                            }
+                            out.append('\n')
+                        }
+                        "ol" -> {
+                            out.append('\n')
+                            node.children().filter { it.normalName() == "li" }.forEachIndexed { idx, li ->
+                                out.append("${idx + 1}. ").append(cookedToMarkdown(li.html()).trim().replace("\n", "\n   ")).append('\n')
+                            }
+                            out.append('\n')
+                        }
+                        "a" -> {
+                            val href = node.attr("href").trim()
+                            val hasImg = node.selectFirst("img") != null
+                            if (node.hasClass("lightbox") && hasImg) {
+                                val img = node.selectFirst("img")
+                                val alt = img?.attr("alt").orEmpty().ifBlank { "image" }
+                                val url = resolveAbsoluteUrl(href.ifBlank { img?.attr("src").orEmpty() })
+                                if (url.isNotEmpty()) out.append("\n![").append(alt).append("](").append(url).append(")\n")
+                            } else {
+                                val label = node.text().trim().ifEmpty { href }
+                                val url = resolveAbsoluteUrl(href)
+                                if (url.isNotEmpty()) out.append('[').append(label).append("](").append(url).append(')')
+                                else out.append(label)
+                            }
+                        }
+                        "img" -> {
+                            if (node.hasClass("emoji") || node.attr("src").contains("/images/emoji/")) {
+                                out.append(node.attr("alt"))
+                            } else if (!node.hasClass("avatar") && !node.hasClass("site-icon") && !node.hasClass("d-icon")) {
+                                val url = resolveAbsoluteUrl(node.attr("src"))
+                                if (url.isNotEmpty()) {
+                                    val alt = node.attr("alt").trim().ifEmpty { "image" }
+                                    out.append("\n![").append(alt).append("](").append(url).append(")\n")
+                                }
+                            }
+                        }
+                        else -> node.childNodes().forEach { appendNode(it, inPre) }
+                    }
+                }
+            }
+        }
+        doc.body().childNodes().forEach { appendNode(it, inPre = false) }
+        return out.toString()
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
+    }
+
+    private fun resolveAbsoluteUrl(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val abs = when {
+            trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("/") -> "${Config.BASE_URL}$trimmed"
+            else -> return ""
+        }
+        return Config.resolveUrlWithCdn(abs)
+    }
+}
+
+data class NotionSyncResult(
+    val pageId: String,
+    val pageUrl: String,
+    val blockCount: Int,
+)
+
+/**
+ * 独立纯净 Notion API 客户端（仅请求 api.notion.com，绝不携带论坛 Cookie，0 次 linux.do 请求）。
+ */
+object NotionSyncClient {
+    private const val BASE_URL = "https://api.notion.com/v1/"
+    private const val NOTION_VERSION = "2022-06-28"
+    private const val BLOCKS_PER_REQUEST = 100
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
+    suspend fun testConnection(token: String, databaseId: String): String = withContext(Dispatchers.IO) {
+        val cleanToken = token.trim()
+        val cleanDbId = SessionStore.extractNotionDatabaseId(databaseId)
+        require(cleanToken.isNotBlank()) { "请填写 Notion Integration Token" }
+        require(cleanDbId.isNotBlank()) { "请填写 Notion Database ID" }
+        val db = requestJson("GET", "databases/$cleanDbId", cleanToken, null)
+        val titleArr = db.optJSONArray("title")
+        val dbTitle = buildString {
+            if (titleArr != null) {
+                for (i in 0 until titleArr.length()) {
+                    append(titleArr.optJSONObject(i)?.optString("plain_text").orEmpty())
+                }
+            }
+        }.trim()
+        dbTitle.ifEmpty { "连接成功（未命名数据库）" }
+    }
+
+    suspend fun syncTopicMarkdown(
+        token: String,
+        databaseId: String,
+        topicId: Long,
+        title: String,
+        topicUrl: String,
+        author: String?,
+        markdown: String,
+    ): NotionSyncResult = withContext(Dispatchers.IO) {
+        val cleanToken = token.trim()
+        val cleanDbId = SessionStore.extractNotionDatabaseId(databaseId)
+        require(cleanToken.isNotBlank()) { "请先配置 Notion Integration Token" }
+        require(cleanDbId.isNotBlank()) { "请先配置 Notion Database ID" }
+
+        val dbMeta = requestJson("GET", "databases/$cleanDbId", cleanToken, null)
+        val schemaProps = dbMeta.optJSONObject("properties") ?: org.json.JSONObject()
+        val properties = buildCompatibleProperties(
+            schemaProps = schemaProps,
+            title = title,
+            topicUrl = topicUrl,
+            topicId = topicId,
+            author = author,
+        )
+        val allBlocks = markdownToNotionBlocks(markdown)
+        val firstBatch = org.json.JSONArray()
+        allBlocks.take(BLOCKS_PER_REQUEST).forEach { firstBatch.put(it) }
+
+        val createBody = org.json.JSONObject()
+            .put("parent", org.json.JSONObject().put("database_id", cleanDbId))
+            .put("properties", properties)
+            .apply {
+                if (firstBatch.length() > 0) put("children", firstBatch)
+            }
+
+        val created = requestJson("POST", "pages", cleanToken, createBody)
+        val pageId = created.optString("id").trim()
+        require(pageId.isNotEmpty()) { "Notion 创建页面返回缺少 id" }
+        val pageUrl = created.optString("url").trim().ifEmpty {
+            "https://www.notion.so/${pageId.replace("-", "")}"
+        }
+
+        val remaining = allBlocks.drop(BLOCKS_PER_REQUEST)
+        remaining.chunked(BLOCKS_PER_REQUEST).forEachIndexed { idx, chunk ->
+            if (idx > 0) delay(350L)
+            val arr = org.json.JSONArray()
+            chunk.forEach { arr.put(it) }
+            val patchBody = org.json.JSONObject().put("children", arr)
+            requestJson("PATCH", "blocks/$pageId/children", cleanToken, patchBody)
+        }
+        NotionSyncResult(pageId = pageId, pageUrl = pageUrl, blockCount = allBlocks.size)
+    }
+
+    private fun buildCompatibleProperties(
+        schemaProps: org.json.JSONObject,
+        title: String,
+        topicUrl: String,
+        topicId: Long,
+        author: String?,
+    ): org.json.JSONObject {
+        val out = org.json.JSONObject()
+        var titlePropName: String? = null
+        val keys = schemaProps.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val prop = schemaProps.optJSONObject(key) ?: continue
+            val type = prop.optString("type")
+            if (type == "title" && titlePropName == null) {
+                titlePropName = key
+            } else when {
+                type == "url" && key.equals("URL", ignoreCase = true) -> {
+                    out.put(key, org.json.JSONObject().put("url", topicUrl))
+                }
+                type == "number" && key.equals("Topic ID", ignoreCase = true) -> {
+                    out.put(key, org.json.JSONObject().put("number", topicId))
+                }
+                type == "rich_text" && key.equals("Author", ignoreCase = true) && !author.isNullOrBlank() -> {
+                    out.put(key, org.json.JSONObject().put("rich_text", richTextArray(author.take(200))))
+                }
+                type == "date" && key.equals("Synced", ignoreCase = true) -> {
+                    val nowIso = java.time.Instant.now().toString()
+                    out.put(key, org.json.JSONObject().put("date", org.json.JSONObject().put("start", nowIso)))
+                }
+            }
+        }
+        val effectiveTitleKey = titlePropName ?: "Name"
+        out.put(effectiveTitleKey, org.json.JSONObject().put("title", richTextArray(title.take(1900).ifBlank { "Untitled" })))
+        return out
+    }
+
+    private fun markdownToNotionBlocks(markdown: String): List<org.json.JSONObject> {
+        val blocks = mutableListOf<org.json.JSONObject>()
+        val lines = markdown.replace("\r\n", "\n").split('\n')
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) {
+                i++
+                continue
+            }
+            if (trimmed.startsWith("```")) {
+                val lang = trimmed.removePrefix("```").trim().lowercase()
+                val buf = mutableListOf<String>()
+                i++
+                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                    buf.add(lines[i])
+                    i++
+                }
+                if (i < lines.size) i++
+                val codeContent = buf.joinToString("\n")
+                val safeLang = mapNotionLanguage(lang)
+                splitTextChunks(codeContent.ifEmpty { " " }, 1800).forEach { chunk ->
+                    blocks += org.json.JSONObject()
+                        .put("object", "block")
+                        .put("type", "code")
+                        .put(
+                            "code",
+                            org.json.JSONObject()
+                                .put("rich_text", richTextArray(chunk))
+                                .put("language", safeLang),
+                        )
+                }
+                continue
+            }
+            if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+                blocks += org.json.JSONObject().put("object", "block").put("type", "divider").put("divider", org.json.JSONObject())
+                i++
+                continue
+            }
+            val imgMatch = Regex("""^!\[[^\]]*]\((https?://[^)\s]+)\)$""").matchEntire(trimmed)
+            if (imgMatch != null) {
+                val url = imgMatch.groupValues[1]
+                if (url.length <= 2000) {
+                    blocks += org.json.JSONObject()
+                        .put("object", "block")
+                        .put("type", "image")
+                        .put(
+                            "image",
+                            org.json.JSONObject()
+                                .put("type", "external")
+                                .put("external", org.json.JSONObject().put("url", url)),
+                        )
+                }
+                i++
+                continue
+            }
+            val headingMatch = Regex("""^(#{1,6})\s+(.+)$""").matchEntire(trimmed)
+            if (headingMatch != null) {
+                val level = headingMatch.groupValues[1].length
+                val type = when (level) {
+                    1 -> "heading_1"
+                    2 -> "heading_2"
+                    else -> "heading_3"
+                }
+                blocks += org.json.JSONObject()
+                    .put("object", "block")
+                    .put("type", type)
+                    .put(type, org.json.JSONObject().put("rich_text", richTextArray(headingMatch.groupValues[2].take(1800))))
+                i++
+                continue
+            }
+            if (trimmed.startsWith("> ")) {
+                val quoteBuf = mutableListOf<String>()
+                while (i < lines.size && lines[i].trim().startsWith(">")) {
+                    quoteBuf += lines[i].trim().removePrefix(">").trimStart()
+                    i++
+                }
+                splitTextChunks(quoteBuf.joinToString("\n").ifEmpty { " " }, 1800).forEach { chunk ->
+                    blocks += org.json.JSONObject()
+                        .put("object", "block")
+                        .put("type", "quote")
+                        .put("quote", org.json.JSONObject().put("rich_text", richTextArray(chunk)))
+                }
+                continue
+            }
+            if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+                splitTextChunks(trimmed.drop(2).trim().ifEmpty { " " }, 1800).forEach { chunk ->
+                    blocks += org.json.JSONObject()
+                        .put("object", "block")
+                        .put("type", "bulleted_list_item")
+                        .put("bulleted_list_item", org.json.JSONObject().put("rich_text", richTextArray(chunk)))
+                }
+                i++
+                continue
+            }
+            val numMatch = Regex("""^\d+\.\s+(.+)$""").matchEntire(trimmed)
+            if (numMatch != null) {
+                splitTextChunks(numMatch.groupValues[1].trim().ifEmpty { " " }, 1800).forEach { chunk ->
+                    blocks += org.json.JSONObject()
+                        .put("object", "block")
+                        .put("type", "numbered_list_item")
+                        .put("numbered_list_item", org.json.JSONObject().put("rich_text", richTextArray(chunk)))
+                }
+                i++
+                continue
+            }
+            val paraBuf = mutableListOf<String>()
+            while (i < lines.size) {
+                val t = lines[i].trim()
+                if (t.isEmpty() || t.startsWith("```") || t.startsWith("#") || t.startsWith(">") ||
+                    t.startsWith("- ") || t.startsWith("* ") || t == "---" ||
+                    Regex("""^!\[[^\]]*]\((https?://[^)\s]+)\)$""").matches(t) ||
+                    Regex("""^\d+\.\s+.+$""").matches(t)
+                ) break
+                paraBuf += t
+                i++
+            }
+            splitTextChunks(paraBuf.joinToString(" ").ifEmpty { trimmed }, 1800).forEach { chunk ->
+                blocks += org.json.JSONObject()
+                    .put("object", "block")
+                    .put("type", "paragraph")
+                    .put("paragraph", org.json.JSONObject().put("rich_text", richTextArray(chunk)))
+            }
+        }
+        return blocks
+    }
+
+    private fun richTextArray(text: String): org.json.JSONArray {
+        val arr = org.json.JSONArray()
+        splitTextChunks(text, 1800).forEach { chunk ->
+            arr.put(
+                org.json.JSONObject()
+                    .put("type", "text")
+                    .put("text", org.json.JSONObject().put("content", chunk)),
+            )
+        }
+        return arr
+    }
+
+    private fun splitTextChunks(text: String, maxLen: Int): List<String> {
+        if (text.length <= maxLen) return listOf(text)
+        val res = mutableListOf<String>()
+        var idx = 0
+        while (idx < text.length) {
+            res += text.substring(idx, minOf(idx + maxLen, text.length))
+            idx += maxLen
+        }
+        return res
+    }
+
+    private fun mapNotionLanguage(lang: String): String = when (lang) {
+        "kotlin", "kt" -> "kotlin"
+        "java" -> "java"
+        "python", "py" -> "python"
+        "javascript", "js" -> "javascript"
+        "typescript", "ts" -> "typescript"
+        "json" -> "json"
+        "bash", "sh", "zsh", "shell" -> "shell"
+        "rust", "rs" -> "rust"
+        "go", "golang" -> "go"
+        "c" -> "c"
+        "cpp", "c++" -> "c++"
+        "csharp", "cs" -> "c#"
+        "sql" -> "sql"
+        "yaml", "yml" -> "yaml"
+        "xml" -> "xml"
+        "html" -> "html"
+        "css" -> "css"
+        "markdown", "md" -> "markdown"
+        "dart" -> "dart"
+        "swift" -> "swift"
+        else -> "plain text"
+    }
+
+    private suspend fun requestJson(
+        method: String,
+        path: String,
+        token: String,
+        body: org.json.JSONObject?,
+    ): org.json.JSONObject {
+        val bodyBytes = body?.toString()?.toRequestBody(JSON_MEDIA)
+        for (attempt in 0 until 3) {
+            val req = Request.Builder()
+                .url("$BASE_URL$path")
+                .header("Authorization", "Bearer $token")
+                .header("Notion-Version", NOTION_VERSION)
+                .method(method, bodyBytes)
+                .build()
+            val resp = client.newCall(req).execute()
+            var retryWaitMs = 0L
+            resp.use { r ->
+                val rawBody = r.body?.string().orEmpty()
+                if (r.code == 429 && attempt < 2) {
+                    val waitSec = r.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 10L) ?: 2L
+                    retryWaitMs = waitSec * 1_000L
+                    return@use
+                }
+                val parsed = runCatching { org.json.JSONObject(rawBody) }.getOrNull() ?: org.json.JSONObject()
+                if (r.code in 200..299) {
+                    return parsed
+                }
+                val msg = parsed.optString("message").takeIf { it.isNotBlank() } ?: "Notion 请求失败 (HTTP ${r.code})"
+                throw IllegalStateException(msg)
+            }
+            if (retryWaitMs > 0L) delay(retryWaitMs)
+        }
+        throw IllegalStateException("Notion 请求频繁限流，请稍后重试")
     }
 }

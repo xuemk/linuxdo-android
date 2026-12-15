@@ -103,10 +103,14 @@ fun LoginScreen(
     onCancelWebAuth: () -> Unit = {},
     onOpenSavedAccounts: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
+    onQrLogin: ((String) -> Unit)? = null,
+    exportDiagnosticsBundle: (suspend () -> java.io.File)? = null,
 ) {
     if (onCancel != null) {
         BackHandler(onBack = onCancel)
     }
+    var showQrImport by rememberSaveable { mutableStateOf(false) }
+    var showDiagnosticsExportDialog by remember { mutableStateOf(false) }
 
     // Tab 选择：0=账号密码，1=验证码
     var tab by rememberSaveable { mutableStateOf(0) }
@@ -195,20 +199,48 @@ fun LoginScreen(
             }
         }
 
-        onOpenSavedAccounts?.let { openSavedAccounts ->
-            Text(
-                text = "已存账号",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = AccentBlue,
+        if (onOpenSavedAccounts != null || exportDiagnosticsBundle != null) {
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .zIndex(1f)
-                    .padding(end = 20.dp, top = 27.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = openSavedAccounts)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-            )
+                    .padding(end = 18.dp, top = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                onOpenSavedAccounts?.let { openSavedAccounts ->
+                    Text(
+                        text = "已存账号",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AccentBlue,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.White.copy(alpha = 0.85f))
+                            .border(1.dp, Color(0xFFE2E7F2), RoundedCornerShape(18.dp))
+                            .clickable(onClick = openSavedAccounts)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+                if (exportDiagnosticsBundle != null) {
+                    Text(
+                        text = "导出日志",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AccentBlue,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.White.copy(alpha = 0.85f))
+                            .border(1.dp, Color(0xFFE2E7F2), RoundedCornerShape(18.dp))
+                            .clickable {
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                                showDiagnosticsExportDialog = true
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
         }
 
         Column(
@@ -532,10 +564,40 @@ fun LoginScreen(
                         onStartWebAuth()
                     },
                 )
+
+                // ── 跨设备扫码 / 口令登录 ──
+                if (onQrLogin != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "从已登录设备扫码 / 口令登录",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AccentBlue,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !state.loading && !state.webAuthLoading) {
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                                showQrImport = true
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
             }
 
             Spacer(Modifier.height(36.dp))
         }
+    }
+
+    if (showQrImport && onQrLogin != null) {
+        QrLoginImportSheet(onPayload = onQrLogin, onDismiss = { showQrImport = false })
+    }
+
+    if (showDiagnosticsExportDialog && exportDiagnosticsBundle != null) {
+        DiagnosticsExportDialog(
+            exportBundle = exportDiagnosticsBundle,
+            onDismiss = { showDiagnosticsExportDialog = false },
+        )
     }
 
     // 忘记密码提示对话框
@@ -571,9 +633,20 @@ fun LoginScreen(
                     TextButton(onClick = onDismissError) { Text("确定") }
                 }
             },
-            dismissButton = if (state.isRiskOrCaptchaBlocked) {
-                { TextButton(onClick = onDismissError) { Text("取消") } }
-            } else null,
+            dismissButton = when {
+                state.isRiskOrCaptchaBlocked -> {
+                    { TextButton(onClick = onDismissError) { Text("取消") } }
+                }
+                exportDiagnosticsBundle != null -> {
+                    {
+                        TextButton(onClick = {
+                            onDismissError()
+                            showDiagnosticsExportDialog = true
+                        }) { Text("导出日志", color = AccentBlue) }
+                    }
+                }
+                else -> null
+            },
         )
     }
 
@@ -620,7 +693,7 @@ fun LoginScreen(
     if (state.webAuthLoading) {
         AlertDialog(
             onDismissRequest = {},
-            title = { Text("网页授权认证") },
+            title = { Text(state.webAuthTitle) },
             text = {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,

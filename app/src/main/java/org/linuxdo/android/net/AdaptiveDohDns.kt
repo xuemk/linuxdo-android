@@ -40,6 +40,7 @@ class AdaptiveDohDns(
     private val servers: List<DohServer>,
     private val bootstrapClient: OkHttpClient,
     private val autoFailover: Boolean = true,
+    private val fallbackDns: Dns = Dns.SYSTEM,
 ) : Dns {
 
     companion object {
@@ -75,9 +76,9 @@ class AdaptiveDohDns(
     var primaryServerId: String = servers.firstOrNull()?.id ?: ""
 
     override fun lookup(hostname: String): List<InetAddress> {
-        // Split DNS：非论坛域名直透系统 DNS
+        // Split DNS：非论坛域名直透系统/绑定物理网络 DNS
         if (!shouldUseDoh(hostname)) {
-            return Dns.SYSTEM.lookup(hostname)
+            return fallbackDns.lookup(hostname)
         }
 
         // 构建本次解析的节点尝试顺序：首选节点优先，其余按声明顺序补位
@@ -109,12 +110,12 @@ class AdaptiveDohDns(
             }
         }
 
-        // 所有 DoH 节点均失败，回退系统 DNS
-        Log.w(TAG, "所有 DoH 节点均失败，$hostname 回退 Dns.SYSTEM")
+        // 所有 DoH 节点均失败，回退系统/绑定网络 DNS
+        Log.w(TAG, "所有 DoH 节点均失败，$hostname 回退基础 DNS")
         return try {
-            Dns.SYSTEM.lookup(hostname)
+            fallbackDns.lookup(hostname)
         } catch (e: UnknownHostException) {
-            throw UnknownHostException("$hostname (所有 DoH 节点不可用且系统 DNS 也失败)").also { it.initCause(e) }
+            throw UnknownHostException("$hostname (所有 DoH 节点不可用且基础 DNS 也失败)").also { it.initCause(e) }
         }
     }
 

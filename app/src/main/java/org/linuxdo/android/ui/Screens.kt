@@ -30,6 +30,7 @@ import androidx.compose.runtime.key
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.window.Dialog
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -53,8 +55,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.pager.HorizontalPager
@@ -66,7 +66,12 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
@@ -74,9 +79,11 @@ import androidx.compose.ui.zIndex
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,6 +106,7 @@ import java.text.DateFormat
 import java.util.Date
 import kotlin.math.min
 import kotlin.math.roundToInt
+import androidx.compose.ui.unit.IntOffset
 import org.linuxdo.android.ui.design.AppFontScale
 import org.linuxdo.android.Config
 import org.linuxdo.android.BuildConfig
@@ -121,6 +129,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -204,6 +214,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.CornerRadius
 import org.linuxdo.android.data.Category
 import org.linuxdo.android.data.FloatingAction
+import org.linuxdo.android.data.LauncherShortcutAction
+import dev.chrisbanes.haze.HazeState
+import org.linuxdo.android.ui.design.LocalFloatingBallIdleAlpha
+import org.linuxdo.android.ui.design.appFloatingGlassEffect
+import org.linuxdo.android.ui.design.appGlassEffect
+import org.linuxdo.android.ui.design.appGlassSource
+import org.linuxdo.android.ui.screen.FloatingActionIcon
 import org.linuxdo.android.data.DraftItem
 import org.linuxdo.android.data.avatarUrlOf
 import org.linuxdo.android.data.AvatarCache
@@ -515,6 +532,9 @@ fun ProfileScreen(
     onOpenLdcStore: () -> Unit = {},
     onOpenLdcMail: () -> Unit = {},
     onOpenAppsPlaza: () -> Unit = {},
+    onOpenPendingPosts: () -> Unit = {},
+    onOpenInviteLinks: () -> Unit = {},
+    onOpenDeviceLogin: () -> Unit = {},
     customNotificationTitle: (@Composable () -> Unit)? = null,
     onOpenUser: (username: String, primaryAvatar: String?, staticAvatar: String?) -> Unit = { _, _, _ -> },
     onComposePrivateMessage: (String) -> Unit = {},
@@ -542,7 +562,10 @@ fun ProfileScreen(
 
     val visibleEntries = state.content.entries
     val nearEnd by remember { derivedStateOf {
-        (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) >= list.layoutInfo.totalItemsCount - 3
+        val info = list.layoutInfo
+        val total = info.totalItemsCount
+        val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+        total > 0 && lastVisible >= 0 && lastVisible >= total - 3
     } }
     LaunchedEffect(active, username) {
         if (active && !notificationOnly && !username.isNullOrBlank()) onRefreshUserBadges?.invoke()
@@ -1057,109 +1080,99 @@ fun ProfileScreen(
                         }
                     }
 
-                    // 4. 5 联微光玻璃球拟态金刚位 (参考图通透悬浮排列)
-                    Row(
+                    // 4. 双行一体联动横滑微光玻璃球金刚区（2×6 矩阵，首屏严格 2×5 完整列，上下同步滑动）
+                    val kingKongScrollState = rememberScrollState()
+                    androidx.compose.foundation.layout.BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // 1: 我的收藏 (金色星芒)
-                        SphereIconButton(
-                            title = "我的收藏",
-                            iconGlyph = "⭐",
-                            glowColor = Color(0xFFFAAD14),
-                            onClick = {
+                        val colWidth = maxWidth / 5f
+                        val columns = listOf(
+                            Triple("我的收藏", "⭐", Color(0xFFFAAD14)) to {
                                 if (!username.isNullOrBlank()) onOpenUserTopics?.invoke(username, "我的收藏", true)
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        // 2: 我的点赞 (珊瑚暖橙赞)
-                        SphereIconButton(
-                            title = "我的点赞",
-                            iconGlyph = "👍",
-                            glowColor = Color(0xFFFF5722),
-                            onClick = {
+                                Unit
+                            } to (
+                                Triple("LDCstore", "🛍️", Color(0xFFFA8C16)) to onOpenLdcStore
+                            ),
+                            Triple("我的点赞", "👍", Color(0xFFFF5722)) to {
                                 if (!username.isNullOrBlank() && onOpenUserActions != null) {
                                     onOpenUserActions(username, "我的点赞", "1")
                                 } else {
                                     section = ProfileSection.Summary
                                 }
-                            },
-                            modifier = Modifier.weight(1f)
+                            } to (
+                                Triple("专属邮箱", "✉️", Color(0xFF13C2C2)) to onOpenLdcMail
+                            ),
+                            Triple("浏览历史", "🕒", Color(0xFF1890FF)) to onOpenHistory to (
+                                Triple("应用广场", "🧩", Color(0xFF722ED1)) to onOpenAppsPlaza
+                            ),
+                            Triple("我的关注", "👥", Color(0xFF2F54EB)) to onOpenFollowing to (
+                                Triple("待审内容", "⏳", Color(0xFFEB2F96)) to onOpenPendingPosts
+                            ),
+                            Triple("草稿箱", "✏️", Color(0xFF52C41A)) to {
+                                onOpenDrafts?.invoke()
+                                Unit
+                            } to (
+                                Triple("邀请链接", "🔗", Color(0xFF2F54EB)) to onOpenInviteLinks
+                            ),
+                            Triple("黑名单", "🚫", Color(0xFFF5222D)) to onOpenBlacklist to (
+                                Triple("快捷登录", "📲", Color(0xFF13A8A8)) to onOpenDeviceLogin
+                            ),
                         )
-                        // 3: 浏览历史 (科技冰蓝钟)
-                        SphereIconButton(
-                            title = "浏览历史",
-                            iconGlyph = "🕒",
-                            glowColor = Color(0xFF1890FF),
-                            onClick = onOpenHistory,
-                            modifier = Modifier.weight(1f)
-                        )
-                        // 4: 我的关注 (天蓝双人群组)
-                        SphereIconButton(
-                            title = "我的关注",
-                            iconGlyph = "👥",
-                            glowColor = Color(0xFF2F54EB),
-                            onClick = onOpenFollowing,
-                            modifier = Modifier.weight(1f)
-                        )
-                        // 5: 草稿箱 (翡翠薄荷铅笔)
-                        SphereIconButton(
-                            title = "草稿箱",
-                            iconGlyph = "✏️",
-                            glowColor = Color(0xFF52C41A),
-                            onClick = { onOpenDrafts?.invoke() },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    // 5. 5 联微光玻璃球常用工具（LDCstore / 专属邮箱 / 应用广场 / 黑名单 / 更多）
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SphereIconButton(
-                            title = "LDCstore",
-                            iconGlyph = "🛍️",
-                            glowColor = Color(0xFFFA8C16),
-                            onClick = onOpenLdcStore,
-                            modifier = Modifier.weight(1f),
-                        )
-                        SphereIconButton(
-                            title = "专属邮箱",
-                            iconGlyph = "✉️",
-                            glowColor = Color(0xFF13C2C2),
-                            onClick = onOpenLdcMail,
-                            modifier = Modifier.weight(1f),
-                        )
-                        SphereIconButton(
-                            title = "应用广场",
-                            iconGlyph = "🧩",
-                            glowColor = Color(0xFF722ED1),
-                            onClick = onOpenAppsPlaza,
-                            modifier = Modifier.weight(1f),
-                        )
-                        SphereIconButton(
-                            title = "黑名单",
-                            iconGlyph = "🚫",
-                            glowColor = Color(0xFFF5222D),
-                            onClick = onOpenBlacklist,
-                            modifier = Modifier.weight(1f),
-                        )
-                        SphereIconButton(
-                            title = "更多",
-                            iconGlyph = "✨",
-                            glowColor = Color(0xFF8C8C8C),
-                            onClick = {
-                                Toast.makeText(context, "敬请期待", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(kingKongScrollState),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                columns.forEach { (topEntry, bottomEntry) ->
+                                    val (topMeta, topAction) = topEntry
+                                    val (bottomMeta, bottomAction) = bottomEntry
+                                    Column(
+                                        modifier = Modifier.width(colWidth),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        SphereIconButton(
+                                            title = topMeta.first,
+                                            iconGlyph = topMeta.second,
+                                            glowColor = topMeta.third,
+                                            onClick = topAction,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        SphereIconButton(
+                                            title = bottomMeta.first,
+                                            iconGlyph = bottomMeta.second,
+                                            glowColor = bottomMeta.third,
+                                            onClick = bottomAction,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            val scrollFraction = if (kingKongScrollState.maxValue > 0) {
+                                (kingKongScrollState.value.toFloat() / kingKongScrollState.maxValue.toFloat()).coerceIn(0f, 1f)
+                            } else 0f
+                            Box(
+                                modifier = Modifier
+                                    .width(32.dp)
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(IosTheme.colors.separator.copy(alpha = 0.25f)),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = 16.dp * scrollFraction)
+                                        .width(16.dp)
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(IosTheme.colors.accent.copy(alpha = 0.75f)),
+                                )
+                            }
+                        }
                     }
 
                     // 6. 徽章展示模块 (玻璃质感大卡片，优先展示已获得，后排未获得，与上方卡片保持统一的 8dp 间距)
@@ -2138,8 +2151,12 @@ fun SettingsScreen(
     onOpenPage: (SettingsPage) -> Unit = {},
     floatingBallEnabled: Boolean = true,
     onFloatingBallEnabled: (Boolean) -> Unit = {},
+    floatingBallIdleAlpha: Float = UNIFIED_FLOATING_PILL_IDLE_ALPHA,
+    onFloatingBallIdleAlphaChange: (Float) -> Unit = {},
     floatingBallActions: List<FloatingAction> = FloatingAction.DEFAULT_ACTIONS,
     onFloatingBallActions: (List<FloatingAction>) -> Unit = {},
+    launcherShortcutActions: List<LauncherShortcutAction> = LauncherShortcutAction.DEFAULT_ACTIONS,
+    onLauncherShortcutActions: (List<LauncherShortcutAction>) -> Unit = {},
     updateState: UpdateUiState = UpdateUiState(),
     onCheckUpdate: () -> Unit = {},
     syncReadProgress: Boolean = true,
@@ -2205,6 +2222,8 @@ fun SettingsScreen(
     onFeedGraphicMode: (Boolean) -> Unit = {},
     feedDisplayMode: String = "no_excerpt",
     onFeedDisplayMode: (String) -> Unit = {},
+    listCoverGuardMode: String = "smart",
+    onListCoverGuardMode: (String) -> Unit = {},
     skinPreset: org.linuxdo.android.ui.design.SkinPreset = org.linuxdo.android.ui.design.SkinPreset.CLASSIC,
     onSkinPreset: (org.linuxdo.android.ui.design.SkinPreset) -> Unit = {},
     isSelfHealing: Boolean = false,
@@ -2213,13 +2232,23 @@ fun SettingsScreen(
     onFontScale: (Float) -> Unit = {},
     showTopicScrollbar: Boolean = true,
     onShowTopicScrollbar: (Boolean) -> Unit = {},
+    splitLayoutEnabled: Boolean = true,
+    onSplitLayoutEnabled: (Boolean) -> Unit = {},
+    glassEffectEnabled: Boolean = true,
+    onGlassEffectEnabled: (Boolean) -> Unit = {},
     seeSignatures: Boolean = false,
     signatureSyncBusy: Boolean = false,
     signatureSyncNotice: String? = null,
     onSyncSeeSignatures: () -> Unit = {},
     onOpenWebSignaturePreferences: () -> Unit = {},
+    exportDiagnosticsBundle: (suspend () -> java.io.File)? = null,
 ) {
     val context = LocalContext.current
+    var showDiagnosticsExportDialog by remember { mutableStateOf(false) }
+    // DoH 节点对话框由按段拆开的 LazyColumn item 共同触发，状态提到页面级。
+    var showAddServerDialog by remember { mutableStateOf(false) }
+    var editingServer by remember { mutableStateOf<DohServer?>(null) }
+    var showResetConfirmDialog by remember { mutableStateOf(false) }
     var showSyncConfirmDialog by remember { mutableStateOf(false) }
     var showLogoutConfirmDialog by remember { mutableStateOf(false) }
     var showAutoRefreshIntervalDialog by remember { mutableStateOf(false) }
@@ -2292,6 +2321,18 @@ fun SettingsScreen(
         }.getOrDefault("0.0 MB")
     }
 
+    // 递归遍历图片/视频缓存可达数百 MB 小文件，必须在 IO 线程算；
+    // 以前在「缓存与自愈」卡片组合时同步计算，首次下滑挂载该 item 会卡住主线程、吞掉手势。
+    var cacheSizeText by remember { mutableStateOf("计算中…") }
+    var wasSelfHealing by remember { mutableStateOf(isSelfHealing) }
+    LaunchedEffect(page, isSelfHealing) {
+        val healFinished = wasSelfHealing && !isSelfHealing
+        wasSelfHealing = isSelfHealing
+        if (page != SettingsPage.Network) return@LaunchedEffect
+        if (cacheSizeText != "计算中…" && !healFinished) return@LaunchedEffect
+        cacheSizeText = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { calcCacheSize() }
+    }
+
     val handleSyncToggle: (Boolean) -> Unit = { targetState ->
         if (targetState) {
             showSyncConfirmDialog = true
@@ -2357,6 +2398,53 @@ fun SettingsScreen(
         }
     }
 
+    // ── 桌面长按菜单专用状态与拖拽重排（与悬浮球同一交互，key 前缀区分） ──
+    val enabledLauncherActions = remember { mutableStateListOf<LauncherShortcutAction>() }
+    var draggedLauncherAction by remember { mutableStateOf<LauncherShortcutAction?>(null) }
+    var launcherDragOrigin by remember { mutableFloatStateOf(0f) }
+    var launcherDragDistance by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(launcherShortcutActions) {
+        if (draggedLauncherAction == null) {
+            enabledLauncherActions.clear()
+            enabledLauncherActions.addAll(launcherShortcutActions)
+        }
+    }
+
+    fun moveDraggedLauncherItem() {
+        val active = draggedLauncherAction ?: return
+        val visible = settingsListState.layoutInfo.visibleItemsInfo
+        val activeKey = "launcher-${active.name}"
+        val activeItem = visible.firstOrNull { it.key == activeKey } ?: return
+        val fromIndex = enabledLauncherActions.indexOf(active)
+        if (fromIndex < 0) return
+        val center = launcherDragOrigin + launcherDragDistance + activeItem.size / 2f
+        fun indexOfKey(key: Any): Int = enabledLauncherActions.indexOfFirst { "launcher-${it.name}" == key }
+        val target = visible.firstOrNull { item ->
+            val targetIndex = indexOfKey(item.key)
+            targetIndex >= 0 && item.key != activeKey &&
+                center in item.offset.toFloat()..(item.offset + item.size).toFloat() &&
+                ((targetIndex > fromIndex && center > item.offset + item.size / 2f) ||
+                    (targetIndex < fromIndex && center < item.offset + item.size / 2f))
+        }
+        val targetIndex = if (target != null) {
+            indexOfKey(target.key)
+        } else {
+            val actionItems = visible.filter { indexOfKey(it.key) >= 0 }
+            val first = actionItems.firstOrNull()
+            val last = actionItems.lastOrNull()
+            when {
+                first != null && center < first.offset && fromIndex > 0 -> 0
+                last != null && center > last.offset + last.size && fromIndex < enabledLauncherActions.lastIndex -> enabledLauncherActions.lastIndex
+                else -> -1
+            }
+        }
+        if (targetIndex in enabledLauncherActions.indices && targetIndex != fromIndex) {
+            enabledLauncherActions.add(targetIndex, enabledLauncherActions.removeAt(fromIndex))
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
     IosLargeTitleScaffold(
         title = page?.title ?: "设置",
         onBack = onBack,
@@ -2392,6 +2480,14 @@ fun SettingsScreen(
                     value = if (floatingBallEnabled) "已开启" else "已关闭",
                     onClick = { onOpenPage(SettingsPage.FloatingBall) },
                 ) { SettingFloatingBallIcon(tint = Color(0xFFAB47BC)) }
+                IosDivider()
+                SettingsEntryRow(
+                    title = SettingsPage.LauncherShortcuts.title,
+                    badgeColor = Color(0xFFE6F0FF),
+                    value = if (launcherShortcutActions.isEmpty()) "已关闭"
+                        else "${launcherShortcutActions.size.coerceAtMost(LauncherShortcutAction.LAUNCHER_VISIBLE_LIMIT)} 项生效",
+                    onClick = { onOpenPage(SettingsPage.LauncherShortcuts) },
+                ) { SettingLauncherGridIcon(tint = Color(0xFF2F6FED)) }
             }
         }
 
@@ -2425,64 +2521,39 @@ fun SettingsScreen(
             )
         }
 
+        if (page == SettingsPage.Appearance) item("group-glass") {
+            val glassSupported = org.linuxdo.android.ui.design.AppGlass.supported
+            SectionTitle("显示效果")
+            IosGroupCard {
+                IosRow(onClick = { onGlassEffectEnabled(!glassEffectEnabled) }) {
+                    SettingIconBadge(bgColor = Color(0xFFE8F1FF)) {
+                        SettingGlassIcon(tint = Color(0xFF3478F6))
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("毛玻璃效果", style = IosTheme.type.body.copy(fontSize = 14.5.sp))
+                        if (!glassSupported) {
+                            Text(
+                                "当前系统不支持实时模糊，已自动使用实色",
+                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
+                                color = IosTheme.colors.secondaryLabel,
+                                modifier = Modifier.padding(top = 3.dp),
+                            )
+                        }
+                    }
+                    IosSwitch(checked = glassEffectEnabled, onCheckedChange = onGlassEffectEnabled)
+                }
+            }
+        }
+
         // ── 2. 阅读与浏览 ──
         if (page == SettingsPage.Reading) item("font-size") {
             SectionTitle("字体大小")
             IosGroupCard {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "字体大小 · ${(fontScale * 100).roundToInt()}%",
-                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            onClick = { onFontScale(AppFontScale.DEFAULT) },
-                            enabled = fontScale != AppFontScale.DEFAULT,
-                        ) {
-                            Text("恢复默认", style = IosTheme.type.footnote, maxLines = 1)
-                        }
-                    }
-                    Text(
-                        "调整应用内的文字大小，默认 100%。",
-                        style = IosTheme.type.footnote,
-                        color = IosTheme.colors.secondaryLabel,
-                    )
-                    Slider(
-                        value = fontScale,
-                        onValueChange = onFontScale,
-                        valueRange = AppFontScale.MIN..AppFontScale.MAX,
-                        steps = AppFontScale.STEPS,
-                        colors = SliderDefaults.colors(
-                            thumbColor = IosTheme.colors.accent,
-                            activeTrackColor = IosTheme.colors.accent,
-                            inactiveTrackColor = IosTheme.colors.separator,
-                        ),
-                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "字体大小" },
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(
-                            "较小 · ${(AppFontScale.MIN * 100).roundToInt()}%",
-                            style = IosTheme.type.caption,
-                            color = IosTheme.colors.secondaryLabel,
-                        )
-                        Text(
-                            "较大 · ${(AppFontScale.MAX * 100).roundToInt()}%",
-                            style = IosTheme.type.caption,
-                            color = IosTheme.colors.secondaryLabel,
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Column(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                            .background(IosTheme.colors.groupedBackground).padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text("字号预览", style = IosTheme.type.headline)
-                        Text("在 LINUX DO 分享见闻，阅读话题与回复。", style = IosTheme.type.body)
-                        Text("设置立即生效，并在下次打开时保留。", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
-                    }
-                }
+                FontScaleSettingCard(
+                    fontScale = fontScale,
+                    onFontScale = onFontScale,
+                )
             }
         }
         if (page == SettingsPage.Reading) item("group-reading") {
@@ -2508,20 +2579,7 @@ fun SettingsScreen(
                             SettingPictureIcon(tint = if (IosTheme.colors.isDark) Color.White else Color(0xFF181818))
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column {
-                            Text("信息流展现样式", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Medium)
-                            val desc = when (feedDisplayMode) {
-                                "small_image" -> "小图模式：紧凑排版，仅显示标题与右侧小图，不获取正文"
-                                "text_only" -> "无图模式：极简纯文排版，仅显示标题，无封面图更省流"
-                                else -> "大图模式：卡片展示标题与大封面图，不获取正文"
-                            }
-                            Text(
-                                text = desc,
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
+                        Text("信息流展现样式", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Medium)
                     }
 
                     Spacer(Modifier.height(10.dp))
@@ -2576,21 +2634,84 @@ fun SettingsScreen(
 
                 IosDivider()
 
+                // 2.0.5 列表配图防剧透与折叠保护
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text(
+                        "列表配图防剧透与折叠保护",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Medium,
+                    )
+                    val guardDesc = when (listCoverGuardMode) {
+                        "blur_all" -> "默认模糊遮罩，点击后预览"
+                        "off" -> "直接显示原图"
+                        else -> "自动隐藏折叠图、模糊剧透图"
+                    }
+                    Text(
+                        text = guardDesc,
+                        style = IosTheme.type.footnote.copy(fontSize = 12.sp),
+                        color = IosTheme.colors.secondaryLabel,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (IosTheme.colors.isDark) Color(0xFF2C2D30) else Color(0xFFF0F2F5))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            "smart" to "智能防护",
+                            "blur_all" to "全部磨玻璃",
+                            "off" to "关闭",
+                        ).forEach { (key, label) ->
+                            val selected = listCoverGuardMode == key
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (selected) {
+                                            if (IosTheme.colors.isDark) Color(0xFFFFFFFF) else Color(0xFF181818)
+                                        } else Color.Transparent,
+                                    )
+                                    .clickable { onListCoverGuardMode(key) }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                    color = if (selected) {
+                                        if (IosTheme.colors.isDark) Color(0xFF181818) else Color.White
+                                    } else IosTheme.colors.label,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                IosDivider()
+
                 // 2.1 树形查看话题
                 IosRow(onClick = { onTreeView(!treeView) }) {
                     SettingIconBadge(bgColor = Color(0xFFE8F3FF)) {
                         SettingTreeIcon(tint = Color(0xFF007AFF))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("树形查看话题", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "按回复树状排列，关闭后恢复顺序楼层",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "树形查看话题",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     IosSwitch(checked = treeView, onCheckedChange = onTreeView)
                 }
 
@@ -2602,62 +2723,43 @@ fun SettingsScreen(
                         SettingUnreadDotIcon(tint = Color(0xFF007AFF))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("显示话题未读蓝点", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "列表未读话题阅读后自动淡出",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "显示话题未读蓝点",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     IosSwitch(checked = showTopicUnreadDot, onCheckedChange = onShowTopicUnreadDot)
                 }
 
                 if (showTopicUnreadDot) {
                     IosDivider(startIndent = 48.dp)
-                    // 子选项 1：显示在图像右上角 (与评论选项1「显示在头像上」对齐)
                     IosRow(
                         modifier = Modifier.padding(start = 24.dp),
                         onClick = { onTopicUnreadDotPosition(TopicUnreadDotPosition.Avatar) },
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "显示在图像右上角",
-                                style = IosTheme.type.body.copy(fontSize = 14.sp),
-                                fontWeight = if (topicUnreadDotPosition == TopicUnreadDotPosition.Avatar) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            Text(
-                                "在作者头像右上角显示角标，与评论风格对齐",
-                                style = IosTheme.type.footnote.copy(fontSize = 11.5.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
+                        Text(
+                            "显示在头像右上角",
+                            style = IosTheme.type.body.copy(fontSize = 14.sp),
+                            fontWeight = if (topicUnreadDotPosition == TopicUnreadDotPosition.Avatar) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         if (topicUnreadDotPosition == TopicUnreadDotPosition.Avatar) {
                             Text("✓", color = IosTheme.colors.accent, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
                     }
 
                     IosDivider(startIndent = 48.dp)
-                    // 子选项 2：显示在话题最开始左侧 (老版本蓝点显示方式)
                     IosRow(
                         modifier = Modifier.padding(start = 24.dp),
                         onClick = { onTopicUnreadDotPosition(TopicUnreadDotPosition.TitleLeft) },
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "显示在话题最开始左侧",
-                                style = IosTheme.type.body.copy(fontSize = 14.sp),
-                                fontWeight = if (topicUnreadDotPosition == TopicUnreadDotPosition.TitleLeft) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            Text(
-                                "老版本显示方式，在话题标题最左侧显示未读蓝点",
-                                style = IosTheme.type.footnote.copy(fontSize = 11.5.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
+                        Text(
+                            "显示在标题左侧",
+                            style = IosTheme.type.body.copy(fontSize = 14.sp),
+                            fontWeight = if (topicUnreadDotPosition == TopicUnreadDotPosition.TitleLeft) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         if (topicUnreadDotPosition == TopicUnreadDotPosition.TitleLeft) {
                             Text("✓", color = IosTheme.colors.accent, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
@@ -2672,62 +2774,43 @@ fun SettingsScreen(
                         SettingUnreadDotIcon(tint = Color(0xFF007AFF))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("显示评论未读蓝点", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "未读评论阅读后自动淡出",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "显示评论未读蓝点",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     IosSwitch(checked = showUnreadDot, onCheckedChange = onShowUnreadDot)
                 }
 
                 if (showUnreadDot) {
                     IosDivider(startIndent = 48.dp)
-                    // 子选项 1：显示在图像上 (默认选项；与2互斥)
                     IosRow(
                         modifier = Modifier.padding(start = 24.dp),
                         onClick = { onUnreadDotPosition(UnreadDotPosition.Avatar) },
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "显示在头像上",
-                                style = IosTheme.type.body.copy(fontSize = 14.sp),
-                                fontWeight = if (unreadDotPosition == UnreadDotPosition.Avatar) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            Text(
-                                "在用户头像右上角显示角标，与列表风格一致",
-                                style = IosTheme.type.footnote.copy(fontSize = 11.5.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
+                        Text(
+                            "显示在头像上",
+                            style = IosTheme.type.body.copy(fontSize = 14.sp),
+                            fontWeight = if (unreadDotPosition == UnreadDotPosition.Avatar) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         if (unreadDotPosition == UnreadDotPosition.Avatar) {
                             Text("✓", color = IosTheme.colors.accent, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
                     }
 
                     IosDivider(startIndent = 48.dp)
-                    // 子选项 2：显示在楼层右边 (现有显示模式；打开后1自动关闭)
                     IosRow(
                         modifier = Modifier.padding(start = 24.dp),
                         onClick = { onUnreadDotPosition(UnreadDotPosition.FloorRight) },
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "显示在楼层右边",
-                                style = IosTheme.type.body.copy(fontSize = 14.sp),
-                                fontWeight = if (unreadDotPosition == UnreadDotPosition.FloorRight) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            Text(
-                                "在评论楼层号右侧显示未读小蓝点",
-                                style = IosTheme.type.footnote.copy(fontSize = 11.5.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
+                        Text(
+                            "显示在楼层右边",
+                            style = IosTheme.type.body.copy(fontSize = 14.sp),
+                            fontWeight = if (unreadDotPosition == UnreadDotPosition.FloorRight) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         if (unreadDotPosition == UnreadDotPosition.FloorRight) {
                             Text("✓", color = IosTheme.colors.accent, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
@@ -2744,12 +2827,6 @@ fun SettingsScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f).padding(end = 8.dp)) {
                         Text("显示用户签名（小尾巴）", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "与网页端「启用签名」设置保持一致，支持动画 SVG / GIF",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
                         if (!signatureSyncNotice.isNullOrBlank()) {
                             Text(
                                 signatureSyncNotice,
@@ -2778,15 +2855,12 @@ fun SettingsScreen(
                         SettingClockIcon(tint = Color(0xFF6C5CE7))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("同步楼层与阅读时长", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "在后台实时记录阅读位置与社区足迹",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "同步楼层与阅读时长",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     IosSwitch(checked = syncReadProgress, onCheckedChange = handleSyncToggle)
                 }
 
@@ -2798,15 +2872,12 @@ fun SettingsScreen(
                         SettingBroomIcon(tint = Color(0xFF34C759))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("自动感知新话题", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "停留在列表时静默探测并提示新话题",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "自动感知新话题",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     Text(
                         "${autoRefreshInterval.label} ›",
                         style = IosTheme.type.subheadline.copy(fontSize = 13.sp),
@@ -2816,21 +2887,18 @@ fun SettingsScreen(
 
                 IosDivider()
 
-                // 2.35 ?????????
+                // 2.35 读取剪贴板话题链接
                 IosRow(onClick = { onAutoReadClipboard(!autoReadClipboard) }) {
                     SettingIconBadge(bgColor = Color(0xFFFFF3E0)) {
                         SettingClipboardIcon(tint = Color(0xFFFF9800))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("读取剪贴板话题链接", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "切回应用时检测剪贴板中的 linux.do 链接并提示直达",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "读取剪贴板话题链接",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     IosSwitch(checked = autoReadClipboard, onCheckedChange = onAutoReadClipboard)
                 }
 
@@ -2840,6 +2908,28 @@ fun SettingsScreen(
                         Text(readingStatus, style = IosTheme.type.footnote, modifier = Modifier.weight(1f))
                         if (canRetryReading) Text("继续", color = IosTheme.colors.accent)
                     }
+                }
+            }
+        }
+
+        if (page == SettingsPage.Reading) item("group-split-layout") {
+            SectionTitle("平板与折叠屏")
+            IosGroupCard {
+                IosRow(onClick = { onSplitLayoutEnabled(!splitLayoutEnabled) }) {
+                    SettingIconBadge(bgColor = Color(0xFFE6F0FF)) {
+                        SettingSplitPaneIcon(tint = Color(0xFF2F6FED))
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("大屏左右分栏", style = IosTheme.type.body.copy(fontSize = 14.5.sp))
+                        Text(
+                            "窗口宽度 ≥ ${org.linuxdo.android.ui.nav.SPLIT_LAYOUT_MIN_WIDTH_DP}dp 时启用",
+                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
+                            color = IosTheme.colors.secondaryLabel,
+                            modifier = Modifier.padding(top = 3.dp),
+                        )
+                    }
+                    IosSwitch(checked = splitLayoutEnabled, onCheckedChange = onSplitLayoutEnabled)
                 }
             }
         }
@@ -2857,20 +2947,28 @@ fun SettingsScreen(
                             SettingFloatingBallIcon(tint = Color(0xFFAB47BC))
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("开启辅助悬浮球", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                            Text(
-                                "单功能直接点击直达，多功能伞型展开；可拖动吸附贴边并记录坐标",
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 3.dp),
-                            )
-                        }
+                        Text(
+                            "开启辅助悬浮球",
+                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                            fontWeight = FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         IosSwitch(
                             checked = floatingBallEnabled,
                             onCheckedChange = onFloatingBallEnabled,
                         )
                     }
+                }
+            }
+
+            item("floating-ball-opacity") {
+                Spacer(Modifier.height(12.dp))
+                IosGroupCard {
+                    FloatingBallOpacitySection(
+                        alpha = floatingBallIdleAlpha,
+                        onAlphaChange = onFloatingBallIdleAlphaChange,
+                        singleAction = enabledFloatingActions.singleOrNull().takeIf { floatingBallEnabled && enabledFloatingActions.size == 1 },
+                    )
                 }
             }
 
@@ -2891,7 +2989,7 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.weight(1f))
                         Text(
-                            "长按 ☰ 拖动可自定义排序",
+                            "长按 ☰ 排序",
                             style = IosTheme.type.caption.copy(fontSize = 12.sp),
                             color = IosTheme.colors.secondaryLabel,
                         )
@@ -2912,7 +3010,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(4.dp))
                 }
 
-                // 2. 已启用功能各项 (参照 CategoryListScreen 分类卡片拖拽方式: 独立动画条目 + graphicsLayer 平滑位移 + 相交交换)
+                // 2. 已启用功能各项
                 itemsIndexed(
                     items = enabledFloatingActions,
                     key = { _, action -> "enabled-${action.name}" }
@@ -2964,14 +3062,13 @@ fun SettingsScreen(
                                     }
                                 )
                             }
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // 红色减号按钮 ⊖
                             Box(
                                 modifier = Modifier
                                     .size(24.dp)
@@ -2995,27 +3092,16 @@ fun SettingsScreen(
                             }
 
                             Spacer(Modifier.width(12.dp))
-
-                            // 功能专属矢量图标徽章
                             FloatingActionSettingBadge(action = action)
-
                             Spacer(Modifier.width(12.dp))
 
-                            // 标题与副标题
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    action.title,
-                                    style = IosTheme.type.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
-                                    color = IosTheme.colors.label,
-                                )
-                                Text(
-                                    action.description,
-                                    style = IosTheme.type.caption.copy(fontSize = 12.sp),
-                                    color = IosTheme.colors.secondaryLabel,
-                                )
-                            }
+                            Text(
+                                action.title,
+                                style = IosTheme.type.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
+                                color = IosTheme.colors.label,
+                                modifier = Modifier.weight(1f),
+                            )
 
-                            // 拖拽手柄 ☰ (三条杠)
                             Box(
                                 modifier = Modifier.size(width = 34.dp, height = 36.dp),
                                 contentAlignment = Alignment.Center,
@@ -3037,14 +3123,14 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "未启用功能 (点击 ⊕ 添加)",
+                            "未启用功能",
                             style = IosTheme.type.headline.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold),
                             color = IosTheme.colors.label,
                         )
                         Spacer(Modifier.weight(1f))
                         if (isFull) {
                             Text(
-                                "已达到上限 $maxFloatingActions/$maxFloatingActions",
+                                "已达上限 $maxFloatingActions/$maxFloatingActions",
                                 style = IosTheme.type.caption.copy(fontSize = 12.sp),
                                 color = IosTheme.colors.secondaryLabel,
                             )
@@ -3082,7 +3168,6 @@ fun SettingsScreen(
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                // 绿色加号按钮 ⊕ (达到上限置灰)
                                 Box(
                                     modifier = Modifier
                                         .size(24.dp)
@@ -3111,29 +3196,231 @@ fun SettingsScreen(
                                 }
 
                                 Spacer(Modifier.width(12.dp))
-
-                                // 功能专属矢量图标徽章
                                 FloatingActionSettingBadge(action = action)
-
                                 Spacer(Modifier.width(12.dp))
 
-                                // 标题与副标题
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        action.title,
-                                        style = IosTheme.type.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
-                                        color = IosTheme.colors.label,
-                                    )
-                                    Text(
-                                        action.description,
-                                        style = IosTheme.type.caption.copy(fontSize = 12.sp),
-                                        color = IosTheme.colors.secondaryLabel,
-                                    )
-                                }
+                                Text(
+                                    action.title,
+                                    style = IosTheme.type.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
+                                    color = IosTheme.colors.label,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }
                 }
+            }
+        }
+
+        if (page == SettingsPage.LauncherShortcuts) {
+            item("launcher-enabled-header") {
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "已启用 (${enabledLauncherActions.size}) · 前 ${LauncherShortcutAction.LAUNCHER_VISIBLE_LIMIT} 项生效",
+                        style = IosTheme.type.headline.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                        color = IosTheme.colors.label,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "长按 ☰ 排序",
+                        style = IosTheme.type.caption.copy(fontSize = 12.sp),
+                        color = IosTheme.colors.secondaryLabel,
+                    )
+                    if (enabledLauncherActions.toList() != LauncherShortcutAction.DEFAULT_ACTIONS) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "恢复默认",
+                            style = IosTheme.type.caption.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                            color = IosTheme.colors.accent,
+                            modifier = Modifier.clickable {
+                                enabledLauncherActions.clear()
+                                enabledLauncherActions.addAll(LauncherShortcutAction.DEFAULT_ACTIONS)
+                                onLauncherShortcutActions(LauncherShortcutAction.DEFAULT_ACTIONS)
+                            },
+                        )
+                    }
+                }
+                if (enabledLauncherActions.isEmpty()) {
+                    Text(
+                        "未启用快捷入口",
+                        style = IosTheme.type.footnote,
+                        color = IosTheme.colors.secondaryLabel,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+
+            itemsIndexed(
+                items = enabledLauncherActions,
+                key = { _, action -> "launcher-${action.name}" },
+            ) { index, action ->
+                val dragging = draggedLauncherAction == action
+                val shownOnLauncher = index < LauncherShortcutAction.LAUNCHER_VISIBLE_LIMIT
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = IosMetrics.screenPadding, vertical = 2.5.dp)
+                        .animateItem(placementSpec = if (dragging) null else tween(180))
+                        .zIndex(if (dragging) 2f else 0f)
+                        .graphicsLayer {
+                            val currentOffset = settingsListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "launcher-${action.name}" }?.offset
+                            translationY = if (dragging && currentOffset != null) launcherDragOrigin + launcherDragDistance - currentOffset else 0f
+                            scaleX = if (dragging) 1.025f else 1f
+                            scaleY = if (dragging) 1.025f else 1f
+                            shadowElevation = if (dragging) 10.dp.toPx() else 0f
+                        }
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (dragging) IosTheme.colors.card.copy(alpha = 0.96f) else IosTheme.colors.card)
+                        .pointerInput(action.name) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = {
+                                    val item = settingsListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "launcher-${action.name}" }
+                                    if (item != null) {
+                                        launcherDragOrigin = item.offset.toFloat()
+                                        launcherDragDistance = 0f
+                                        draggedLauncherAction = action
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                },
+                                onDrag = { change, amount ->
+                                    if (draggedLauncherAction == action) {
+                                        change.consume()
+                                        launcherDragDistance += amount.y
+                                        moveDraggedLauncherItem()
+                                    }
+                                },
+                                onDragEnd = {
+                                    if (draggedLauncherAction != null) {
+                                        draggedLauncherAction = null
+                                        onLauncherShortcutActions(enabledLauncherActions.toList())
+                                    }
+                                },
+                                onDragCancel = {
+                                    draggedLauncherAction = null
+                                    enabledLauncherActions.clear()
+                                    enabledLauncherActions.addAll(launcherShortcutActions)
+                                },
+                            )
+                        }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFE53935))
+                                .clickable {
+                                    enabledLauncherActions.remove(action)
+                                    onLauncherShortcutActions(enabledLauncherActions.toList())
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 10.dp, height = 2.5.dp)
+                                    .background(Color.White, RoundedCornerShape(1.dp)),
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        LauncherShortcutSettingBadge(action)
+                        Spacer(Modifier.width(12.dp))
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                action.title,
+                                style = IosTheme.type.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
+                                color = IosTheme.colors.label,
+                            )
+                            if (!shownOnLauncher) {
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "超出上限",
+                                    style = IosTheme.type.caption.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                                    color = IosTheme.colors.secondaryLabel,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(IosTheme.colors.fieldBackground)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier.size(width = 34.dp, height = 36.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            DragHandleIcon(tint = if (dragging) IosTheme.colors.accent else IosTheme.colors.tertiaryLabel)
+                        }
+                    }
+                }
+            }
+
+            item("launcher-disabled-header") {
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    "可选入口",
+                    style = IosTheme.type.headline.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                    color = IosTheme.colors.label,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+
+            item("launcher-disabled-card") {
+                val disabledActions = LauncherShortcutAction.entries.filter { it !in enabledLauncherActions }
+                if (disabledActions.isEmpty()) {
+                    Text(
+                        "全部入口均已启用",
+                        style = IosTheme.type.footnote,
+                        color = IosTheme.colors.secondaryLabel,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    )
+                } else {
+                    IosGroupCard {
+                        disabledActions.forEachIndexed { index, action ->
+                            if (index > 0) IosDivider(startIndent = 58.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        enabledLauncherActions.add(action)
+                                        onLauncherShortcutActions(enabledLauncherActions.toList())
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF4CAF50).copy(alpha = 0.12f))
+                                        .border(width = 1.2.dp, color = Color(0xFF4CAF50).copy(alpha = 0.6f), shape = CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(Modifier.size(width = 10.dp, height = 2.dp).background(Color(0xFF43A047), RoundedCornerShape(1.dp)))
+                                    Box(Modifier.size(width = 2.dp, height = 10.dp).background(Color(0xFF43A047), RoundedCornerShape(1.dp)))
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                LauncherShortcutSettingBadge(action)
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    action.title,
+                                    style = IosTheme.type.body.copy(fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
+                                    color = IosTheme.colors.label,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
             }
         }
 
@@ -3154,15 +3441,12 @@ fun SettingsScreen(
                         SettingInfoIcon(tint = Color(0xFFFF2D55))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("允许后台通知", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                        Text(
-                            "亮屏实时推送，息屏智能切换系统低功耗唤醒",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "允许后台通知",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     IosSwitch(
                         checked = backgroundNotification,
                         onCheckedChange = { next ->
@@ -3186,15 +3470,13 @@ fun SettingsScreen(
                                 SettingInfoIcon(tint = Color(0xFFD32F2F))
                             }
                             Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("系统通知权限未开启", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal, color = Color(0xFFD32F2F))
-                                Text(
-                                    "手机系统屏蔽了此应用通知，点击前往开启通知总开关与横幅提醒",
-                                    style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                    color = IosTheme.colors.secondaryLabel,
-                                    modifier = Modifier.padding(top = 3.dp),
-                                )
-                            }
+                            Text(
+                                "系统通知权限未开启",
+                                style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                                fontWeight = FontWeight.Normal,
+                                color = Color(0xFFD32F2F),
+                                modifier = Modifier.weight(1f),
+                            )
                             Text("去开启 ›", style = IosTheme.type.subheadline.copy(fontSize = 13.sp), color = Color(0xFFD32F2F))
                         }
                     } else {
@@ -3203,15 +3485,12 @@ fun SettingsScreen(
                                 SettingTreeIcon(tint = Color(0xFF4CAF50))
                             }
                             Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("系统通知与横幅设置", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                                Text(
-                                    "管理顶部横幅浮窗、锁屏显示与铃声震动，也可关闭常驻静音图标",
-                                    style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                    color = IosTheme.colors.secondaryLabel,
-                                    modifier = Modifier.padding(top = 3.dp),
-                                )
-                            }
+                            Text(
+                                "系统通知与横幅设置",
+                                style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                                fontWeight = FontWeight.Normal,
+                                modifier = Modifier.weight(1f),
+                            )
                             Text("已开启 ›", style = IosTheme.type.subheadline.copy(fontSize = 13.sp), color = IosTheme.colors.secondaryLabel)
                         }
                     }
@@ -3224,15 +3503,12 @@ fun SettingsScreen(
                             SettingTreeIcon(tint = Color(0xFF3F51B5))
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("通知推送范围", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                            Text(
-                                notificationScope.description,
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 3.dp),
-                            )
-                        }
+                        Text(
+                            "通知推送范围",
+                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                            fontWeight = FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         Text(
                             "${notificationScope.label} ›",
                             style = IosTheme.type.subheadline,
@@ -3255,47 +3531,19 @@ fun SettingsScreen(
                             SettingInfoIcon(tint = Color(0xFF03A9F4))
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("测试通知推送 (全场景实测)", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                            Text(
-                                "验证息屏浅睡、Doze 闹钟硬件唤醒、亮屏抢跑、单帖正文拉取与桌面角标增减",
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 3.dp),
-                            )
-                        }
+                        Text(
+                            "测试通知推送",
+                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                            fontWeight = FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         Text("实测实验室 ›", style = IosTheme.type.subheadline.copy(fontSize = 13.sp), color = IosTheme.colors.accent)
                     }
                 }
             }
 
             if (backgroundNotification) {
-                // ── 3.1 专门的休眠状态推送保活整体区块（带左上角小标识） ──
-                Row(
-                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "休眠推送保活",
-                        style = IosTheme.type.footnote,
-                        color = IosTheme.colors.secondaryLabel,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color(0xFFFF9500).copy(alpha = 0.14f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = "休眠状态推送建议开启",
-                            style = IosTheme.type.caption.copy(fontSize = 11.sp),
-                            color = Color(0xFFFF9500),
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
+                SectionTitle("休眠推送保活")
 
                 IosGroupCard {
                     // 1. 电池优化直达配置
@@ -3307,13 +3555,15 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("电池优化 (设为不允许)", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                            Text(
-                                if (isBatteryOptimizedIgnored) "已加入电池优化白名单，息屏不被系统睡眠冻结" else "设为“不允许 / 无限制”，防止息屏被系统休眠挂起",
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 3.dp),
-                            )
+                            Text("电池优化", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
+                            if (!isBatteryOptimizedIgnored) {
+                                Text(
+                                    "设为无限制，防止息屏断连",
+                                    style = IosTheme.type.footnote.copy(fontSize = 12.sp),
+                                    color = IosTheme.colors.secondaryLabel,
+                                    modifier = Modifier.padding(top = 3.dp),
+                                )
+                            }
                         }
                         if (isBatteryOptimizedIgnored) {
                             Text("已允许 ✓", style = IosTheme.type.subheadline.copy(fontSize = 13.sp), color = Color(0xFF34C759), fontWeight = FontWeight.Medium)
@@ -3333,15 +3583,12 @@ fun SettingsScreen(
                             SettingRocketIcon(tint = Color(0xFF9C27B0))
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("应用启动管理 (后台自启)", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                            Text(
-                                "设为手动管理：允许自启动与后台活动，防止灭屏被杀",
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 3.dp),
-                            )
-                        }
+                        Text(
+                            "后台自启动",
+                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                            fontWeight = FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         Text("去配置 ›", style = IosTheme.type.subheadline.copy(fontSize = 13.sp), color = IosTheme.colors.accent)
                     }
 
@@ -3356,65 +3603,64 @@ fun SettingsScreen(
                             SettingClockIcon(tint = Color(0xFF00ACC1))
                         }
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("休眠保持网络连接", style = IosTheme.type.body.copy(fontSize = 14.5.sp), fontWeight = FontWeight.Normal)
-                            Text(
-                                "在系统电池高级设置中开启“休眠时始终保持网络连接”，避免断网",
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 3.dp),
-                            )
-                        }
+                        Text(
+                            "休眠保持网络连接",
+                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                            fontWeight = FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
                         Text("去检查 ›", style = IosTheme.type.subheadline.copy(fontSize = 13.sp), color = IosTheme.colors.secondaryLabel)
                     }
                 }
-
-                Text(
-                    text = "💡 提示：若仅需亮屏使用时接收通知，上述三项可保持系统默认以最大化省电；若需手机息屏深睡下稳定接收，建议全部配置并在多任务后台锁定本应用。",
-                    style = IosTheme.type.footnote,
-                    color = IosTheme.colors.secondaryLabel,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-                )
             }
         }
 
         // ── 4.5 DoH 安全直连 ──
-        if (page == SettingsPage.Network) item("group-doh") {
-            var showAddServerDialog by remember { mutableStateOf(false) }
-            var editingServer by remember { mutableStateOf<DohServer?>(null) }
-            var showResetConfirmDialog by remember { mutableStateOf(false) }
-
-            val netSecurityState = remember(context) {
-                runCatching { org.linuxdo.android.net.NetworkStateMonitor(context).detect() }
-                    .getOrDefault(org.linuxdo.android.net.NetworkSecurityState())
+        if (page == SettingsPage.Network) item("doh-status") {
+            val appContainer = remember(context) {
+                (context.applicationContext as? org.linuxdo.android.App)?.container
             }
-            val keepingDohOverVpn = netSecurityState.isVpn && !netSecurityState.isProxy && dohForceOverProxy
+            val netSecurityState by if (appContainer != null) {
+                appContainer.networkMonitor.state.collectAsStateWithLifecycle()
+            } else {
+                remember { mutableStateOf(org.linuxdo.android.net.NetworkSecurityState()) }
+            }
+            val keepingDohOverVpn = netSecurityState.shouldBypassVpnWithPhysicalNetwork(dohForceOverProxy)
+            val splitTunnelMeshDirect = netSecurityState.isSplitTunnelIntranetVpn
+            val blockedVpnKeepingDoh = netSecurityState.isBlockedVpnKeepingDoh(dohForceOverProxy)
+            val directActiveOverVpn = keepingDohOverVpn || splitTunnelMeshDirect
 
             SectionTitle("DoH 安全直连")
-            IosGroupCard {
+            IosGroupCardSegment(if (dohEnabled) CardSegment.Top else CardSegment.Single) {
                 // VPN / 系统代理开启提示
                 if (netSecurityState.shouldPauseDoh) {
                     IosRow(onClick = {}) {
-                        SettingIconBadge(bgColor = if (keepingDohOverVpn) Color(0xFFE8F5E9) else Color(0xFFFFF3E0)) {
-                            SettingInfoIcon(tint = if (keepingDohOverVpn) Color(0xFF4CAF50) else Color(0xFFFF9500))
+                        SettingIconBadge(bgColor = if (directActiveOverVpn) Color(0xFFE8F5E9) else Color(0xFFFFF3E0)) {
+                            SettingInfoIcon(tint = if (directActiveOverVpn) Color(0xFF4CAF50) else Color(0xFFFF9500))
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
                                 when {
-                                    netSecurityState.isProxy -> "已检测到系统 HTTP 代理 (已让渡代理)"
-                                    keepingDohOverVpn -> "已检测到 VPN (已强制保持 DoH)"
+                                    keepingDohOverVpn -> "已检测到 VPN (已启用直连绕过代理)"
+                                    splitTunnelMeshDirect -> "已检测到分流/DNS 类 VPN (公网已直连)"
+                                    blockedVpnKeepingDoh -> "已检测到不可绕过 VPN (隧道内保持 DoH)"
+                                    netSecurityState.isSystemHttpProxyOnly -> "已检测到系统 HTTP 代理 (已走代理)"
+                                    netSecurityState.vpnBypassBlocked -> "已检测到 VPN (当前 VPN 禁止绕过)"
                                     else -> "已检测到 VPN / 系统代理"
                                 },
                                 style = IosTheme.type.body.copy(fontSize = 14.5.sp),
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (keepingDohOverVpn) Color(0xFF4CAF50) else Color(0xFFFF9500),
+                                color = if (directActiveOverVpn) Color(0xFF4CAF50) else Color(0xFFFF9500),
                             )
                             Text(
                                 when {
-                                    netSecurityState.isProxy -> "系统 HTTP 代理下 Gecko 验证与业务请求统一走系统代理，避免双出口引发风控"
-                                    keepingDohOverVpn -> "已保持原生 DoH + ECH 隧道，可防止代理分流规则设为直连时的明文 SNI 阻断"
-                                    else -> "若 VPN 分流规则将 L 站设为了直连，可能导致打不开；可开启下方「代理环境保持 DoH」（系统 HTTP 代理下不生效）"
+                                    keepingDohOverVpn -> "已绑定物理网络保持 DoH + ECH 直连"
+                                    splitTunnelMeshDirect -> "未接管公网路由，已保持物理网络 DoH 直连"
+                                    blockedVpnKeepingDoh -> "未开放 allowBypass，已在隧道内保持 DoH；需彻底直连请在代理白名单排除本应用"
+                                    netSecurityState.isSystemHttpProxyOnly -> "验证与请求统一走系统代理"
+                                    netSecurityState.vpnBypassBlocked -> "未开放 allowBypass，可在代理白名单排除本应用或开启下方开关"
+                                    else -> "开启下方开关后可绕过 VPN 走物理网络直连"
                                 },
                                 style = IosTheme.type.footnote.copy(fontSize = 12.sp),
                                 color = IosTheme.colors.secondaryLabel,
@@ -3431,540 +3677,401 @@ fun SettingsScreen(
                         SettingDohIcon(tint = Color(0xFF34C759))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "DNS over HTTPS",
-                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            if (dohEnabled) "已开启 · 智能双轨调度 (Anycast直连/DoH解析+ECH)" else "关闭 · 强制本地直连 (Anycast) + 内置ECH",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "DNS over HTTPS",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
                     IosSwitch(checked = dohEnabled, onCheckedChange = onDohEnabled)
                 }
+            }
+        }
 
-                if (dohEnabled) {
-                    IosDivider()
+        if (page == SettingsPage.Network && dohEnabled) item("doh-switches") {
+            IosGroupCardSegment(CardSegment.Middle) {
+                IosDivider()
 
-                    // 自动故障切换
-                    IosRow(onClick = {}) {
+                // 自动故障切换
+                IosRow(onClick = {}) {
+                    Text(
+                        "自动故障切换",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    IosSwitch(checked = dohAutoFailover, onCheckedChange = onDohAutoFailover)
+                }
+
+                IosDivider()
+
+                // 智能定时测速切优
+                IosRow(onClick = {}) {
+                    Text(
+                        "智能定时测速切优",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    IosSwitch(checked = dohAutoOptimize, onCheckedChange = onDohAutoOptimize)
+                }
+
+                IosDivider()
+
+                // 代理环境保持 DoH
+                IosRow(onClick = {}) {
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            "自动故障切换",
+                            "代理环境保持 DoH",
                             style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            modifier = Modifier.weight(1f),
                         )
-                        IosSwitch(checked = dohAutoFailover, onCheckedChange = onDohAutoFailover)
+                        Text(
+                            "开启 VPN 时绑定物理网络直连",
+                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
+                            color = IosTheme.colors.secondaryLabel,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
                     }
+                    IosSwitch(checked = dohForceOverProxy, onCheckedChange = onDohForceOverProxy)
+                }
+            }
+        }
 
-                    IosDivider()
+        if (page == SettingsPage.Network && dohEnabled) item("doh-smart-route") {
+            IosGroupCardSegment(CardSegment.Middle) {
+                IosDivider()
 
-                    // 智能定时测速切优
-                    IosRow(onClick = {}) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "智能定时测速切优",
-                                style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            )
-                            Text(
-                                "每 10 分钟自动监测各节点延迟，智能切换至最快健康节点",
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
-                        IosSwitch(checked = dohAutoOptimize, onCheckedChange = onDohAutoOptimize)
-                    }
-
-                    IosDivider()
-
-                    // 代理环境保持 DoH
-                    IosRow(onClick = {}) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "代理环境保持 DoH",
-                                style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            )
-                            Text(
-                                "仅对 VPN 生效：分流规则直连 L 站时保持 DoH，防止明文 SNI 阻断；系统 HTTP 代理下始终走代理，保持验证与业务同一出口",
-                                style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
-                        IosSwitch(checked = dohForceOverProxy, onCheckedChange = onDohForceOverProxy)
-                    }
-
-                    IosDivider()
-
-                    // 智能双轨调度状态卡片
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        "智能双轨调度",
-                                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = IosTheme.colors.label,
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    val isDirect = smartRouteMode == org.linuxdo.android.net.NetworkRouteMode.DIRECT
-                                    val badgeBg = if (isDirect) Color(0xFFE8F5E9) else Color(0xFFE3F2FD)
-                                    val badgeTextColor = if (isDirect) Color(0xFF2E7D32) else Color(0xFF1565C0)
-                                    Box(
-                                        modifier = Modifier
-                                            .background(badgeBg, RoundedCornerShape(4.dp))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = smartRouteMode.shortLabel,
-                                            style = IosTheme.type.footnote.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
-                                            color = badgeTextColor,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    "真实 TLS+ECH 握手延迟智能仲裁，防频繁切换风控",
-                                    style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                                    color = IosTheme.colors.secondaryLabel,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .clickable(enabled = !isSmartEvaluating, onClick = onEvaluateSmartRoute)
-                                    .padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (isSmartEvaluating) {
-                                    IosActivityIndicator(diameter = 14.dp)
-                                    Spacer(Modifier.width(6.dp))
-                                }
-                                Text(
-                                    if (isSmartEvaluating) "探测中..." else "测速评估",
-                                    style = IosTheme.type.footnote.copy(fontSize = 13.sp),
-                                    color = if (isSmartEvaluating) IosTheme.colors.secondaryLabel else IosTheme.colors.accent,
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(8.dp))
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceAround,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    "本地直连 (Anycast)",
-                                    style = IosTheme.type.footnote.copy(fontSize = 11.sp),
-                                    color = IosTheme.colors.secondaryLabel,
-                                )
-                                Text(
-                                    text = if (smartDirectLatency != null) "${smartDirectLatency} ms" else if (isSmartEvaluating) "测速中..." else "--",
-                                    style = IosTheme.type.body.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                                    color = if (smartDirectLatency != null && smartDirectLatency < 100) Color(0xFF2E7D32) else IosTheme.colors.label,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .width(1.dp)
-                                    .height(24.dp)
-                                    .background(IosTheme.colors.separator)
-                            )
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    "DoH 动态解析",
-                                    style = IosTheme.type.footnote.copy(fontSize = 11.sp),
-                                    color = IosTheme.colors.secondaryLabel,
-                                )
-                                Text(
-                                    text = if (smartDohLatency != null) "${smartDohLatency} ms" else if (isSmartEvaluating) "测速中..." else "--",
-                                    style = IosTheme.type.body.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                                    color = if (smartDohLatency != null && smartDohLatency < 150) Color(0xFF1565C0) else IosTheme.colors.label,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
-                        }
-
-                        if (smartRouteSummary.isNotBlank()) {
-                            Text(
-                                text = "仲裁状态：$smartRouteSummary",
-                                style = IosTheme.type.footnote.copy(fontSize = 11.5.sp),
-                                color = IosTheme.colors.secondaryLabel,
-                                modifier = Modifier.padding(top = 6.dp, start = 2.dp),
-                            )
-                        }
-                    }
-
-                    IosDivider()
-
-                    // 节点列表标题与一键测速栏
+                // 智能双轨调度状态卡片
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            "节点列表",
-                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            fontWeight = FontWeight.SemiBold,
-                            color = IosTheme.colors.label,
-                        )
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "智能双轨调度",
+                                style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                                fontWeight = FontWeight.SemiBold,
+                                color = IosTheme.colors.label,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            val isDirect = smartRouteMode == org.linuxdo.android.net.NetworkRouteMode.DIRECT
+                            val badgeBg = if (isDirect) Color(0xFFE8F5E9) else Color(0xFFE3F2FD)
+                            val badgeTextColor = if (isDirect) Color(0xFF2E7D32) else Color(0xFF1565C0)
+                            Box(
+                                modifier = Modifier
+                                    .background(badgeBg, RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = smartRouteMode.shortLabel,
+                                    style = IosTheme.type.footnote.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                    color = badgeTextColor,
+                                )
+                            }
+                        }
                         Row(
                             modifier = Modifier
-                                .clickable(onClick = onTestAllDohServers)
+                                .clickable(enabled = !isSmartEvaluating, onClick = onEvaluateSmartRoute)
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (isTestingAllDoh) {
+                            if (isSmartEvaluating) {
                                 IosActivityIndicator(diameter = 14.dp)
                                 Spacer(Modifier.width(6.dp))
                             }
                             Text(
-                                "⚡ 一键测速所有节点",
-                                style = IosTheme.type.subheadline.copy(fontSize = 13.sp),
-                                color = IosTheme.colors.accent,
-                                fontWeight = FontWeight.Medium,
+                                if (isSmartEvaluating) "探测中..." else "测速评估",
+                                style = IosTheme.type.footnote.copy(fontSize = 13.sp),
+                                color = if (isSmartEvaluating) IosTheme.colors.secondaryLabel else IosTheme.colors.accent,
                             )
                         }
                     }
 
-                    IosDivider()
+                    Spacer(Modifier.height(8.dp))
 
-                    // 节点列表
-                    dohServers.forEachIndexed { idx, server ->
-                        if (idx > 0) IosDivider(startIndent = 42.dp)
-                        val latencyMs = dohLatencies[server.id]
-                        val isSelected = server.id == selectedDohServerUrl.trimEnd('/')
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = { onDohServerSelected(server) })
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            // 选中对勾或空白占位
-                            Box(
-                                modifier = Modifier.width(26.dp),
-                                contentAlignment = Alignment.CenterStart,
-                            ) {
-                                if (isSelected) {
-                                    Text(
-                                        "✓",
-                                        style = IosTheme.type.body,
-                                        color = Color(0xFF34C759),
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 16.sp,
-                                    )
-                                }
-                            }
-
-                            // 节点名称与 URL
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 8.dp),
-                            ) {
-                                Text(
-                                    server.name,
-                                    style = IosTheme.type.body.copy(fontSize = 13.5.sp),
-                                    fontWeight = FontWeight.Medium,
-                                    color = IosTheme.colors.label,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    server.url,
-                                    style = IosTheme.type.caption.copy(fontSize = 11.5.sp),
-                                    color = IosTheme.colors.secondaryLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
-
-                            // 右侧：延迟胶囊 + 编辑按钮 + 删除按钮
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                // 延迟胶囊
-                                if (latencyMs != null) {
-                                    val (bgColor, textColor, text) = when {
-                                        latencyMs < 0L -> Triple(IosTheme.colors.pressedHighlight, IosTheme.colors.secondaryLabel, "超时")
-                                        latencyMs < 100L -> Triple(Color(0x3330D158), Color(0xFF30D158), "${latencyMs}ms")
-                                        else -> Triple(IosTheme.colors.pressedHighlight, IosTheme.colors.label, "${latencyMs}ms")
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .background(bgColor, RoundedCornerShape(6.dp))
-                                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text,
-                                            style = IosTheme.type.caption,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = textColor,
-                                        )
-                                    }
-                                } else if (isTestingAllDoh || dohLatencies.containsKey(server.id)) {
-                                    IosActivityIndicator(diameter = 14.dp)
-                                }
-
-                                // 编辑按钮（小齿轮）
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .background(IosTheme.colors.pressedHighlight, RoundedCornerShape(8.dp))
-                                        .clickable { editingServer = server },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    DohGearIcon(tint = IosTheme.colors.accent)
-                                }
-
-                                // 删除按钮（小垃圾桶）
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .background(IosTheme.colors.pressedHighlight, RoundedCornerShape(8.dp))
-                                        .clickable { onDeleteDohServer(server) },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    DohTrashIcon(tint = IosTheme.colors.destructive)
-                                }
-                            }
-                        }
-                    }
-
-                    IosDivider()
-
-                    // 添加自定义节点与恢复默认
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceAround,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                "本地直连 (Anycast)",
+                                style = IosTheme.type.footnote.copy(fontSize = 11.sp),
+                                color = IosTheme.colors.secondaryLabel,
+                            )
+                            Text(
+                                text = if (smartDirectLatency != null) "${smartDirectLatency} ms" else if (isSmartEvaluating) "测速中..." else "--",
+                                style = IosTheme.type.body.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                                color = if (smartDirectLatency != null && smartDirectLatency < 100) Color(0xFF2E7D32) else IosTheme.colors.label,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(24.dp)
+                                .background(IosTheme.colors.separator)
+                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                "DoH 动态解析",
+                                style = IosTheme.type.footnote.copy(fontSize = 11.sp),
+                                color = IosTheme.colors.secondaryLabel,
+                            )
+                            Text(
+                                text = if (smartDohLatency != null) "${smartDohLatency} ms" else if (isSmartEvaluating) "测速中..." else "--",
+                                style = IosTheme.type.body.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                                color = if (smartDohLatency != null && smartDohLatency < 150) Color(0xFF1565C0) else IosTheme.colors.label,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                    }
+
+                    if (smartRouteSummary.isNotBlank()) {
                         Text(
-                            "+ 添加自定义节点",
-                            style = IosTheme.type.subheadline,
+                            text = smartRouteSummary,
+                            style = IosTheme.type.footnote.copy(fontSize = 11.5.sp),
+                            color = IosTheme.colors.secondaryLabel,
+                            modifier = Modifier.padding(top = 6.dp, start = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (page == SettingsPage.Network && dohEnabled) item("doh-node-header") {
+            IosGroupCardSegment(CardSegment.Middle) {
+                IosDivider()
+
+                // 节点列表标题与一键测速栏
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "节点列表",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        color = IosTheme.colors.label,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .clickable(onClick = onTestAllDohServers)
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (isTestingAllDoh) {
+                            IosActivityIndicator(diameter = 14.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            "⚡ 一键测速所有节点",
+                            style = IosTheme.type.subheadline.copy(fontSize = 13.sp),
                             color = IosTheme.colors.accent,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.clickable { showAddServerDialog = true },
-                        )
-                        Text(
-                            "恢复默认预设",
-                            style = IosTheme.type.footnote,
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.clickable { showResetConfirmDialog = true },
                         )
                     }
                 }
+                IosDivider()
             }
+        }
 
-            // 添加自定义节点对话框
-            if (showAddServerDialog) {
-                var newServerUrl by remember { mutableStateOf("") }
-                var newServerName by remember { mutableStateOf("") }
-                Dialog(onDismissRequest = { showAddServerDialog = false }) {
-                    Column(
+        if (page == SettingsPage.Network && dohEnabled) {
+            // 自定义节点允许改成与其他节点同 URL，key 带上下标避免 LazyColumn 重复 key 崩溃。
+            itemsIndexed(dohServers, key = { index, server -> "doh-node-$index-${server.id}" }) { idx, server ->
+                IosGroupCardSegment(CardSegment.Middle) {
+                    if (idx > 0) IosDivider(startIndent = 42.dp)
+                    val latencyMs = dohLatencies[server.id]
+                    val isSelected = server.id == selectedDohServerUrl.trimEnd('/')
+
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(IosTheme.colors.card, RoundedCornerShape(16.dp))
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                            .clickable(onClick = { onDohServerSelected(server) })
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("添加自定义 DoH 节点", style = IosTheme.type.headline, fontWeight = FontWeight.SemiBold)
-                        Text("服务器 URL（必须以 https:// 开头）", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
-                        BasicTextField(
-                            value = newServerUrl,
-                            onValueChange = { newServerUrl = it },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            singleLine = true,
-                            textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            cursorBrush = SolidColor(IosTheme.colors.label),
-                        )
-                        Text("节点名称（可选）", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
-                        BasicTextField(
-                            value = newServerName,
-                            onValueChange = { newServerName = it },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            singleLine = true,
-                            textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
-                            cursorBrush = SolidColor(IosTheme.colors.label),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                            androidx.compose.material3.TextButton(
-                                onClick = { showAddServerDialog = false },
-                                modifier = Modifier.weight(1f),
-                            ) { Text("取消", color = IosTheme.colors.secondaryLabel) }
-                            androidx.compose.material3.Button(
-                                onClick = {
-                                    val url = newServerUrl.trim()
-                                    if (url.startsWith("https://")) {
-                                        onAddCustomDohServer(url, newServerName.trim().ifBlank { url })
-                                        showAddServerDialog = false
-                                    } else {
-                                        Toast.makeText(context, "URL 必须以 https:// 开头", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) { Text("添加") }
-                        }
-                    }
-                }
-            }
-
-            // 编辑节点对话框
-            editingServer?.let { server ->
-                var editUrl by remember(server.id) { mutableStateOf(server.url) }
-                var editName by remember(server.id) { mutableStateOf(server.name) }
-                Dialog(onDismissRequest = { editingServer = null }) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(IosTheme.colors.card, RoundedCornerShape(16.dp))
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text("编辑 DoH 节点", style = IosTheme.type.headline, fontWeight = FontWeight.SemiBold)
-                        Text("服务器 URL（必须以 https:// 开头）", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
-                        BasicTextField(
-                            value = editUrl,
-                            onValueChange = { editUrl = it },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            singleLine = true,
-                            textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            cursorBrush = SolidColor(IosTheme.colors.label),
-                        )
-                        Text("节点名称", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
-                        BasicTextField(
-                            value = editName,
-                            onValueChange = { editName = it },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            singleLine = true,
-                            textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
-                            cursorBrush = SolidColor(IosTheme.colors.label),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                            androidx.compose.material3.TextButton(
-                                onClick = { editingServer = null },
-                                modifier = Modifier.weight(1f),
-                            ) { Text("取消", color = IosTheme.colors.secondaryLabel) }
-                            androidx.compose.material3.Button(
-                                onClick = {
-                                    val url = editUrl.trim()
-                                    if (url.startsWith("https://")) {
-                                        onUpdateDohServer(server, url, editName.trim().ifBlank { url })
-                                        editingServer = null
-                                    } else {
-                                        Toast.makeText(context, "URL 必须以 https:// 开头", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) { Text("保存") }
-                        }
-                    }
-                }
-            }
-
-            // 恢复默认预设确认对话框
-            if (showResetConfirmDialog) {
-                androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { showResetConfirmDialog = false },
-                    title = { Text("恢复默认预设") },
-                    text = { Text("确定要将 DoH 节点列表恢复为官方默认预设（始皇DoH、L站专属、自建备灾）吗？此操作将清除自定义节点与修改。") },
-                    confirmButton = {
-                        androidx.compose.material3.TextButton(
-                            onClick = {
-                                onResetDohServers()
-                                showResetConfirmDialog = false
+                        // 选中对勾或空白占位
+                        Box(
+                            modifier = Modifier.width(26.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (isSelected) {
+                                Text(
+                                    "✓",
+                                    style = IosTheme.type.body,
+                                    color = Color(0xFF34C759),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                )
                             }
-                        ) {
-                            Text("恢复默认", color = IosTheme.colors.accent)
                         }
-                    },
-                    dismissButton = {
-                        androidx.compose.material3.TextButton(
-                            onClick = { showResetConfirmDialog = false }
+
+                        // 节点名称与 URL
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
                         ) {
-                            Text("取消")
+                            Text(
+                                server.name,
+                                style = IosTheme.type.body.copy(fontSize = 13.5.sp),
+                                fontWeight = FontWeight.Medium,
+                                color = IosTheme.colors.label,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                server.url,
+                                style = IosTheme.type.caption.copy(fontSize = 11.5.sp),
+                                color = IosTheme.colors.secondaryLabel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
                         }
-                    },
-                )
+
+                        // 右侧：延迟胶囊 + 编辑按钮 + 删除按钮
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            // 延迟胶囊
+                            if (latencyMs != null) {
+                                val (bgColor, textColor, text) = when {
+                                    latencyMs < 0L -> Triple(IosTheme.colors.pressedHighlight, IosTheme.colors.secondaryLabel, "超时")
+                                    latencyMs < 100L -> Triple(Color(0x3330D158), Color(0xFF30D158), "${latencyMs}ms")
+                                    else -> Triple(IosTheme.colors.pressedHighlight, IosTheme.colors.label, "${latencyMs}ms")
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .background(bgColor, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text,
+                                        style = IosTheme.type.caption,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = textColor,
+                                    )
+                                }
+                            } else if (isTestingAllDoh || dohLatencies.containsKey(server.id)) {
+                                IosActivityIndicator(diameter = 14.dp)
+                            }
+
+                            // 编辑按钮（小齿轮）
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .background(IosTheme.colors.pressedHighlight, RoundedCornerShape(8.dp))
+                                    .clickable { editingServer = server },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                DohGearIcon(tint = IosTheme.colors.accent)
+                            }
+
+                            // 删除按钮（小垃圾桶）
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .background(IosTheme.colors.pressedHighlight, RoundedCornerShape(8.dp))
+                                    .clickable { onDeleteDohServer(server) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                DohTrashIcon(tint = IosTheme.colors.destructive)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (page == SettingsPage.Network && dohEnabled) item("doh-node-actions") {
+            IosGroupCardSegment(CardSegment.Bottom) {
+                IosDivider()
+
+                // 添加自定义节点与恢复默认
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "+ 添加自定义节点",
+                        style = IosTheme.type.subheadline,
+                        color = IosTheme.colors.accent,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.clickable { showAddServerDialog = true },
+                    )
+                    Text(
+                        "恢复默认预设",
+                        style = IosTheme.type.footnote,
+                        color = IosTheme.colors.secondaryLabel,
+                        modifier = Modifier.clickable { showResetConfirmDialog = true },
+                    )
+                }
             }
         }
 
         // ── 4. 网络与缓存 ──
         if (page == SettingsPage.Network) item("group-network") {
-            // 遍历缓存目录有 I/O 开销，放在卡片内计算，避免每个设置子页都扫一遍。
-            var cacheSizeText by remember { mutableStateOf(calcCacheSize()) }
+            val cacheScope = androidx.compose.runtime.rememberCoroutineScope()
+            val cacheContainer = remember(context) {
+                (context.applicationContext as? org.linuxdo.android.App)?.container
+            }
+            var clearingCache by remember { mutableStateOf(false) }
             SectionTitle("缓存与自愈")
             IosGroupCard {
                 // 3.1 清理本地缓存
                 IosRow(onClick = {
-                    runCatching {
-                        listOfNotNull(context.cacheDir, context.codeCacheDir, context.externalCacheDir).forEach { dir ->
-                            dir.deleteRecursively()
+                    if (clearingCache) return@IosRow
+                    clearingCache = true
+                    org.linuxdo.android.ui.screen.stopActiveInlineMedia()
+                    cacheScope.launch {
+                        val updatedSize = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            if (cacheContainer != null) {
+                                cacheContainer.clearLocalCaches()
+                            } else {
+                                runCatching {
+                                    listOfNotNull(context.cacheDir, context.codeCacheDir, context.externalCacheDir).forEach { dir ->
+                                        dir.deleteRecursively()
+                                    }
+                                }
+                            }
+                            calcCacheSize()
                         }
+                        cacheSizeText = updatedSize
+                        clearingCache = false
+                        Toast.makeText(context, "已清理图片、视频与网络临时缓存，账号与已读状态不受影响", Toast.LENGTH_SHORT).show()
                     }
-                    cacheSizeText = calcCacheSize()
-                    Toast.makeText(context, "已清理图片与网络临时缓存，账号与已读状态不受影响", Toast.LENGTH_SHORT).show()
                 }) {
                     SettingIconBadge(bgColor = Color(0xFFFFF4E5)) {
                         SettingBroomIcon(tint = Color(0xFFFF9500))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "清理本地缓存",
-                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            fontWeight = FontWeight.Normal,
-                        )
-                        Text(
-                            "仅清理图片与网络临时资源，不影响账号和已读状态",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "清理本地缓存",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     Text(
                         "$cacheSizeText ›",
                         style = IosTheme.type.subheadline.copy(fontSize = 13.sp),
@@ -3974,28 +4081,19 @@ fun SettingsScreen(
                 IosDivider()
                 // 3.2 一键修复网络与会话
                 IosRow(onClick = {
-                    if (!isSelfHealing) {
-                        onSelfHealNetwork()
-                        cacheSizeText = calcCacheSize()
-                    }
+                    // 缓存大小在自愈结束（isSelfHealing 回落）后由页面级 LaunchedEffect 异步刷新。
+                    if (!isSelfHealing) onSelfHealNetwork()
                 }) {
                     SettingIconBadge(bgColor = Color(0xFFE8F5E9)) {
                         SettingSyncIcon(tint = Color(0xFF34C759))
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "一键修复网络与会话",
-                            style = IosTheme.type.body.copy(fontSize = 14.5.sp),
-                            fontWeight = FontWeight.Normal,
-                        )
-                        Text(
-                            "清理过期盾凭据、重置连接池并对齐会话，不影响登录与已读状态",
-                            style = IosTheme.type.footnote.copy(fontSize = 12.sp),
-                            color = IosTheme.colors.secondaryLabel,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
+                    Text(
+                        "一键修复网络与会话",
+                        style = IosTheme.type.body.copy(fontSize = 14.5.sp),
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                     if (isSelfHealing) {
                         IosActivityIndicator(diameter = 16.dp)
                     } else {
@@ -4103,6 +4201,18 @@ fun SettingsScreen(
             }
         }
 
+        // ── 3.5 诊断日志一级入口：不依赖开发者选项，普通用户出问题可直接导出 ──
+        if (page == null && exportDiagnosticsBundle != null) item("entries-diagnostics-export") {
+            Spacer(Modifier.height(20.dp))
+            IosGroupCard {
+                SettingsEntryRow(
+                    title = "导出诊断日志",
+                    badgeColor = Color(0xFFE8F8F5),
+                    onClick = { showDiagnosticsExportDialog = true },
+                ) { SettingExportLogIcon(tint = Color(0xFF00A884)) }
+            }
+        }
+
         // ── 4. 底部独立退出账号卡片 ──
         if (page == null) item("logout-card") {
             Spacer(Modifier.height(18.dp))
@@ -4135,6 +4245,159 @@ fun SettingsScreen(
         }
     }
 
+    // 添加自定义节点对话框
+    if (showAddServerDialog) {
+        var newServerUrl by remember { mutableStateOf("") }
+        var newServerName by remember { mutableStateOf("") }
+        Dialog(onDismissRequest = { showAddServerDialog = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(IosTheme.colors.card, RoundedCornerShape(16.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("添加自定义 DoH 节点", style = IosTheme.type.headline, fontWeight = FontWeight.SemiBold)
+                Text("服务器 URL（必须以 https:// 开头）", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
+                BasicTextField(
+                    value = newServerUrl,
+                    onValueChange = { newServerUrl = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    singleLine = true,
+                    textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    cursorBrush = SolidColor(IosTheme.colors.label),
+                )
+                Text("节点名称（可选）", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
+                BasicTextField(
+                    value = newServerName,
+                    onValueChange = { newServerName = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    singleLine = true,
+                    textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
+                    cursorBrush = SolidColor(IosTheme.colors.label),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    androidx.compose.material3.TextButton(
+                        onClick = { showAddServerDialog = false },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("取消", color = IosTheme.colors.secondaryLabel) }
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            val url = newServerUrl.trim()
+                            if (url.startsWith("https://")) {
+                                onAddCustomDohServer(url, newServerName.trim().ifBlank { url })
+                                showAddServerDialog = false
+                            } else {
+                                Toast.makeText(context, "URL 必须以 https:// 开头", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("添加") }
+                }
+            }
+        }
+    }
+
+    // 编辑节点对话框
+    editingServer?.let { server ->
+        var editUrl by remember(server.id) { mutableStateOf(server.url) }
+        var editName by remember(server.id) { mutableStateOf(server.name) }
+        Dialog(onDismissRequest = { editingServer = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(IosTheme.colors.card, RoundedCornerShape(16.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("编辑 DoH 节点", style = IosTheme.type.headline, fontWeight = FontWeight.SemiBold)
+                Text("服务器 URL（必须以 https:// 开头）", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
+                BasicTextField(
+                    value = editUrl,
+                    onValueChange = { editUrl = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    singleLine = true,
+                    textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    cursorBrush = SolidColor(IosTheme.colors.label),
+                )
+                Text("节点名称", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
+                BasicTextField(
+                    value = editName,
+                    onValueChange = { editName = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    singleLine = true,
+                    textStyle = IosTheme.type.body.copy(color = IosTheme.colors.label),
+                    cursorBrush = SolidColor(IosTheme.colors.label),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    androidx.compose.material3.TextButton(
+                        onClick = { editingServer = null },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("取消", color = IosTheme.colors.secondaryLabel) }
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            val url = editUrl.trim()
+                            if (url.startsWith("https://")) {
+                                onUpdateDohServer(server, url, editName.trim().ifBlank { url })
+                                editingServer = null
+                            } else {
+                                Toast.makeText(context, "URL 必须以 https:// 开头", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("保存") }
+                }
+            }
+        }
+    }
+
+    // 恢复默认预设确认对话框
+    if (showResetConfirmDialog) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showResetConfirmDialog = false },
+            title = { Text("恢复默认预设") },
+            text = { Text("确定要将 DoH 节点列表恢复为官方默认预设（始皇DoH、L站专属、自建备灾）吗？此操作将清除自定义节点与修改。") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        onResetDohServers()
+                        showResetConfirmDialog = false
+                    }
+                ) {
+                    Text("恢复默认", color = IosTheme.colors.accent)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { showResetConfirmDialog = false }
+                ) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    if (showDiagnosticsExportDialog && exportDiagnosticsBundle != null) {
+        org.linuxdo.android.ui.screen.DiagnosticsExportDialog(
+            exportBundle = exportDiagnosticsBundle,
+            onDismiss = { showDiagnosticsExportDialog = false },
+        )
+    }
+
     if (showFloorNavigationDialog) {
         Dialog(onDismissRequest = { showFloorNavigationDialog = false }) {
             Column(
@@ -4146,11 +4409,6 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("选楼方式", style = IosTheme.type.headline, fontWeight = FontWeight.Bold)
-                Text(
-                    "浏览帖子时只显示选中的一种，选择后立即生效。",
-                    style = IosTheme.type.footnote,
-                    color = IosTheme.colors.secondaryLabel,
-                )
                 Column(Modifier.selectableGroup()) {
                     listOf(false, true).forEach { useScrollbar ->
                         Row(
@@ -4664,6 +4922,31 @@ fun SettingsScreen(
     }
 }
 
+/** 一张分组卡片拆到多个 LazyColumn item 时各段的位置：只有首段与末段带圆角，拼接后与 [IosGroupCard] 一致。 */
+private enum class CardSegment { Top, Middle, Bottom, Single }
+
+@Composable
+private fun IosGroupCardSegment(
+    segment: CardSegment,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    val corner = IosMetrics.cardCorner
+    val shape = when (segment) {
+        CardSegment.Top -> RoundedCornerShape(topStart = corner, topEnd = corner)
+        CardSegment.Middle -> androidx.compose.ui.graphics.RectangleShape
+        CardSegment.Bottom -> RoundedCornerShape(bottomStart = corner, bottomEnd = corner)
+        CardSegment.Single -> RoundedCornerShape(corner)
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = IosMetrics.screenPadding)
+            .clip(shape)
+            .background(IosTheme.colors.card),
+        content = content,
+    )
+}
+
 @Composable
 private fun SettingIconBadge(
     bgColor: Color,
@@ -4867,6 +5150,82 @@ private fun SettingBroomIcon(tint: Color) {
                 moveTo(9f, 10f); lineTo(13f, 14f); lineTo(9f, 19f); lineTo(4f, 19f); lineTo(4f, 14f); close()
             }
             drawPath(brush, tint)
+        }
+    }
+}
+
+@Composable
+private fun SettingGlassIcon(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+            // 两层错位的圆角玻璃片，前片半透明
+            drawRoundRect(tint.copy(alpha = 0.35f), topLeft = Offset(3f, 3f), size = Size(13f, 13f), cornerRadius = CornerRadius(3f, 3f))
+            drawRoundRect(tint, topLeft = Offset(8f, 8f), size = Size(13f, 13f), cornerRadius = CornerRadius(3f, 3f), style = Stroke(1.8f))
+            drawLine(tint, Offset(11f, 15f), Offset(14f, 12f), strokeWidth = 1.6f, cap = StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+private fun SettingSplitPaneIcon(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+            // 圆角屏幕 + 偏左的竖向分隔：左右分栏
+            drawRoundRect(tint, topLeft = Offset(3f, 5f), size = Size(18f, 14f), cornerRadius = CornerRadius(2.5f, 2.5f), style = Stroke(1.8f))
+            drawLine(tint, Offset(10f, 5.5f), Offset(10f, 18.5f), strokeWidth = 1.8f)
+            drawLine(tint, Offset(5.5f, 9f), Offset(8f, 9f), strokeWidth = 1.4f, cap = StrokeCap.Round)
+            drawLine(tint, Offset(5.5f, 12f), Offset(8f, 12f), strokeWidth = 1.4f, cap = StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+private fun SettingLauncherGridIcon(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+            // 2x2 圆角方块：桌面图标与快捷入口
+            listOf(Offset(4f, 4f), Offset(13f, 4f), Offset(4f, 13f)).forEach { topLeft ->
+                drawRoundRect(tint, topLeft = topLeft, size = Size(7f, 7f), cornerRadius = CornerRadius(2f, 2f), style = Stroke(1.8f))
+            }
+            drawRoundRect(tint, topLeft = Offset(13f, 13f), size = Size(7f, 7f), cornerRadius = CornerRadius(2f, 2f))
+        }
+    }
+}
+
+/** 设置页里的快捷入口徽章：与桌面实际图标同一底色和图形。 */
+@Composable
+private fun LauncherShortcutSettingBadge(action: LauncherShortcutAction) {
+    val (background, glyph) = remember(action) { org.linuxdo.android.service.LauncherShortcuts.iconStyle(action) }
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(background)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(glyph, fontSize = 16.sp)
+    }
+}
+
+@Composable
+private fun SettingExportLogIcon(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+            // 折角文档 + 向下箭头：导出日志文件
+            val doc = Path().apply {
+                moveTo(14f, 3f); lineTo(6f, 3f)
+                cubicTo(5f, 3f, 4.5f, 3.5f, 4.5f, 4.5f)
+                lineTo(4.5f, 19.5f)
+                cubicTo(4.5f, 20.5f, 5f, 21f, 6f, 21f)
+                lineTo(18f, 21f)
+                cubicTo(19f, 21f, 19.5f, 20.5f, 19.5f, 19.5f)
+                lineTo(19.5f, 8.5f); close()
+                moveTo(14f, 3f); lineTo(14f, 8.5f); lineTo(19.5f, 8.5f)
+            }
+            drawPath(doc, tint, style = Stroke(1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawLine(tint, Offset(12f, 11f), Offset(12f, 17.5f), strokeWidth = 1.8f, cap = StrokeCap.Round)
+            val arrow = Path().apply { moveTo(9.2f, 14.8f); lineTo(12f, 17.6f); lineTo(14.8f, 14.8f) }
+            drawPath(arrow, tint, style = Stroke(1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
     }
 }
@@ -6214,7 +6573,7 @@ private fun ThemeStudioContent(
 
         // ── 2. 精选主题陈列馆 ──
         Text(
-            text = "精选主题风格（点击即刻原位生效）",
+            text = "主题风格",
             style = IosTheme.type.footnote,
             color = currentSkin.colors.secondaryLabel,
             modifier = Modifier.padding(start = 4.dp, top = 4.dp),
@@ -10990,25 +11349,655 @@ private fun FloatingActionSettingBadge(action: FloatingAction, modifier: Modifie
     }
 }
 
+/** 悬浮胶囊静止态透明度：保持原悬浮球 18% 低干扰透明度，触碰/拖拽/展开/新增暂存时恢复 100%。 */
+internal const val UNIFIED_FLOATING_PILL_IDLE_ALPHA = 0.18f
+
+private data class SettingPresetOption(
+    val value: Float,
+    val label: String,
+    val recommended: Boolean = false,
+)
+
+private val FLOATING_BALL_OPACITY_PRESETS = listOf(
+    SettingPresetOption(0.30f, "30% 极淡"),
+    SettingPresetOption(0.60f, "60% 半透"),
+    SettingPresetOption(0.85f, "85%", recommended = true),
+    SettingPresetOption(1.00f, "100% 实色"),
+)
+
+private val FONT_SCALE_PRESETS = listOf(
+    SettingPresetOption(0.85f, "85% 紧凑"),
+    SettingPresetOption(1.00f, "100%", recommended = true),
+    SettingPresetOption(1.10f, "110% 舒适"),
+    SettingPresetOption(1.20f, "120% 大字"),
+)
+
+@Composable
+private fun IosThinSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>,
+    stepSize: Float = 0.01f,
+    contentDescriptionText: String,
+    modifier: Modifier = Modifier,
+) {
+    val accent = IosTheme.colors.accent
+    val inactiveTrack = if (IosTheme.colors.isDark) Color.White.copy(alpha = 0.16f) else Color(0xFFE5E8EC)
+    val minVal = valueRange.start
+    val maxVal = valueRange.endInclusive
+    val span = (maxVal - minVal).coerceAtLeast(0.001f)
+    val latestOnChange by rememberUpdatedState(onValueChange)
+    val thumbRadiusPx = with(LocalDensity.current) { 9.dp.toPx() }
+
+    fun mapOffsetToValue(touchX: Float, widthPx: Float): Float {
+        val usable = (widthPx - thumbRadiusPx * 2f).coerceAtLeast(1f)
+        val fraction = ((touchX - thumbRadiusPx) / usable).coerceIn(0f, 1f)
+        val raw = minVal + fraction * span
+        return if (stepSize > 0f) {
+            (kotlin.math.round(raw / stepSize) * stepSize).coerceIn(minVal, maxVal)
+        } else {
+            raw.coerceIn(minVal, maxVal)
+        }
+    }
+
+    val fraction = ((value - minVal) / span).coerceIn(0f, 1f)
+    Canvas(
+        modifier = modifier
+            .height(28.dp)
+            .semantics { contentDescription = contentDescriptionText }
+            .pointerInput(minVal, maxVal, stepSize) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    latestOnChange(mapOffsetToValue(down.position.x, size.width.toFloat()))
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.changedToUp()) {
+                            change.consume()
+                            break
+                        }
+                        if (change.positionChange() != Offset.Zero) {
+                            change.consume()
+                            latestOnChange(mapOffsetToValue(change.position.x, size.width.toFloat()))
+                        }
+                    }
+                }
+            },
+    ) {
+        val trackHeightPx = 4.dp.toPx()
+        val trackStart = thumbRadiusPx
+        val trackEnd = (size.width - thumbRadiusPx).coerceAtLeast(trackStart)
+        val centerY = size.height / 2f
+        val thumbX = trackStart + (trackEnd - trackStart) * fraction
+        val trackCorner = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f)
+
+        drawRoundRect(
+            color = inactiveTrack,
+            topLeft = Offset(trackStart, centerY - trackHeightPx / 2f),
+            size = Size((trackEnd - trackStart).coerceAtLeast(0f), trackHeightPx),
+            cornerRadius = trackCorner,
+        )
+        drawRoundRect(
+            color = accent,
+            topLeft = Offset(trackStart, centerY - trackHeightPx / 2f),
+            size = Size((thumbX - trackStart).coerceAtLeast(0f), trackHeightPx),
+            cornerRadius = trackCorner,
+        )
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.08f),
+            radius = 10.5.dp.toPx(),
+            center = Offset(thumbX, centerY + 0.5.dp.toPx()),
+        )
+        drawCircle(
+            color = accent,
+            radius = thumbRadiusPx,
+            center = Offset(thumbX, centerY),
+        )
+    }
+}
+
+@Composable
+private fun PresetShowcaseCardFrame(
+    title: String,
+    currentValueText: String,
+    currentValue: Float,
+    presets: List<SettingPresetOption>,
+    matchTolerance: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    stepSize: Float,
+    canReset: Boolean,
+    onSelectValue: (Float) -> Unit,
+    onReset: () -> Unit,
+    sliderDescription: String,
+    presetThumbnail: @Composable (preset: SettingPresetOption) -> Unit,
+) {
+    val accent = IosTheme.colors.accent
+    val density = LocalDensity.current
+    val labelSp = with(density) { 11.dp.toSp() }
+    val badgeSp = with(density) { 9.dp.toSp() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                title,
+                style = IosTheme.type.headline.copy(fontSize = 15.5.sp, fontWeight = FontWeight.Bold),
+                color = IosTheme.colors.label,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                currentValueText,
+                style = IosTheme.type.subheadline.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                color = accent,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            presets.forEach { preset ->
+                val isSelected = kotlin.math.abs(currentValue - preset.value) <= matchTolerance
+                val outerShape = RoundedCornerShape(13.dp)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onSelectValue(preset.value) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .clip(outerShape)
+                            .then(
+                                if (isSelected) {
+                                    Modifier.border(1.8.dp, accent, outerShape)
+                                } else Modifier,
+                            )
+                            .padding(2.5.dp),
+                    ) {
+                        presetThumbnail(preset)
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Text(
+                            text = preset.label,
+                            fontSize = labelSp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) accent else IosTheme.colors.label.copy(alpha = 0.82f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Clip,
+                        )
+                        if (preset.recommended) {
+                            Spacer(Modifier.width(3.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(accent.copy(alpha = 0.14f))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = "推荐",
+                                    fontSize = badgeSp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = accent,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "精细微调",
+                style = IosTheme.type.subheadline.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                color = IosTheme.colors.label,
+            )
+            IosThinSlider(
+                value = currentValue,
+                onValueChange = onSelectValue,
+                valueRange = valueRange,
+                stepSize = stepSize,
+                contentDescriptionText = sliderDescription,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 10.dp),
+            )
+            Text(
+                "恢复默认",
+                style = IosTheme.type.subheadline.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                color = if (canReset) accent else IosTheme.colors.tertiaryLabel.copy(alpha = 0.55f),
+                modifier = Modifier.clickable(enabled = canReset, onClick = onReset),
+            )
+        }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawMiniGradientBackdrop(isDark: Boolean) {
+    val bgColors = if (isDark) {
+        listOf(Color(0xFF3E2D4F), Color(0xFF283457), Color(0xFF1D4456))
+    } else {
+        listOf(Color(0xFFF6B7A6), Color(0xFFD6DDFF), Color(0xFF9AC9FA))
+    }
+    drawRect(
+        brush = Brush.linearGradient(
+            colors = bgColors,
+            start = Offset.Zero,
+            end = Offset(size.width, size.height),
+        ),
+    )
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawMiniMockTopicCard(
+    top: Float,
+    left: Float,
+    cardWidth: Float,
+    cardHeight: Float,
+    cardColor: Color,
+    titleLineColor: Color,
+    subLineColor: Color,
+    isDark: Boolean,
+) {
+    val r = cardHeight * 0.18f
+    drawRoundRect(
+        color = cardColor,
+        topLeft = Offset(left, top),
+        size = Size(cardWidth, cardHeight),
+        cornerRadius = CornerRadius(r, r),
+    )
+    val avatarR = cardHeight * 0.14f
+    val avatarCenter = Offset(left + cardWidth * 0.16f, top + cardHeight * 0.34f)
+    drawCircle(color = Color(0xFF3B82F6), radius = avatarR, center = avatarCenter)
+    val lineX = avatarCenter.x + avatarR + cardWidth * 0.06f
+    drawRoundRect(
+        color = titleLineColor,
+        topLeft = Offset(lineX, top + cardHeight * 0.24f),
+        size = Size(cardWidth * 0.56f, cardHeight * 0.11f),
+        cornerRadius = CornerRadius(cardHeight * 0.055f, cardHeight * 0.055f),
+    )
+    drawRoundRect(
+        color = subLineColor,
+        topLeft = Offset(lineX, top + cardHeight * 0.42f),
+        size = Size(cardWidth * 0.36f, cardHeight * 0.09f),
+        cornerRadius = CornerRadius(cardHeight * 0.045f, cardHeight * 0.045f),
+    )
+    val chipTop = top + cardHeight * 0.66f
+    val chipH = cardHeight * 0.16f
+    val chipR = CornerRadius(chipH * 0.4f, chipH * 0.4f)
+    drawRoundRect(
+        color = Color(0xFF0EA5E9).copy(alpha = if (isDark) 0.35f else 0.24f),
+        topLeft = Offset(left + cardWidth * 0.12f, chipTop),
+        size = Size(cardWidth * 0.28f, chipH),
+        cornerRadius = chipR,
+    )
+    drawRoundRect(
+        color = Color(0xFFF59E0B).copy(alpha = if (isDark) 0.38f else 0.28f),
+        topLeft = Offset(left + cardWidth * 0.45f, chipTop),
+        size = Size(cardWidth * 0.24f, chipH),
+        cornerRadius = chipR,
+    )
+}
+
+@Composable
+private fun FloatingBallOpacitySection(
+    alpha: Float,
+    onAlphaChange: (Float) -> Unit,
+    singleAction: FloatingAction? = null,
+) {
+    val clamped = alpha.coerceIn(0.10f, 1.00f)
+    val isDark = IosTheme.colors.isDark
+    val canReset = kotlin.math.abs(clamped - UNIFIED_FLOATING_PILL_IDLE_ALPHA) >= 0.005f
+
+    PresetShowcaseCardFrame(
+        title = "悬浮球透明度",
+        currentValueText = "当前 ${(clamped * 100).roundToInt()}%",
+        currentValue = clamped,
+        presets = FLOATING_BALL_OPACITY_PRESETS,
+        matchTolerance = 0.025f,
+        valueRange = 0.10f..1.00f,
+        stepSize = 0.01f,
+        canReset = canReset,
+        onSelectValue = onAlphaChange,
+        onReset = { onAlphaChange(UNIFIED_FLOATING_PILL_IDLE_ALPHA) },
+        sliderDescription = "悬浮球透明度",
+    ) { preset ->
+        val thumbHaze = remember { HazeState() }
+        val innerShape = RoundedCornerShape(10.5.dp)
+        val contentColor = if (isDark) Color.White else Color(0xFF1C1C1E)
+        val isSolid = preset.value >= 0.99f
+        val ballFallback = if (isDark) Color(0xFF2C2C2E) else Color.White
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(innerShape),
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .appGlassSource(thumbHaze),
+            ) {
+                drawMiniGradientBackdrop(isDark)
+                val padX = size.width * 0.11f
+                val cardW = size.width - padX * 2f
+                val cardH = size.height * 0.36f
+                val cardColor = if (isDark) Color(0xFF1E2433).copy(alpha = 0.90f) else Color.White.copy(alpha = 0.88f)
+                val titleColor = if (isDark) Color.White.copy(alpha = 0.38f) else Color(0xFF64748B).copy(alpha = 0.36f)
+                val subColor = if (isDark) Color.White.copy(alpha = 0.22f) else Color(0xFF94A3B8).copy(alpha = 0.28f)
+                drawMiniMockTopicCard(size.height * 0.11f, padX, cardW, cardH, cardColor, titleColor, subColor, isDark)
+                drawMiniMockTopicCard(size.height * 0.53f, padX, cardW, cardH, cardColor, titleColor, subColor, isDark)
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 5.dp, bottom = 5.dp)
+                    .size(28.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val shadowAlpha = (0.16f * preset.value).coerceIn(0.03f, 0.18f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.Black.copy(alpha = shadowAlpha), Color.Transparent),
+                            center = Offset(size.width / 2f, size.height / 2f + 1.dp.toPx()),
+                            radius = size.minDimension * 0.54f,
+                        ),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(25.dp)
+                        .graphicsLayer { this.alpha = preset.value }
+                        .appFloatingGlassEffect(
+                            state = if (isSolid) null else thumbHaze,
+                            shape = CircleShape,
+                            fallbackColor = ballFallback,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (singleAction != null) {
+                        FloatingActionIcon(
+                            action = singleAction,
+                            tint = contentColor,
+                            modifier = Modifier.size(12.dp),
+                        )
+                    } else {
+                        Canvas(Modifier.size(12.dp)) {
+                            scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+                                val stroke = 2.4f
+                                drawLine(contentColor, Offset(5.5f, 12f), Offset(18.5f, 12f), strokeWidth = stroke, cap = StrokeCap.Round)
+                                drawLine(contentColor, Offset(12f, 5.5f), Offset(12f, 18.5f), strokeWidth = stroke, cap = StrokeCap.Round)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FontScaleSettingCard(
+    fontScale: Float,
+    onFontScale: (Float) -> Unit,
+) {
+    val clamped = fontScale.coerceIn(AppFontScale.MIN, AppFontScale.MAX)
+    val isDark = IosTheme.colors.isDark
+    val canReset = kotlin.math.abs(clamped - AppFontScale.DEFAULT) >= 0.01f
+    val density = LocalDensity.current
+
+    PresetShowcaseCardFrame(
+        title = "字体大小",
+        currentValueText = "当前 ${(clamped * 100).roundToInt()}%",
+        currentValue = clamped,
+        presets = FONT_SCALE_PRESETS,
+        matchTolerance = 0.02f,
+        valueRange = AppFontScale.MIN..AppFontScale.MAX,
+        stepSize = 0.05f,
+        canReset = canReset,
+        onSelectValue = { onFontScale(AppFontScale.normalize(it)) },
+        onReset = { onFontScale(AppFontScale.DEFAULT) },
+        sliderDescription = "字体大小",
+    ) { preset ->
+        val innerShape = RoundedCornerShape(10.5.dp)
+        val aaSp = with(density) { (15.5.dp * preset.value).toSp() }
+        val cardColor = if (isDark) Color(0xFF1E2433).copy(alpha = 0.92f) else Color.White.copy(alpha = 0.92f)
+        val mainTextColor = if (isDark) Color.White else Color(0xFF1C1C1E)
+        val barColor = if (isDark) Color.White.copy(alpha = 0.34f) else Color(0xFF64748B).copy(alpha = 0.32f)
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(innerShape),
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                drawMiniGradientBackdrop(isDark)
+                val padX = size.width * 0.11f
+                val cardW = size.width - padX * 2f
+                val cardH = size.height * 0.78f
+                val top = size.height * 0.11f
+                val r = size.width * 0.10f
+                drawRoundRect(
+                    color = cardColor,
+                    topLeft = Offset(padX, top),
+                    size = Size(cardW, cardH),
+                    cornerRadius = CornerRadius(r, r),
+                )
+                drawCircle(
+                    color = Color(0xFF3B82F6),
+                    radius = size.width * 0.055f,
+                    center = Offset(padX + cardW * 0.16f, top + cardH * 0.20f),
+                )
+                drawRoundRect(
+                    color = barColor,
+                    topLeft = Offset(padX + cardW * 0.27f, top + cardH * 0.16f),
+                    size = Size(cardW * 0.56f, cardH * 0.08f),
+                    cornerRadius = CornerRadius(cardH * 0.04f, cardH * 0.04f),
+                )
+                drawRoundRect(
+                    color = Color(0xFF0EA5E9).copy(alpha = if (isDark) 0.36f else 0.24f),
+                    topLeft = Offset(padX + cardW * 0.14f, top + cardH * 0.76f),
+                    size = Size(cardW * 0.34f, cardH * 0.11f),
+                    cornerRadius = CornerRadius(cardH * 0.05f, cardH * 0.05f),
+                )
+                drawRoundRect(
+                    color = Color(0xFFF59E0B).copy(alpha = if (isDark) 0.38f else 0.28f),
+                    topLeft = Offset(padX + cardW * 0.53f, top + cardH * 0.76f),
+                    size = Size(cardW * 0.26f, cardH * 0.11f),
+                    cornerRadius = CornerRadius(cardH * 0.05f, cardH * 0.05f),
+                )
+            }
+            Text(
+                text = "Aa",
+                fontSize = aaSp,
+                fontWeight = FontWeight.Bold,
+                color = mainTextColor,
+                maxLines = 1,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SavedTopicsLayersIcon(
+    tint: Color,
+    modifier: Modifier = Modifier.size(18.dp),
+) {
+    Canvas(modifier = modifier) {
+        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+            val stroke = Stroke(width = 1.95f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            val topLayer = Path().apply {
+                moveTo(12f, 3.8f)
+                lineTo(20.5f, 8.8f)
+                lineTo(12f, 13.8f)
+                lineTo(3.5f, 8.8f)
+                close()
+            }
+            val bottomLayer = Path().apply {
+                moveTo(3.5f, 13.8f)
+                lineTo(12f, 18.8f)
+                lineTo(20.5f, 13.8f)
+            }
+            drawPath(topLayer, tint, style = stroke)
+            drawPath(bottomLayer, tint, style = stroke)
+        }
+    }
+}
+
 @Composable
 internal fun SavedTopicChip(
     count: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    initialXRatio: Float = 0.95f,
+    initialYRatio: Float = 1.0f,
+    onPositionChange: (Float, Float) -> Unit = { _, _ -> },
+    /** 磨玻璃背景源；必须来自胶囊之外的兄弟节点，不传则使用实色。 */
+    hazeState: HazeState? = null,
+    idleAlphaTarget: Float = LocalFloatingBallIdleAlpha.current,
 ) {
-    Row(
-        modifier
-            .clip(RoundedCornerShape(50))
-            .background(IosTheme.colors.card.copy(alpha = 0.97f))
-            .border(0.5.dp, IosTheme.colors.separator, RoundedCornerShape(50))
-            .clickable(onClick = onClick)
-            .semantics { contentDescription = "打开暂存话题，共 $count 篇" }
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("▱", color = IosTheme.colors.accent, fontSize = 17.sp)
-        Spacer(Modifier.width(6.dp))
-        Text("暂存 $count", color = IosTheme.colors.accent, style = IosTheme.type.footnote)
+    val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnPositionChange by rememberUpdatedState(onPositionChange)
+    var isPressed by remember { mutableStateOf(false) }
+    var isMoving by remember { mutableStateOf(false) }
+    var highlightAdded by remember { mutableStateOf(false) }
+    var previousCount by remember { mutableIntStateOf(count) }
+
+    LaunchedEffect(count) {
+        if (count > previousCount) {
+            previousCount = count
+            highlightAdded = true
+            kotlinx.coroutines.delay(1_800L)
+            highlightAdded = false
+        } else {
+            previousCount = count
+        }
+    }
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val screenWidthPx = with(density) { maxWidth.toPx() }
+        val screenHeightPx = with(density) { maxHeight.toPx() }
+        val pillHeight = 46.dp
+        val pillHeightPx = with(density) { pillHeight.toPx() }
+        val estimatedWidthDp = if (count > 99) 86.dp else if (count >= 10) 78.dp else 70.dp
+        var measuredWidthPx by remember { mutableFloatStateOf(0f) }
+        val effectiveWidthPx = if (measuredWidthPx > 1f) measuredWidthPx else with(density) { estimatedWidthDp.toPx() }
+
+        val minX = with(density) { 10.dp.toPx() }
+        val maxX = (screenWidthPx - effectiveWidthPx - minX).coerceAtLeast(minX)
+        val minY = with(density) { 36.dp.toPx() }
+        val maxY = (screenHeightPx - pillHeightPx - with(density) { 74.dp.toPx() }).coerceAtLeast(minY)
+
+        var currentXPx by remember {
+            mutableFloatStateOf((minX + initialXRatio.coerceIn(0f, 1f) * (maxX - minX)).coerceIn(minX, maxX))
+        }
+        var currentYPx by remember {
+            mutableFloatStateOf((minY + initialYRatio.coerceIn(0f, 1f) * (maxY - minY)).coerceIn(minY, maxY))
+        }
+
+        LaunchedEffect(initialXRatio, initialYRatio, minX, maxX, minY, maxY) {
+            if (!isMoving) {
+                currentXPx = (minX + initialXRatio.coerceIn(0f, 1f) * (maxX - minX)).coerceIn(minX, maxX)
+                currentYPx = (minY + initialYRatio.coerceIn(0f, 1f) * (maxY - minY)).coerceIn(minY, maxY)
+            }
+        }
+
+        val pillAlpha by animateFloatAsState(
+            targetValue = if (isPressed || isMoving || highlightAdded) 1f else idleAlphaTarget.coerceIn(0.10f, 1.00f),
+            animationSpec = tween(220),
+            label = "savedPillAlpha",
+        )
+        val pillShape = RoundedCornerShape(50)
+        val contentColor = if (IosTheme.colors.isDark) Color.White else Color(0xFF1C1C1E)
+
+        Row(
+            modifier = Modifier
+                .offset { IntOffset(currentXPx.roundToInt(), currentYPx.roundToInt()) }
+                .height(pillHeight)
+                .onSizeChanged { if (it.width > 0) measuredWidthPx = it.width.toFloat() }
+                .graphicsLayer { alpha = pillAlpha }
+                .shadow(elevation = ((if (isMoving) 6f else 3.5f) * pillAlpha).dp, shape = pillShape, clip = false)
+                .appFloatingGlassEffect(state = hazeState, shape = pillShape)
+                .semantics { contentDescription = "打开暂存话题，共 $count 篇" }
+                .pointerInput(minX, maxX, minY, maxY) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        isPressed = true
+                        var totalDragDistance = 0f
+                        val pointerId = down.id
+                        var hasMoved = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (change.changedToUp()) {
+                                    change.consume()
+                                    if (!hasMoved) {
+                                        latestOnClick()
+                                    } else {
+                                        val finalXRatio = if (maxX > minX) ((currentXPx - minX) / (maxX - minX)).coerceIn(0f, 1f) else 0.95f
+                                        val finalYRatio = if (maxY > minY) ((currentYPx - minY) / (maxY - minY)).coerceIn(0f, 1f) else 1.0f
+                                        latestOnPositionChange(finalXRatio, finalYRatio)
+                                    }
+                                    break
+                                }
+                                val drag = change.positionChange()
+                                if (drag != Offset.Zero) {
+                                    totalDragDistance += drag.getDistance()
+                                    if (totalDragDistance > 8f) {
+                                        hasMoved = true
+                                        isMoving = true
+                                        change.consume()
+                                        currentXPx = (currentXPx + drag.x).coerceIn(minX, maxX)
+                                        currentYPx = (currentYPx + drag.y).coerceIn(minY, maxY)
+                                    }
+                                }
+                            }
+                        } finally {
+                            isPressed = false
+                            isMoving = false
+                        }
+                    }
+                }
+                .padding(horizontal = 15.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SavedTopicsLayersIcon(tint = contentColor, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (count > 99) "99+" else "$count",
+                color = contentColor,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -11667,6 +12656,1028 @@ private fun ReaderDiscardDialog(onDiscard: () -> Unit, onCancel: () -> Unit) {
                 Box(Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
                     .background(IosTheme.colors.destructive).clickable(onClick = onDiscard), contentAlignment = Alignment.Center) {
                     Text("放弃修改", style = IosTheme.type.footnote, color = Color.White)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PendingPostsScreen(
+    state: PendingPostsUiState,
+    categories: List<Category>,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpenTopic: (topicId: Long, title: String) -> Unit,
+    onWithdraw: (org.linuxdo.android.data.PendingPostItem) -> Unit,
+    onWithdrawAndEdit: (org.linuxdo.android.data.PendingPostItem) -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager }
+    val categoryById = remember(categories) { categories.associateBy { it.id } }
+    var pendingWithdrawConfirm by remember { mutableStateOf<org.linuxdo.android.data.PendingPostItem?>(null) }
+    var pendingEditConfirm by remember { mutableStateOf<org.linuxdo.android.data.PendingPostItem?>(null) }
+    var detailPreviewId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val previewItem = remember(detailPreviewId, state.items) {
+        detailPreviewId?.let { id -> state.items.firstOrNull { it.id == id } }
+    }
+    androidx.activity.compose.BackHandler(enabled = previewItem != null) {
+        detailPreviewId = null
+    }
+    val pullState = rememberPullToRefreshState()
+
+    fun copyPendingFullText(item: org.linuxdo.android.data.PendingPostItem) {
+        val text = buildString {
+            if (item.title.isNotBlank()) {
+                appendLine("# ${item.title}")
+                appendLine()
+            }
+            append(item.raw)
+        }.trim()
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("pending_topic", text))
+        Toast.makeText(context, "已复制完整内容", Toast.LENGTH_SHORT).show()
+    }
+
+    if (previewItem != null) {
+        val busy = previewItem.id in state.withdrawingIds
+        val categoryName = previewItem.categoryId?.let { categoryById[it]?.name }
+        Column(
+            Modifier
+                .fillMaxSize()
+                .background(IosTheme.colors.groupedBackground),
+        ) {
+            IosNavBar(
+                title = "待审话题详情",
+                onBack = { detailPreviewId = null },
+                trailing = {
+                    TextButton(onClick = { copyPendingFullText(previewItem) }) {
+                        Text("复制全文", color = IosTheme.colors.accent)
+                    }
+                },
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(IosTheme.colors.accent.copy(alpha = 0.08f))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "⏳ 等待管理员审核通过后正式生成话题链接",
+                    style = IosTheme.type.footnote,
+                    color = IosTheme.colors.accent,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                previewItem.createdAt?.let {
+                    Spacer(Modifier.width(8.dp))
+                    Text(RelativeTime.format(it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(IosTheme.colors.card)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(IosTheme.colors.accent.copy(alpha = 0.12f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "待审新话题",
+                                style = IosTheme.type.caption,
+                                color = IosTheme.colors.accent,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        if (!categoryName.isNullOrBlank()) {
+                            Text(categoryName, style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
+                        }
+                    }
+                    if (previewItem.tags.isNotEmpty()) {
+                        Text(
+                            text = previewItem.tags.joinToString(" · ") { "#$it" },
+                            style = IosTheme.type.caption,
+                            color = IosTheme.colors.accent,
+                        )
+                    }
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (previewItem.title.isNotBlank()) {
+                                Text(
+                                    text = previewItem.title,
+                                    style = IosTheme.type.headline,
+                                    fontWeight = FontWeight.Bold,
+                                    color = IosTheme.colors.label,
+                                )
+                            }
+                            if (previewItem.raw.isNotBlank()) {
+                                Text(
+                                    text = previewItem.raw.trim(),
+                                    style = IosTheme.type.body,
+                                    color = IosTheme.colors.label,
+                                )
+                            } else {
+                                Text(
+                                    text = "（暂无正文内容）",
+                                    style = IosTheme.type.footnote,
+                                    color = IosTheme.colors.tertiaryLabel,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(IosTheme.colors.card)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(IosTheme.colors.fieldBackground)
+                        .clickable { copyPendingFullText(previewItem) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("复制全文", style = IosTheme.type.footnote, color = IosTheme.colors.label)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(IosTheme.colors.fieldBackground)
+                        .clickable(enabled = !busy) { pendingWithdrawConfirm = previewItem }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (busy) "处理中…" else "撤回",
+                        style = IosTheme.type.footnote,
+                        color = IosTheme.colors.destructive,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(IosTheme.colors.accent)
+                        .clickable(enabled = !busy) { pendingEditConfirm = previewItem }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "撤回并重改",
+                        style = IosTheme.type.footnote,
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    } else Column(
+        Modifier
+            .fillMaxSize()
+            .background(IosTheme.colors.groupedBackground),
+    ) {
+        IosNavBar(
+            title = "待审核内容",
+            onBack = onBack,
+            trailing = {
+                TextButton(onClick = onRefresh, enabled = !state.loading) {
+                    Text("刷新", color = IosTheme.colors.accent)
+                }
+            },
+        )
+        state.notice?.let { msg ->
+            Text(
+                text = msg,
+                style = IosTheme.type.footnote,
+                color = Color(0xFF30B85B),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF30B85B).copy(alpha = 0.08f))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+        }
+        PullToRefreshBox(
+            isRefreshing = state.loading && state.loaded,
+            onRefresh = onRefresh,
+            state = pullState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (state.loading && !state.loaded) {
+                    item("loading") { IosLoadingBox() }
+                }
+                state.error?.let { message ->
+                    item("error") { ErrorNotice(message, onRefresh) }
+                }
+                if (state.loaded && state.items.isEmpty() && state.error == null) {
+                    item("empty") {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 72.dp, bottom = 32.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("暂无待审核内容", style = IosTheme.type.headline, color = IosTheme.colors.secondaryLabel)
+                                Spacer(Modifier.height(6.dp))
+                                Text("触发审核的新发布话题或评论都会显示在这里", style = IosTheme.type.footnote, color = IosTheme.colors.tertiaryLabel)
+                            }
+                        }
+                    }
+                }
+                items(state.items, key = { it.id }) { item ->
+                    val busy = item.id in state.withdrawingIds
+                    val categoryName = item.categoryId?.let { categoryById[it]?.name }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(IosTheme.colors.card)
+                            .clickable {
+                                if (item.topicId != null) {
+                                    onOpenTopic(item.topicId, item.title.ifBlank { "话题 #${item.topicId}" })
+                                } else {
+                                    detailPreviewId = item.id
+                                }
+                            }
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(IosTheme.colors.accent.copy(alpha = 0.12f))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = if (item.isNewTopic) "待审新话题" else "待审评论",
+                                    style = IosTheme.type.caption,
+                                    color = IosTheme.colors.accent,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            if (!categoryName.isNullOrBlank()) {
+                                Text(categoryName, style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
+                            }
+                            if (!item.isNewTopic && item.replyToPostNumber != null) {
+                                Text("回复 #${item.replyToPostNumber}", style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                            }
+                            Spacer(Modifier.weight(1f))
+                            item.createdAt?.let {
+                                Text(RelativeTime.format(it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                            }
+                        }
+                        if (item.title.isNotBlank()) {
+                            Text(
+                                text = item.title,
+                                style = IosTheme.type.subheadline,
+                                fontWeight = FontWeight.SemiBold,
+                                color = IosTheme.colors.label,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (item.isNewTopic && item.tags.isNotEmpty()) {
+                            Text(
+                                text = item.tags.joinToString(" · ") { "#$it" },
+                                style = IosTheme.type.caption,
+                                color = IosTheme.colors.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (item.raw.isNotBlank()) {
+                            Text(
+                                text = item.raw.trim(),
+                                style = IosTheme.type.footnote,
+                                color = IosTheme.colors.secondaryLabel,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (item.isNewTopic) {
+                                Text(
+                                    text = "点击查看详情 ›",
+                                    style = IosTheme.type.caption,
+                                    color = IosTheme.colors.tertiaryLabel,
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(IosTheme.colors.fieldBackground)
+                                    .clickable(enabled = !busy) { pendingWithdrawConfirm = item }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = if (busy) "处理中…" else "撤回",
+                                    style = IosTheme.type.footnote,
+                                    color = IosTheme.colors.destructive,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(IosTheme.colors.accent.copy(alpha = 0.14f))
+                                    .clickable(enabled = !busy) { pendingEditConfirm = item }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = "撤回并重改",
+                                    style = IosTheme.type.footnote,
+                                    color = IosTheme.colors.accent,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingWithdrawConfirm?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingWithdrawConfirm = null },
+            title = { Text("撤回待审核内容？") },
+            text = { Text("撤回后该条内容将从审核队列移除且不会发布。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val current = target
+                    pendingWithdrawConfirm = null
+                    detailPreviewId = null
+                    onWithdraw(current)
+                }) { Text("确认撤回", color = IosTheme.colors.destructive) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingWithdrawConfirm = null }) { Text("取消") }
+            },
+        )
+    }
+
+    pendingEditConfirm?.let { target ->
+        val extraHint = if (!target.isNewTopic && !target.replyTargetKnown) {
+            "\n提示：重启后未保留原引用楼层，撤回后将作为直接回复话题打开。"
+        } else ""
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingEditConfirm = null },
+            title = { Text("撤回并重新编辑？") },
+            text = { Text("将先撤回待审核队列条目，再把原文带回编辑器。$extraHint") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val current = target
+                    pendingEditConfirm = null
+                    detailPreviewId = null
+                    onWithdrawAndEdit(current)
+                }) { Text("撤回并编辑", color = IosTheme.colors.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingEditConfirm = null }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun InviteLinksScreen(
+    state: InviteLinksUiState,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+    onCreateInvite: (expiresDays: Int?, description: String?, email: String?) -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager }
+    var selectedDays by rememberSaveable { mutableStateOf<Int?>(1) }
+    var showAdvancedOptions by rememberSaveable { mutableStateOf(false) }
+    var description by rememberSaveable { mutableStateOf("") }
+    var restrictedEmail by rememberSaveable { mutableStateOf("") }
+    val pullState = rememberPullToRefreshState()
+
+    val summaryText = when (selectedDays) {
+        1 -> "链接最多可用于 1 个用户，并且将在 1 天后到期。"
+        null -> "链接最多可用于 1 个用户，并且永不过期。"
+        else -> "链接最多可用于 1 个用户，并且将在 ${selectedDays} 天后到期。"
+    }
+    val latestInvite = remember(state.items) {
+        state.items.filter { it.resolvedLink.isNotBlank() && !it.expired }
+            .maxByOrNull { it.createdAt.orEmpty() }
+            ?: state.items.firstOrNull { it.resolvedLink.isNotBlank() }
+    }
+
+    fun copyLink(url: String) {
+        if (url.isBlank()) return
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("invite_link", url))
+        Toast.makeText(context, "邀请链接已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(IosTheme.colors.groupedBackground),
+    ) {
+        IosNavBar(
+            title = "邀请链接",
+            onBack = onBack,
+            trailing = {
+                TextButton(onClick = onRefresh, enabled = !state.loading) {
+                    Text("刷新", color = IosTheme.colors.accent)
+                }
+            },
+        )
+        PullToRefreshBox(
+            isRefreshing = state.loading && state.loaded,
+            onRefresh = onRefresh,
+            state = pullState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                item("summary") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(IosTheme.colors.card)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "创建邀请链接",
+                            style = IosTheme.type.headline,
+                            fontWeight = FontWeight.SemiBold,
+                            color = IosTheme.colors.label,
+                        )
+                        Text(
+                            text = summaryText,
+                            style = IosTheme.type.subheadline,
+                            color = IosTheme.colors.secondaryLabel,
+                        )
+                        Text(
+                            text = if (showAdvancedOptions) "收起链接选项" else "编辑链接选项或通过电子邮件发送。",
+                            style = IosTheme.type.footnote,
+                            color = IosTheme.colors.accent,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clickable { showAdvancedOptions = !showAdvancedOptions }
+                                .padding(vertical = 4.dp),
+                        )
+                        state.createError?.let { err ->
+                            Text(err, style = IosTheme.type.caption, color = IosTheme.colors.destructive)
+                        }
+                        if (!showAdvancedOptions) {
+                            Spacer(Modifier.height(2.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(IosTheme.colors.accent.copy(alpha = if (state.creating) 0.55f else 1f))
+                                    .clickable(enabled = !state.creating) {
+                                        onCreateInvite(selectedDays, null, null)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (state.creating) "创建中..." else "🔗  创建邀请链接",
+                                    style = IosTheme.type.subheadline,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (showAdvancedOptions) {
+                    item("advanced") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(IosTheme.colors.card)
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = "邀请成员",
+                                style = IosTheme.type.headline,
+                                fontWeight = FontWeight.SemiBold,
+                                color = IosTheme.colors.label,
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("描述 (可选)", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(IosTheme.colors.fieldBackground)
+                                        .border(1.dp, IosTheme.colors.separator.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                ) {
+                                    BasicTextField(
+                                        value = description,
+                                        onValueChange = { description = it.take(100) },
+                                        textStyle = IosTheme.type.footnote.copy(color = IosTheme.colors.label),
+                                        singleLine = true,
+                                        cursorBrush = SolidColor(IosTheme.colors.accent),
+                                        decorationBox = { field ->
+                                            if (description.isEmpty()) Text("为这条邀请链接添加备注", style = IosTheme.type.footnote, color = IosTheme.colors.tertiaryLabel)
+                                            field()
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("限制为 (可选)", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(IosTheme.colors.fieldBackground)
+                                        .border(1.dp, IosTheme.colors.separator.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                ) {
+                                    BasicTextField(
+                                        value = restrictedEmail,
+                                        onValueChange = { restrictedEmail = it.take(100) },
+                                        textStyle = IosTheme.type.footnote.copy(color = IosTheme.colors.label),
+                                        singleLine = true,
+                                        cursorBrush = SolidColor(IosTheme.colors.accent),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                        decorationBox = { field ->
+                                            if (restrictedEmail.isEmpty()) Text("name@example.com 或者 example.com", style = IosTheme.type.footnote, color = IosTheme.colors.tertiaryLabel)
+                                            field()
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                Text("填写邮箱或域名", style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("最大使用次数", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel, fontWeight = FontWeight.Medium)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .border(1.dp, IosTheme.colors.separator.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("1", style = IosTheme.type.body, color = IosTheme.colors.label, modifier = Modifier.weight(1f))
+                                    Text("固定", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("有效截止时间", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel, fontWeight = FontWeight.Medium)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf(1 to "1 天", 7 to "7 天", 30 to "30 天", 90 to "90 天", null to "从不").forEach { (days, label) ->
+                                        val active = selectedDays == days
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (active) IosTheme.colors.accent else IosTheme.colors.fieldBackground)
+                                                .clickable { selectedDays = days }
+                                                .padding(vertical = 8.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = IosTheme.type.caption,
+                                                color = if (active) Color.White else IosTheme.colors.label,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(IosTheme.colors.accent.copy(alpha = if (state.creating) 0.55f else 1f))
+                                    .clickable(enabled = !state.creating) {
+                                        onCreateInvite(selectedDays, description, restrictedEmail)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (state.creating) "创建中..." else "🔗  创建邀请链接",
+                                    style = IosTheme.type.subheadline,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (latestInvite != null) {
+                    item("result") {
+                        val link = latestInvite.resolvedLink
+                        val expiryText = latestInvite.expiresAt?.takeIf { it.isNotBlank() }?.let { iso ->
+                            val formatted = runCatching {
+                                val instant = java.time.Instant.parse(iso)
+                                java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+                                    .withZone(java.time.ZoneId.systemDefault())
+                                    .format(instant)
+                            }.getOrElse { iso.take(16).replace('T', ' ') }
+                            "截止 $formatted"
+                        } ?: "无过期时间"
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(IosTheme.colors.card)
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = "最新生成结果",
+                                style = IosTheme.type.headline,
+                                fontWeight = FontWeight.SemiBold,
+                                color = IosTheme.colors.label,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(IosTheme.colors.fieldBackground)
+                                    .padding(12.dp),
+                            ) {
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text(
+                                        text = link,
+                                        style = IosTheme.type.footnote,
+                                        color = IosTheme.colors.label,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(IosTheme.colors.fieldBackground)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "可用 ${latestInvite.maxRedemptionsAllowed.coerceAtLeast(1)} 次",
+                                        style = IosTheme.type.caption,
+                                        color = IosTheme.colors.secondaryLabel,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(IosTheme.colors.fieldBackground)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = expiryText,
+                                        style = IosTheme.type.caption,
+                                        color = IosTheme.colors.secondaryLabel,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .border(1.dp, IosTheme.colors.separator.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                        .clickable { copyLink(link) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("复制链接", style = IosTheme.type.footnote, color = IosTheme.colors.accent, fontWeight = FontWeight.Medium)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(IosTheme.colors.accent)
+                                        .clickable {
+                                            runCatching {
+                                                val send = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, link)
+                                                    putExtra(Intent.EXTRA_SUBJECT, "Linux.do 邀请链接")
+                                                }
+                                                context.startActivity(Intent.createChooser(send, "分享邀请链接"))
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("分享", style = IosTheme.type.footnote, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                } else if (!state.loading) {
+                    item("empty") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(IosTheme.colors.card)
+                                .padding(16.dp),
+                        ) {
+                            Text(
+                                text = "暂无生成邀请链接",
+                                style = IosTheme.type.subheadline,
+                                color = IosTheme.colors.secondaryLabel,
+                            )
+                        }
+                    }
+                } else {
+                    item("loading") { IosLoadingBox() }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+fun TopicExportBottomSheet(
+    totalPostCount: Int,
+    state: ExportSheetUiState,
+    onDismiss: () -> Unit,
+    onSaveMarkdown: (firstPostOnly: Boolean) -> Unit,
+    onShareMarkdown: (firstPostOnly: Boolean) -> Unit,
+    onClearHistory: () -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager }
+    var firstPostOnly by rememberSaveable { mutableStateOf(true) }
+    val commentCount = (totalPostCount - 1).coerceAtLeast(0)
+    val recentHistory = remember(state.history) {
+        state.history.filterNot { it.kind == "notion" }.take(5)
+    }
+    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val maxBodyHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.90f).dp
+
+    androidx.compose.material3.ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = IosTheme.colors.groupedBackground,
+        contentColor = IosTheme.colors.label,
+        dragHandle = null,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxBodyHeight)
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "导出 Markdown",
+                    style = IosTheme.type.headline,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Text("关闭", color = IosTheme.colors.accent)
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(IosTheme.colors.card)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val scopeOptions = listOf(
+                    true to "仅主帖",
+                    false to if (commentCount > 0) "帖子和评论 ($commentCount)" else "帖子和评论",
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(IosTheme.colors.fieldBackground)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    scopeOptions.forEach { (isFirst, label) ->
+                        val selected = firstPostOnly == isFirst
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) IosTheme.colors.accent else Color.Transparent)
+                                .clickable(enabled = !state.exporting) { firstPostOnly = isFirst }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                style = IosTheme.type.footnote,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) Color.White else IosTheme.colors.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(42.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(IosTheme.colors.accent.copy(alpha = if (state.exporting) 0.55f else 1f))
+                            .clickable(enabled = !state.exporting) { onSaveMarkdown(firstPostOnly) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (state.exporting) (state.progressLabel ?: "导出中…") else "保存到本地",
+                            style = IosTheme.type.footnote,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(42.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(IosTheme.colors.accent.copy(alpha = if (state.exporting) 0.06f else 0.12f))
+                            .clickable(enabled = !state.exporting) { onShareMarkdown(firstPostOnly) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "分享文件",
+                            style = IosTheme.type.footnote,
+                            fontWeight = FontWeight.SemiBold,
+                            color = IosTheme.colors.accent.copy(alpha = if (state.exporting) 0.5f else 1f),
+                        )
+                    }
+                }
+
+                state.error?.let { err ->
+                    Text(
+                        err,
+                        style = IosTheme.type.caption,
+                        color = IosTheme.colors.destructive,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                state.successMessage?.let { ok ->
+                    Text(
+                        ok,
+                        style = IosTheme.type.caption,
+                        color = Color(0xFF30B85B),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (recentHistory.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(IosTheme.colors.card)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "最近导出",
+                            style = IosTheme.type.caption,
+                            color = IosTheme.colors.secondaryLabel,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "清空",
+                            style = IosTheme.type.caption,
+                            color = IosTheme.colors.destructive,
+                            modifier = Modifier.clickable(onClick = onClearHistory),
+                        )
+                    }
+                    recentHistory.forEach { record ->
+                        val badge = if (record.kind == "markdown_share") "分享" else "保存"
+                        val scopeTag = if (record.postCount <= 1) "主帖" else "${record.postCount}楼"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(IosTheme.colors.fieldBackground)
+                                .clickable {
+                                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("export_target", record.target))
+                                    Toast.makeText(context, "已复制路径", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                badge,
+                                style = IosTheme.type.caption.copy(fontSize = 11.sp),
+                                color = IosTheme.colors.accent,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(IosTheme.colors.accent.copy(alpha = 0.12f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                            Text(
+                                record.title,
+                                style = IosTheme.type.footnote,
+                                color = IosTheme.colors.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                scopeTag,
+                                style = IosTheme.type.caption.copy(fontSize = 11.sp),
+                                color = IosTheme.colors.tertiaryLabel,
+                            )
+                        }
+                    }
                 }
             }
         }

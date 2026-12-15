@@ -215,6 +215,38 @@ function removeCookie(cookie, store) {
   });
 }
 
+let bypassProxyPort = 0;
+
+function proxyOnRequestListener(details) {
+  if (bypassProxyPort <= 0) return undefined;
+  try {
+    const url = new URL(details.url);
+    if (url.protocol !== "https:" ||
+        url.hostname === "127.0.0.1" ||
+        url.hostname === "localhost" ||
+        url.hostname === "::1" ||
+        url.hostname === "[::1]") {
+      return undefined;
+    }
+    return { type: "http", host: "127.0.0.1", port: bypassProxyPort };
+  } catch (error) {
+    return undefined;
+  }
+}
+
+function updateBypassProxy(port) {
+  const nextPort = Number.isInteger(port) && port > 0 ? port : 0;
+  bypassProxyPort = nextPort;
+  if (!browser.proxy || !browser.proxy.onRequest) return false;
+  const registered = browser.proxy.onRequest.hasListener(proxyOnRequestListener);
+  if (nextPort > 0 && !registered) {
+    browser.proxy.onRequest.addListener(proxyOnRequestListener, { urls: ["<all_urls>"] });
+  } else if (nextPort <= 0 && registered) {
+    browser.proxy.onRequest.removeListener(proxyOnRequestListener);
+  }
+  return true;
+}
+
 // 背景原生端口无需打开网页，也不会用全站清理误删持久 H5 容器。
 let cookieControlPort = null;
 let cookieControlRetry = null;
@@ -319,6 +351,9 @@ function connectCookieControl() {
             values.push(latestHeaderCfClearance);
           }
           port.postMessage({ id: request.id, value: true, clearances: values });
+        } else if (request.command === "setBypassProxy") {
+          const applied = updateBypassProxy(request.port);
+          port.postMessage({ id: request.id, value: applied });
         } else {
           throw new Error("Unsupported cookie control command");
         }

@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import org.linuxdo.android.service.LauncherShortcuts
 import org.linuxdo.android.ui.AppShell
 import org.linuxdo.android.ui.MainViewModel
 import org.linuxdo.android.ui.LocalEditorSuggestionSource
@@ -32,6 +33,8 @@ class MainActivity : ComponentActivity() {
         }
         handleNotificationIntent(intent)
         handleDeepLinkIntent(intent)
+        // 进程被回收后系统按原始 Intent 重建 Activity，那时 extra 仍在；只在首次创建时消费桌面快捷指令。
+        if (savedInstanceState == null) handleLauncherShortcutIntent(intent) else intent?.removeExtra(LauncherShortcuts.EXTRA_ACTION)
         // 在 Activity 尚未进入 RESUMED 前提前初始化 GeckoRuntime，避免首帧合成（已处于 RESUMED）时
         // GeckoRuntime.init 同步触发 LifecycleListener.onResume 与 GeckoThread 启动产生竞态。
         org.linuxdo.android.net.gecko.GeckoManager.getOrCreateRuntime(applicationContext)
@@ -56,8 +59,9 @@ class MainActivity : ComponentActivity() {
         val sessionStore = (application as App).container.sessionStore
         sessionStore.setAppInForeground(true)
         viewModel.onAppForeground()
-        // 回到前台后由前台服务的协程轮询接管，撤掉最小化兜底闹钟
+        // 回到前台后由前台未读刷新接管，撤掉最小化兜底闹钟与非测试亮屏抢跑
         org.linuxdo.android.service.NotificationKeepAliveService.cancelMinimizedPoll(applicationContext)
+        org.linuxdo.android.service.NotificationKeepAliveService.cancelNonTestQuickPollOnForeground(applicationContext)
         if (sessionStore.isBackgroundNotificationEnabled() && sessionStore.hasSession()) {
             org.linuxdo.android.service.NotificationKeepAliveService.start(applicationContext)
             if (!org.linuxdo.android.service.NotificationHelper.isIgnoringBatteryOptimizations(this) &&
@@ -154,6 +158,13 @@ class MainActivity : ComponentActivity() {
         }
         handleNotificationIntent(intent)
         handleDeepLinkIntent(intent)
+        handleLauncherShortcutIntent(intent)
+    }
+
+    private fun handleLauncherShortcutIntent(intent: Intent?) {
+        val action = LauncherShortcuts.actionFrom(intent) ?: return
+        intent?.removeExtra(LauncherShortcuts.EXTRA_ACTION)
+        viewModel.onLauncherShortcut(action)
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {

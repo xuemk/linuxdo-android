@@ -190,13 +190,17 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.LruCache
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.widget.Toast
+import org.linuxdo.android.ui.design.RegisterGlassHardwareSurface
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -483,6 +487,9 @@ fun TopicDetailScreen(
     onOpenCategory: (Int?, String, String?) -> Unit = { _, _, _ -> },
     onRefreshPost: (Long) -> Unit,
     onSolution: (Long) -> Unit,
+    onToggleSharedIssue: () -> Unit = {},
+    onWithdrawPendingComment: (org.linuxdo.android.data.TopicPendingPost) -> Unit = {},
+    onWithdrawAndEditPendingComment: (org.linuxdo.android.data.TopicPendingPost) -> Unit = {},
     composer: ComposerUiState,
     onOpenComposer: (ComposerTarget) -> Unit,
     onDraftChange: (String) -> Unit,
@@ -519,9 +526,14 @@ fun TopicDetailScreen(
     onOpenExternalLink: (String) -> Unit = {},
     trailing: @Composable () -> Unit = {},
     blockedUsernames: Set<String> = emptySet(),
+    ldcRewardActions: LdcRewardActions? = null,
     initialPosition: TopicReadingPosition? = null,
     onReadingPosition: (TopicReadingPosition) -> Unit = {},
     savedTopicCount: Int = 0,
+    showSavedTopicBall: Boolean = true,
+    floatingBallXRatio: Float = 0.95f,
+    floatingBallYRatio: Float = 1.0f,
+    onFloatingBallPositionChange: (Float, Float) -> Unit = { _, _ -> },
     onOpenSavedTopics: () -> Unit = {},
     onOpenTag: (String) -> Unit = {},
     showTopicScrollbar: Boolean = true,
@@ -576,6 +588,12 @@ fun TopicDetailScreen(
     val previewLoader = org.linuxdo.android.ui.LocalTopicPreviewLoader.current
     var sharePost by remember(topicId) { mutableStateOf<Post?>(null) }
     var historyPost by remember(topicId) { mutableStateOf<Post?>(null) }
+    var pendingCommentWithdrawTarget by remember(topicId) {
+        mutableStateOf<org.linuxdo.android.data.TopicPendingPost?>(null)
+    }
+    var pendingCommentEditTarget by remember(topicId) {
+        mutableStateOf<org.linuxdo.android.data.TopicPendingPost?>(null)
+    }
     var copyingMarkdown by remember(topicId) { mutableStateOf(false) }
     var preparingShare by remember(topicId) { mutableStateOf(false) }
     fun copyMarkdown(postNumber: Int) {
@@ -643,15 +661,17 @@ fun TopicDetailScreen(
         }
     }
     val reportUnknownTag by rememberUpdatedState(onUnknownTag)
+    // 话题列表是顶栏与悬浮胶囊的磨玻璃背景源。
+    val detailHaze = remember { dev.chrisbanes.haze.HazeState() }
     var preparedBodies by remember(topicId) { mutableStateOf(emptyMap<Long, PreparedPostBody>()) }
     val preparationAnchor by remember { derivedStateOf {
-        list.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { postIdFromListKey(it.key) }
+        list.layoutInfo.itemsBelowTopInset().firstNotNullOfOrNull { postIdFromListKey(it.key) }
     } }
     LaunchedEffect(state.posts, active, preparationAnchor, pendingTargetFloor, locateTarget) {
         if (!active) return@LaunchedEffect
         val postsById = state.posts.associateBy { it.id }
         preparedBodies = preparedBodies.filter { (id, body) -> postsById[id]?.let(body::matches) == true }
-        val visibleIds = list.layoutInfo.visibleItemsInfo.mapNotNull { postIdFromListKey(it.key) }.toSet()
+        val visibleIds = list.layoutInfo.itemsBelowTopInset().mapNotNull { postIdFromListKey(it.key) }.toSet()
         val requestedFloor = pendingTargetFloor ?: locateTarget ?: initialPosition?.postNumber
         val targetFloor = requestedFloor?.let { resolveTopicFloor(state.posts, it)?.postNumber }
         val pending = state.posts.filter { post -> preparedBodies[post.id]?.matches(post) != true }
@@ -729,7 +749,8 @@ fun TopicDetailScreen(
     val visiblePostNumbers by remember(rows) { derivedStateOf {
         val layout = list.layoutInfo
         val visibleIds = layout.visibleItemsInfo.filter { item ->
-            val overlap = minOf(item.offset + item.size, layout.viewportEndOffset) - maxOf(item.offset, layout.viewportStartOffset)
+            val overlap = minOf(item.offset + item.size, layout.viewportEndOffset) -
+                maxOf(item.offset, layout.viewportStartOffset + layout.beforeContentPadding)
             overlap > 0
         }.mapNotNull { postIdFromListKey(it.key) }.toSet()
         rows.filter { it.post.id in visibleIds }.map { it.post.postNumber }
@@ -739,7 +760,7 @@ fun TopicDetailScreen(
     } }
     val firstPostId = remember(rows) { rows.firstOrNull { it.post.postNumber == 1 }?.post?.id }
     val firstPostVisible by remember(list, firstPostId) {
-        derivedStateOf { firstPostId != null && list.layoutInfo.visibleItemsInfo.any { postIdFromListKey(it.key) == firstPostId } }
+        derivedStateOf { firstPostId != null && list.layoutInfo.itemsBelowTopInset().any { postIdFromListKey(it.key) == firstPostId } }
     }
     LaunchedEffect(visiblePostNumbers, active) {
         onPostsVisible(if (active) visiblePostNumbers else emptyList())
@@ -775,7 +796,7 @@ fun TopicDetailScreen(
     val hasBottomNavigation = !showTopicScrollbar && effectiveFloorTotal > 3 && !firstPostVisible
     val readingFloorIndicator by remember(rows, list.firstVisibleItemIndex, effectiveFloorTotal, treeView, state.descending) {
         derivedStateOf {
-            val visibleIds = list.layoutInfo.visibleItemsInfo.mapNotNull { postIdFromListKey(it.key) }.toSet()
+            val visibleIds = list.layoutInfo.itemsBelowTopInset().mapNotNull { postIdFromListKey(it.key) }.toSet()
             val visibleRows = rows.filter { it.post.id in visibleIds }
             if (visibleRows.isEmpty()) {
                 val first = rows.firstOrNull()?.post?.postNumber ?: 1
@@ -1024,7 +1045,7 @@ fun TopicDetailScreen(
                 if (index >= 0) {
                     scrollToFloor(index)
                     withFrameNanos { }
-                    if (list.layoutInfo.visibleItemsInfo.none { postIdFromListKey(it.key) == target.id }) {
+                    if (list.layoutInfo.itemsBelowTopInset().none { postIdFromListKey(it.key) == target.id }) {
                         scrollToFloor(index)
                     }
                     if (isUserJump) highlightedPost = target.id
@@ -1165,6 +1186,78 @@ fun TopicDetailScreen(
                     onEdit = { onOpenComposer(ComposerTarget.Edit(topicId, post.id, post.postNumber)) },
                     onDelete = { deleteTarget = post },
                 )
+                if (slice.last && post.postNumber == 1) {
+                    val detailTopic = state.topic
+                    if (detailTopic != null && detailTopic.sharedIssueVisible) {
+                        val marked = detailTopic.userCreatedSharedIssue
+                        val canClick = detailTopic.canCreateSharedIssue
+                        val updating = state.sharedIssueUpdating
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 12.dp),
+                            horizontalArrangement = Arrangement.Start,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(
+                                        if (marked) IosTheme.colors.accent
+                                        else IosTheme.colors.fieldBackground,
+                                    )
+                                    .border(
+                                        width = 0.75.dp,
+                                        color = if (marked) IosTheme.colors.accent else IosTheme.colors.separator.copy(alpha = 0.6f),
+                                        shape = RoundedCornerShape(999.dp),
+                                    )
+                                    .clickable(enabled = !updating && !writeBusy) {
+                                        if (!canClick) {
+                                            noticeToast = "提问作者仅展示共鸣人数"
+                                        } else if (!signedIn) {
+                                            noticeToast = "请先登录后再表态"
+                                        } else {
+                                            onToggleSharedIssue()
+                                        }
+                                    }
+                                    .graphicsLayer { alpha = if (canClick) 1f else 0.68f }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (updating) {
+                                    IosActivityIndicator(diameter = 14.dp)
+                                } else {
+                                    Text("✋", style = IosTheme.type.footnote)
+                                }
+                                Text(
+                                    text = "俺也一样",
+                                    style = IosTheme.type.footnote,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (marked) Color.White else IosTheme.colors.label,
+                                )
+                                if (detailTopic.sharedIssueCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(
+                                                if (marked) Color.White.copy(alpha = 0.22f)
+                                                else IosTheme.colors.accent.copy(alpha = 0.12f),
+                                            )
+                                            .padding(horizontal = 7.dp, vertical = 1.dp),
+                                    ) {
+                                        Text(
+                                            text = detailTopic.sharedIssueCount.toString(),
+                                            style = IosTheme.type.caption,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (marked) Color.White else IosTheme.colors.accent,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (slice.last && showCollapsedSubtreeBar) {
                     val replyLoading = row.unloadedCandidateIds.any { it in state.loadingReplies }
                     val totalHint = maxOf(row.totalSubtreeCount, row.allLoadedCount, post.replyCount, row.childCount)
@@ -1400,6 +1493,8 @@ fun TopicDetailScreen(
         LocalCopyPostMarkdown provides { copyMarkdown(it.postNumber) },
         LocalPostHistory provides { historyPost = it },
         LocalTopicShareActions provides TopicShareActions(::shareFirstPost, { copyMarkdown(1) }, preparingShare, copyingMarkdown),
+        LocalLdcRewardActions provides ldcRewardActions,
+        LocalHazeState provides detailHaze,
     ) {
         Box(
             Modifier
@@ -1435,20 +1530,24 @@ fun TopicDetailScreen(
                     }
                 }
         ) {
-            Column(Modifier.fillMaxSize().background(IosTheme.colors.groupedBackground)) {
-                IosNavBar(title = state.topic?.title ?: title, onBack = onBack, trailing = trailing)
+            // 顶栏浮在列表上方：列表从顶栏下方开始、可以滚入顶栏之下，顶栏对其实时模糊；
+            // 不支持模糊时顶栏是不透明实色，观感与原来顶栏独占一行一致。
+            val topBarDensity = LocalDensity.current
+            var topBarHeightPx by remember { mutableIntStateOf(0) }
+            val topBarHeight = if (topBarHeightPx > 0) with(topBarDensity) { topBarHeightPx.toDp() } else IosMetrics.navBarHeight
+            Box(Modifier.fillMaxSize().background(IosTheme.colors.groupedBackground)) {
                 PullToRefreshBox(
                     isRefreshing = state.refreshing,
                     onRefresh = onRefresh,
                     state = pullState,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxSize(),
                     indicator = {
                         val fraction = pullState.distanceFraction
                         if (state.refreshing || fraction > 0f) {
                             Box(
                                 Modifier
                                     .align(Alignment.TopCenter)
-                                    .padding(top = 12.dp)
+                                    .padding(top = topBarHeight + 12.dp)
                                     .graphicsLayer {
                                         alpha = if (state.refreshing) 1f else min(1f, fraction * 1.4f)
                                     },
@@ -1461,8 +1560,8 @@ fun TopicDetailScreen(
                     Box(Modifier.fillMaxSize()) {
                         LazyColumn(
                             state = list,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 76.dp),
+                            modifier = Modifier.fillMaxSize().appGlassSource(detailHaze),
+                            contentPadding = PaddingValues(top = topBarHeight, bottom = 76.dp),
                         ) {
                             item("title") {
                                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1617,6 +1716,89 @@ fun TopicDetailScreen(
                                     )
                                 }
                             }
+                            val myPendingComments = state.topic?.pendingPosts.orEmpty().filter { it.id > 0L }
+                            if (myPendingComments.isNotEmpty()) {
+                                items(myPendingComments, key = { "pending-comment-${it.id}" }) { pending ->
+                                    val busy = pending.id in state.withdrawingPendingIds
+                                    var expanded by remember(pending.id) { mutableStateOf(false) }
+                                    val bodyText = pending.body.trim()
+                                    val canToggleExpand = bodyText.length > 140 || bodyText.lines().size > 5
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(IosTheme.colors.accent.copy(alpha = 0.08f))
+                                            .border(1.dp, IosTheme.colors.accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                                            .then(if (canToggleExpand) Modifier.clickable { expanded = !expanded } else Modifier)
+                                            .padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = "⏳ 待审评论（仅自己可见）",
+                                                style = IosTheme.type.caption,
+                                                color = IosTheme.colors.accent,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Spacer(Modifier.weight(1f))
+                                            pending.createdAt?.let {
+                                                Text(RelativeTime.format(it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                                            }
+                                        }
+                                        if (bodyText.isNotBlank()) {
+                                            Text(
+                                                text = bodyText,
+                                                style = IosTheme.type.footnote,
+                                                color = IosTheme.colors.label,
+                                                maxLines = if (expanded) Int.MAX_VALUE else 6,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            if (canToggleExpand) {
+                                                Text(
+                                                    text = if (expanded) "收起全文" else "点击展开全文",
+                                                    style = IosTheme.type.caption,
+                                                    color = IosTheme.colors.accent,
+                                                )
+                                            }
+                                            Spacer(Modifier.weight(1f))
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(IosTheme.colors.card)
+                                                    .clickable(enabled = !busy) { pendingCommentWithdrawTarget = pending }
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (busy) "处理中…" else "撤回",
+                                                    style = IosTheme.type.footnote,
+                                                    color = IosTheme.colors.destructive,
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(IosTheme.colors.accent.copy(alpha = 0.14f))
+                                                    .clickable(enabled = !busy) { pendingCommentEditTarget = pending }
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            ) {
+                                                Text(
+                                                    text = "撤回并重改",
+                                                    style = IosTheme.type.footnote,
+                                                    color = IosTheme.colors.accent,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (hasSideNavigation) {
                             TopicFloorScrollbar(
@@ -1632,7 +1814,7 @@ fun TopicDetailScreen(
                                     } else floor
                                     if (target != null) performJumpToFloor(target)
                                 },
-                                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(0.65f),
+                                modifier = Modifier.align(Alignment.CenterEnd).padding(top = topBarHeight).fillMaxHeight(0.65f),
                             )
                         }
 
@@ -1690,10 +1872,15 @@ fun TopicDetailScreen(
                                 },
                             )
                         }
-                        if (savedTopicCount > 0 && !hasBottomNavigation) {
+                        if (savedTopicCount > 0 && showSavedTopicBall && !hasBottomNavigation) {
                             org.linuxdo.android.ui.SavedTopicChip(
-                                savedTopicCount, onOpenSavedTopics,
-                                Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 16.dp),
+                                count = savedTopicCount,
+                                onClick = onOpenSavedTopics,
+                                modifier = Modifier.fillMaxSize(),
+                                initialXRatio = floatingBallXRatio,
+                                initialYRatio = floatingBallYRatio,
+                                onPositionChange = onFloatingBallPositionChange,
+                                hazeState = detailHaze,
                             )
                         }
                         if (canReply) {
@@ -1749,6 +1936,17 @@ fun TopicDetailScreen(
                         }
                     }
                 }
+                IosNavBar(
+                    title = state.topic?.title ?: title,
+                    onBack = onBack,
+                    trailing = trailing,
+                    hazeState = detailHaze,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .onSizeChanged { topBarHeightPx = it.height }
+                        // 顶栏空白处的点击不能穿透到滚在下面的楼层（以前顶栏独占一行，不存在这个问题）。
+                        .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } },
+                )
             }
             if (composer.open) {
                 ComposerSheet(
@@ -1782,6 +1980,42 @@ fun TopicDetailScreen(
     }
     sharePost?.let { post ->
         PostShareSheet(post, state.topic?.title ?: title, topicId) { sharePost = null }
+    }
+    pendingCommentWithdrawTarget?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingCommentWithdrawTarget = null },
+            title = { Text("撤回待审评论？") },
+            text = { Text("撤回后该条评论将从审核队列移除且不会发布。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val current = target
+                    pendingCommentWithdrawTarget = null
+                    onWithdrawPendingComment(current)
+                }) { Text("确认撤回", color = IosTheme.colors.destructive) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCommentWithdrawTarget = null }) { Text("取消") }
+            },
+        )
+    }
+    pendingCommentEditTarget?.let { target ->
+        val known = TopicRepository.lookupPendingReplyTarget(target.id).first
+        val extraHint = if (!known) "\n提示：重启后未保留原引用楼层，撤回后将作为直接回复话题打开。" else ""
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingCommentEditTarget = null },
+            title = { Text("撤回并重新编辑评论？") },
+            text = { Text("将先撤回待审评论，再把原文带回编辑器。$extraHint") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val current = target
+                    pendingCommentEditTarget = null
+                    onWithdrawAndEditPendingComment(current)
+                }) { Text("撤回并重改", color = IosTheme.colors.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCommentEditTarget = null }) { Text("取消") }
+            },
+        )
     }
     historyPost?.let { post ->
         PostRevisionSheet(post) { historyPost = null }
@@ -2473,9 +2707,7 @@ private fun ReadingProgressPill(
     Row(
         modifier = modifier
             .shadow(elevation = 3.dp, shape = RoundedCornerShape(50))
-            .clip(RoundedCornerShape(50))
-            .background(IosTheme.colors.card.copy(alpha = 0.95f))
-            .border(0.5.dp, IosTheme.colors.separator.copy(alpha = 0.5f), RoundedCornerShape(50)),
+            .appGlassEffect(LocalHazeState.current, RoundedCornerShape(50)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // 左半区: 回顶
@@ -2564,10 +2796,14 @@ private fun JumpFloorCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
-            .shadow(12.dp, RoundedCornerShape(20.dp)),
+            .shadow(12.dp, RoundedCornerShape(20.dp))
+            .appGlassEffect(
+                LocalHazeState.current,
+                RoundedCornerShape(20.dp),
+                fallbackColor = IosTheme.colors.card.copy(alpha = 0.98f),
+            ),
         shape = RoundedCornerShape(20.dp),
-        color = IosTheme.colors.card.copy(alpha = 0.98f),
-        border = BorderStroke(0.5.dp, IosTheme.colors.separator.copy(alpha = 0.6f)),
+        color = Color.Transparent,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -4425,6 +4661,8 @@ private fun PostActions(
     val sharePost = LocalSharePost.current
     val copyMarkdown = LocalCopyPostMarkdown.current
     val openHistory = LocalPostHistory.current
+    val rewardActions = LocalLdcRewardActions.current
+    var rewardTarget by remember { mutableStateOf<org.linuxdo.android.net.LdcRewardTarget?>(null) }
     var chooseReaction by remember { mutableStateOf(false) }
     var visibleBoosts by rememberSaveable(post.id) { mutableIntStateOf(8) }
     var deleteId by remember { mutableStateOf<Long?>(null) }
@@ -4557,6 +4795,30 @@ private fun PostActions(
                             onCopyLink()
                         },
                     )
+                    val rewardUserId = post.userId?.takeIf { it > 0L }
+                    if (signedIn && !post.yours && rewardActions != null && rewardUserId != null && post.username.isNotBlank()) {
+                        DropdownMenuItem(
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("🪙", fontSize = 15.sp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("打赏 LDC", color = IosTheme.colors.label)
+                                }
+                            },
+                            enabled = !busy,
+                            onClick = {
+                                showMoreMenu = false
+                                rewardTarget = org.linuxdo.android.net.LdcRewardTarget(
+                                    userId = rewardUserId,
+                                    username = post.username,
+                                    displayName = post.displayName,
+                                    avatarUrl = org.linuxdo.android.data.avatarUrlOf(post.avatarTemplate, 120),
+                                    topicId = post.topicId,
+                                    postId = post.id,
+                                )
+                            },
+                        )
+                    }
                     if (signedIn && canFlag) {
                         DropdownMenuItem(
                             text = {
@@ -4612,6 +4874,10 @@ private fun PostActions(
     error?.let {
         Text(it, style = IosTheme.type.footnote, color = Color(0xFFFF453A))
         IosTextAction("刷新状态", textStyle = IosTheme.type.footnote, onClick = onRefresh)
+    }
+    val activeRewardTarget = rewardTarget
+    if (activeRewardTarget != null && rewardActions != null) {
+        LdcRewardSheet(target = activeRewardTarget, actions = rewardActions, onDismiss = { rewardTarget = null })
     }
     if (post.boosts.isNotEmpty()) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
       val chipBg = if (compact) IosTheme.colors.card else IosTheme.colors.fieldBackground
@@ -5763,30 +6029,121 @@ private fun extractSvgAspectRatio(svg: String): Float? = runCatching {
 private fun isSvgUrl(url: String): Boolean =
     url.substringBefore('#').substringBefore('?').lowercase().endsWith(".svg")
 
+private val releasedWebViews: MutableSet<WebView> =
+    java.util.Collections.newSetFromMap(java.util.WeakHashMap())
+
+/** 帧后安全销毁内联 WebView：同步停载并暂停，延迟至下一主线程消息出列再剥离父视图并 destroy，避开当前渲染帧悬空引用。 */
+internal fun destroyWebViewSafely(webView: WebView?) {
+    if (webView == null) return
+    val mainHandler = Handler(Looper.getMainLooper())
+    val cleanup = Runnable {
+        if (!releasedWebViews.add(webView)) return@Runnable
+        runCatching {
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.onPause()
+        }
+        mainHandler.post {
+            runCatching {
+                (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+                webView.removeAllViews()
+                webView.destroy()
+            }
+        }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run() else mainHandler.post(cleanup)
+}
+
+private fun requiresWebViewForSvg(cleanSvg: String): Boolean {
+    if (hasSvgAnimation(cleanSvg)) return true
+    return cleanSvg.contains("<style", ignoreCase = true) ||
+        cleanSvg.contains("<foreignObject", ignoreCase = true) ||
+        Regex("\\bclass\\s*=", RegexOption.IGNORE_CASE).containsMatchIn(cleanSvg)
+}
+
 @Composable
 private fun InlineSvgView(
     svgMarkup: String,
     modifier: Modifier = Modifier,
 ) {
-    val encodedHtml = remember(svgMarkup) {
-        val clean = sanitizeSvgMarkup(svgMarkup)
+    val cleanSvg = remember(svgMarkup) { sanitizeSvgMarkup(svgMarkup) }
+    var forceWebView by remember(cleanSvg) { mutableStateOf(requiresWebViewForSvg(cleanSvg)) }
+    if (!forceWebView) {
+        val context = LocalContext.current
+        val svgBytes = remember(cleanSvg) { cleanSvg.toByteArray(StandardCharsets.UTF_8) }
+        val model = remember(cleanSvg) {
+            ImageRequest.Builder(context)
+                .data(svgBytes)
+                .decoderFactory(SvgDecoder.Factory())
+                .crossfade(false)
+                .build()
+        }
+        AsyncImage(
+            model = model,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = modifier,
+            onError = { forceWebView = true },
+        )
+    } else {
+        SoftwareSvgWebView(cleanSvg = cleanSvg, modifier = modifier)
+    }
+}
+
+@Composable
+private fun SoftwareSvgWebView(
+    cleanSvg: String,
+    modifier: Modifier = Modifier,
+) {
+    var rendererGone by remember(cleanSvg) { mutableStateOf(false) }
+    if (rendererGone) {
+        Box(modifier, contentAlignment = Alignment.Center) {
+            Text("SVG 渲染进程已隔离", style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+        }
+        return
+    }
+    RegisterGlassHardwareSurface()
+    val encodedHtml = remember(cleanSvg) {
         val html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" +
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
             "<style>" +
             "html,body{margin:0;padding:0;width:100%;background:transparent;overflow:hidden;}" +
             "svg{width:100%!important;height:auto!important;max-width:100%;display:block;}" +
-            "</style></head><body>$clean</body></html>"
+            "</style></head><body>$cleanSvg</body></html>"
         android.util.Base64.encodeToString(
             html.toByteArray(StandardCharsets.UTF_8),
             android.util.Base64.NO_WRAP,
         )
     }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val pageActive = LocalPostPageActive.current
+    var webViewRef by remember(cleanSvg) { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(webViewRef, lifecycle) {
+        val wv = webViewRef
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> wv?.onPause()
+                Lifecycle.Event.ON_RESUME -> if (pageActive) wv?.onResume()
+                else -> {}
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(webViewRef, pageActive) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (pageActive) wv.onResume() else wv.onPause()
+    }
+
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             object : WebView(ctx) {
                 override fun onTouchEvent(event: android.view.MotionEvent?): Boolean = false
             }.apply {
+                setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
@@ -5794,22 +6151,40 @@ private fun InlineSvgView(
                 isFocusable = false
                 settings.apply {
                     javaScriptEnabled = false
+                    blockNetworkLoads = true
                     allowFileAccess = false
                     allowContentAccess = false
                     setSupportZoom(false)
                     defaultTextEncodingName = "UTF-8"
                 }
-                onResume()
+                webViewClient = object : android.webkit.WebViewClient() {
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?,
+                    ): Boolean {
+                        (ctx.applicationContext as? App)?.container?.diagnostics
+                            ?.log("帖内SVG WebView渲染进程退出(didCrash=${detail?.didCrash()})，已隔离降级")
+                        if (webViewRef === view) webViewRef = null
+                        rendererGone = true
+                        destroyWebViewSafely(view)
+                        return true
+                    }
+                }
+                if (pageActive) onResume() else onPause()
                 tag = encodedHtml
+                webViewRef = this
                 loadData(encodedHtml, "text/html; charset=utf-8", "base64")
             }
         },
         update = { webView ->
-            webView.onResume()
             if (webView.tag != encodedHtml) {
                 webView.tag = encodedHtml
                 webView.loadData(encodedHtml, "text/html; charset=utf-8", "base64")
             }
+        },
+        onRelease = { webView ->
+            if (webViewRef === webView) webViewRef = null
+            destroyWebViewSafely(webView)
         },
     )
 }
@@ -5842,7 +6217,9 @@ internal fun CookedContent(
                 is CookedBlock.ImageGrid -> PictureGrid(block, onPicture, postImages)
                 is CookedBlock.Onebox -> OneboxCard(block)
                 is CookedBlock.Poll -> PollCard(block, pollPost?.id)
-                is CookedBlock.Code -> {
+                is CookedBlock.Code -> if (block.isMermaid) {
+                    MermaidDiagramCard(source = block.text, subReply = subReply)
+                } else {
                     if (block.copyText != null) {
                         val clipboard = LocalClipboardManager.current
                         TextButton(onClick = { clipboard.setText(AnnotatedString(block.copyText)) }) {
@@ -6435,6 +6812,15 @@ private class InlineMediaSession(val player: ExoPlayer, val generation: Long, pr
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun stopActiveInlineMedia() {
+    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        InlineMediaSession.stop()
+    } else {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { InlineMediaSession.stop() }
+    }
+}
+
 private val externalMediaCallFactory: okhttp3.Call.Factory by lazy {
     okhttp3.OkHttpClient.Builder()
         .followRedirects(true)
@@ -6513,10 +6899,16 @@ private fun InlineMediaCard(
         val isSiteHost = host == Config.HOST || host.endsWith(".${Config.HOST}") ||
             host == "ldstatic.com" || host.endsWith(".ldstatic.com")
         val callFactory = if (isSiteHost && !forceDirect) container.imageCallFactory else externalMediaCallFactory
-        val dataSource = OkHttpDataSource.Factory(callFactory)
+        val upstreamDataSource = OkHttpDataSource.Factory(callFactory)
             .setUserAgent(container.sessionStore.userAgentOrNull() ?: container.userAgent)
+        val mediaDataSourceFactory: androidx.media3.datasource.DataSource.Factory = container.mediaCacheOrNull()?.let { cache ->
+            androidx.media3.datasource.cache.CacheDataSource.Factory()
+                .setCache(cache)
+                .setUpstreamDataSourceFactory(upstreamDataSource)
+                .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } ?: upstreamDataSource
         val next = ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource)).build().apply {
+            .setMediaSourceFactory(DefaultMediaSourceFactory(mediaDataSourceFactory)).build().apply {
                 setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                     .setContentType(if (video) C.AUDIO_CONTENT_TYPE_MOVIE else C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
                 setHandleAudioBecomingNoisy(true)
@@ -6653,6 +7045,8 @@ private fun InlineMediaCard(
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 private fun NativePlayerView(player: ExoPlayer, modifier: Modifier, keepScreenOn: Boolean) {
+    // PlayerView 默认用 SurfaceView 出画面，模糊采样不到，存在期间磨玻璃退回实色。
+    RegisterGlassHardwareSurface()
     AndroidView(
         factory = { context ->
             PlayerView(context).apply {
@@ -6705,8 +7099,39 @@ private fun SandboxedWebPreview(
         return
     }
     var loading by remember(url) { mutableStateOf(true) }
+    var rendererGone by remember(url) { mutableStateOf(false) }
+    var reloadNonce by remember(url) { mutableIntStateOf(0) }
+    if (rendererGone) {
+        Box(
+            modifier = modifier.background(IosTheme.colors.card),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("网页预览渲染进程已隔离", style = IosTheme.type.footnote, color = IosTheme.colors.secondaryLabel)
+                Text(
+                    "重新加载",
+                    style = IosTheme.type.footnote,
+                    fontWeight = FontWeight.Medium,
+                    color = IosTheme.colors.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            rendererGone = false
+                            loading = true
+                            reloadNonce++
+                        }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        return
+    }
+    RegisterGlassHardwareSurface()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var webViewRef by remember(url) { mutableStateOf<WebView?>(null) }
+    var webViewRef by remember(url, reloadNonce) { mutableStateOf<WebView?>(null) }
 
     DisposableEffect(webViewRef, lifecycle) {
         val wv = webViewRef
@@ -6733,68 +7158,78 @@ private fun SandboxedWebPreview(
     }
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                object : WebView(ctx) {
-                    override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
-                        super.requestDisallowInterceptTouchEvent(if (allowTouchIntercept) disallowIntercept else false)
-                    }
-                }.apply {
-                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    isVerticalScrollBarEnabled = allowTouchIntercept
-                    isHorizontalScrollBarEnabled = allowTouchIntercept
-                    runCatching {
-                        android.webkit.CookieManager.getInstance().setAcceptCookie(true)
-                        android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-                    }
-                    settings.apply {
-                        javaScriptEnabled = true
-                        domStorageEnabled = true
-                        allowFileAccess = false
-                        allowContentAccess = false
-                        mediaPlaybackRequiresUserGesture = false
-                        loadWithOverviewMode = true
-                        useWideViewPort = true
-                        setSupportZoom(allowTouchIntercept)
-                        builtInZoomControls = allowTouchIntercept
-                        displayZoomControls = false
-                        defaultTextEncodingName = "UTF-8"
-                    }
-                    webViewClient = object : android.webkit.WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: android.webkit.WebResourceRequest?,
-                        ): Boolean {
-                            val reqScheme = request?.url?.scheme?.lowercase()
-                            return reqScheme != "http" && reqScheme != "https"
+        key(url, reloadNonce) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    object : WebView(ctx) {
+                        override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
+                            super.requestDisallowInterceptTouchEvent(if (allowTouchIntercept) disallowIntercept else false)
                         }
+                    }.apply {
+                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                        isVerticalScrollBarEnabled = allowTouchIntercept
+                        isHorizontalScrollBarEnabled = allowTouchIntercept
+                        runCatching {
+                            android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+                            android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                        }
+                        settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            allowFileAccess = false
+                            allowContentAccess = false
+                            mediaPlaybackRequiresUserGesture = false
+                            loadWithOverviewMode = true
+                            useWideViewPort = true
+                            setSupportZoom(allowTouchIntercept)
+                            builtInZoomControls = allowTouchIntercept
+                            displayZoomControls = false
+                            defaultTextEncodingName = "UTF-8"
+                        }
+                        webViewClient = object : android.webkit.WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: android.webkit.WebResourceRequest?,
+                            ): Boolean {
+                                val reqScheme = request?.url?.scheme?.lowercase()
+                                return reqScheme != "http" && reqScheme != "https"
+                            }
 
-                        override fun onPageFinished(view: WebView?, loadedUrl: String?) {
-                            loading = false
+                            override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                                loading = false
+                            }
+
+                            override fun onRenderProcessGone(
+                                view: WebView?,
+                                detail: RenderProcessGoneDetail?,
+                            ): Boolean {
+                                val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
+                                (ctx.applicationContext as? App)?.container?.diagnostics
+                                    ?.log("帖内网页预览渲染进程退出(didCrash=${detail?.didCrash()}, host=$host)，已隔离保护")
+                                if (webViewRef === view) webViewRef = null
+                                loading = false
+                                rendererGone = true
+                                destroyWebViewSafely(view)
+                                return true
+                            }
                         }
+                        webViewRef = this
+                        loadUrl(url)
                     }
-                    webViewRef = this
-                    loadUrl(url)
-                }
-            },
-            update = { wv ->
-                if (wv.url != url && wv.originalUrl != url) {
-                    loading = true
-                    wv.loadUrl(url)
-                }
-            },
-            onRelease = { wv ->
-                webViewRef = null
-                runCatching {
-                    wv.stopLoading()
-                    wv.loadUrl("about:blank")
-                    wv.onPause()
-                    wv.removeAllViews()
-                    wv.destroy()
-                }
-            },
-        )
+                },
+                update = { wv ->
+                    if (wv.url != url && wv.originalUrl != url) {
+                        loading = true
+                        wv.loadUrl(url)
+                    }
+                },
+                onRelease = { wv ->
+                    if (webViewRef === wv) webViewRef = null
+                    destroyWebViewSafely(wv)
+                },
+            )
+        }
         if (loading) {
             IosActivityIndicator(diameter = 22.dp)
         }
@@ -6979,6 +7414,7 @@ private fun SandboxedGeckoPreview(
         sessionRef?.setActive(active)
     }
 
+    RegisterGlassHardwareSurface()
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
@@ -10867,6 +11303,15 @@ private data class PostContentSlice(val row: TreePost, val body: PreparedPostBod
     val last: Boolean get() = partIndex == (body?.parts?.lastIndex ?: 0)
     val key: Any get() = if (first) row.post.id else "part/${row.post.id}/$partIndex"
     val blocks: List<CookedBlock> get() = body?.parts?.getOrNull(partIndex).orEmpty()
+}
+
+/**
+ * 顶栏浮在列表上方后，列表顶部留有等高的内容边距；完全落在这段边距里（被顶栏挡住）的条目不算可见，
+ * 可见判定与顶栏独占一行时完全相同。
+ */
+private fun androidx.compose.foundation.lazy.LazyListLayoutInfo.itemsBelowTopInset(): List<androidx.compose.foundation.lazy.LazyListItemInfo> {
+    val top = viewportStartOffset + beforeContentPadding
+    return visibleItemsInfo.filter { it.offset + it.size > top }
 }
 
 private fun postIdFromListKey(key: Any?): Long? = when (key) {

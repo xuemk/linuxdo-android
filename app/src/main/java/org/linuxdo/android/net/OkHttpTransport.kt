@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -80,9 +81,14 @@ class OkHttpTransport(
         return runRequest(request, expectedGeneration = expectedGeneration, isDisposableBeacon = true)
     }
 
-    override suspend fun revalidate(reason: String, failedClearanceFp: String, requestHost: String): Boolean {
+    override suspend fun revalidate(
+        reason: String,
+        failedClearanceFp: String,
+        requestHost: String,
+        invalidateBeforeAcquire: Boolean,
+    ): Boolean {
         diagnostics.recordSilentRevalidation()
-        return browser.clearChallenge("A: $reason", failedClearanceFp, requestHost)
+        return browser.clearChallenge("A: $reason", failedClearanceFp, requestHost, invalidateBeforeAcquire = invalidateBeforeAcquire)
     }
 
     override suspend fun upload(
@@ -149,8 +155,14 @@ class OkHttpTransport(
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .apply {
                 if (withoutRedirects) tag(NoRedirectRequest::class.java, NoRedirectRequest)
+                if (method == "GET" && !present && !isClearanceProbe) {
+                    tag(BackgroundSilentApiRequest::class.java, BackgroundSilentApiRequest)
+                }
                 if (!isConnect) {
                     header("X-Requested-With", "XMLHttpRequest")
+                    header("Sec-Fetch-Site", "same-origin")
+                    header("Sec-Fetch-Mode", "cors")
+                    header("Sec-Fetch-Dest", "empty")
                     if (path.startsWith("/topics/timings")) {
                         // 与官方前端 screen-track 一致：后台心跳不刷新在线状态、不写服务端日志
                         header("Discourse-Background", "true")
@@ -161,11 +173,11 @@ class OkHttpTransport(
                 }
                 if (method != "GET") {
                     method(method, (body ?: "").toRequestBody(contentType.toMediaType()))
-                    header("Origin", Config.BASE_URL)
-                    header("Referer", "${Config.BASE_URL}/")
-                    header("Sec-Fetch-Site", "same-origin")
-                    header("Sec-Fetch-Mode", "cors")
-                    header("Sec-Fetch-Dest", "empty")
+                    if (!method.equals("HEAD", ignoreCase = true)) {
+                        val targetHttpUrl = targetUrl.toHttpUrlOrNull()
+                        val origin = if (targetHttpUrl != null) "${targetHttpUrl.scheme}://${targetHttpUrl.host}" else Config.BASE_URL
+                        header("Origin", origin)
+                    }
                 }
                 if (csrf != null) {
                     header("X-CSRF-Token", csrf)
@@ -213,9 +225,7 @@ class OkHttpTransport(
             isDisposableBeacon = isDisposableBeacon,
         )
         val result = suspendCancellableCoroutine<TransportResult> { continuation ->
-            val requestClient = if (request.tag(NoRedirectRequest::class.java) != null) {
-                withoutSiteRedirects(client)
-            } else client
+            val requestClient = clientForRequestTags(client, request)
             val call = requestClient.newCall(request.newBuilder()
                 .tag(ActiveSessionRequest::class.java, activeTag).build())
             continuation.invokeOnCancellation { call.cancel() }

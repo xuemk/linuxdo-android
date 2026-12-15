@@ -78,6 +78,7 @@ import org.linuxdo.android.ui.screen.PostAction
 import org.linuxdo.android.ui.screen.PostActionIcon
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -100,6 +101,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -120,13 +122,21 @@ import org.linuxdo.android.net.BrowserSession
 import org.linuxdo.android.net.showVerificationSheet
 import org.linuxdo.android.Config
 import org.linuxdo.android.data.HomeFeedType
+import org.linuxdo.android.data.LauncherShortcutAction
 import org.linuxdo.android.data.NotificationPollInterval
 import org.linuxdo.android.data.compactCategoryGroups
 import org.linuxdo.android.ui.design.IosActivityIndicator
 import org.linuxdo.android.ui.design.IosMetrics
 import org.linuxdo.android.ui.design.IosNavBar
 import org.linuxdo.android.ui.design.IosTheme
+import dev.chrisbanes.haze.HazeState
+import org.linuxdo.android.ui.design.LocalFloatingBallIdleAlpha
+import org.linuxdo.android.ui.design.appGlassEffect
+import org.linuxdo.android.ui.design.appGlassSource
 import org.linuxdo.android.ui.nav.IosNavHost
+import org.linuxdo.android.ui.nav.Pane
+import org.linuxdo.android.ui.nav.PaneNavigator
+import org.linuxdo.android.ui.nav.SPLIT_LAYOUT_MIN_WIDTH_DP
 import org.linuxdo.android.ui.nav.NavStack
 import org.linuxdo.android.ui.nav.Route
 import org.linuxdo.android.ui.screen.TopicListScreen
@@ -237,7 +247,42 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
         ThemeMode.Light -> false
         ThemeMode.Dark -> true
     }
+
+    val glassEffectEnabled by viewModel.glassEffectEnabled.collectAsStateWithLifecycle()
+    SideEffect { org.linuxdo.android.ui.design.AppGlass.userEnabled = glassEffectEnabled }
+    val floatingBallIdleAlpha by viewModel.floatingBallIdleAlpha.collectAsStateWithLifecycle()
+
+    // 桌面快捷方式：清缓存与导出日志不依赖登录和导航，启动判定结束即执行；
+    // 其余入口交给 MainNavigation 在可浏览时消费，停在登录页时直接提示先登录。
+    val pendingLauncherShortcut by viewModel.pendingLauncherShortcut.collectAsStateWithLifecycle()
+    var showShortcutDiagnosticsExport by remember { mutableStateOf(false) }
+    val shortcutContext = LocalContext.current
+    LaunchedEffect(pendingLauncherShortcut, state.screen) {
+        val action = pendingLauncherShortcut ?: return@LaunchedEffect
+        if (state.screen == Screen.Boot) return@LaunchedEffect
+        when {
+            action == LauncherShortcutAction.ClearCache -> {
+                viewModel.consumeLauncherShortcut(action)
+                viewModel.clearLocalCachesFromShortcut()
+            }
+            action == LauncherShortcutAction.ExportDiagnostics -> {
+                viewModel.consumeLauncherShortcut(action)
+                showShortcutDiagnosticsExport = true
+            }
+            state.screen == Screen.Login -> {
+                viewModel.consumeLauncherShortcut(action)
+                Toast.makeText(shortcutContext, "请先登录账号后再使用「${action.title}」", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     IosTheme(dark = dark, skinPreset = skinPreset, fontScale = fontScale) {
+        if (showShortcutDiagnosticsExport) {
+            org.linuxdo.android.ui.screen.DiagnosticsExportDialog(
+                exportBundle = viewModel::buildDiagnosticsExport,
+                onDismiss = { showShortcutDiagnosticsExport = false },
+            )
+        }
         Box(
             Modifier
                 .fillMaxSize()
@@ -249,7 +294,9 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
         ) {
             // 验证期间保留导航的组合身份，返回后恢复原页面与滚动位置。
             if (state.username != null || state.screen == Screen.List) {
-                key(state.username) { MainNavigation(state, viewModel, lifecycle) }
+                CompositionLocalProvider(LocalFloatingBallIdleAlpha provides floatingBallIdleAlpha) {
+                    key(state.username) { MainNavigation(state, viewModel, lifecycle) }
+                }
             }
 
             if (state.screen == Screen.Boot) BootScreen()
@@ -290,6 +337,8 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
                     onDismissRiskControl = viewModel::dismissRiskControlDialog,
                     onCancelWebAuth = viewModel::cancelWebAuth,
                     onCancel = if (viewModel.canCancelAddAccount()) viewModel::cancelAddAccount else null,
+                    onQrLogin = viewModel::loginWithQrPayload,
+                    exportDiagnosticsBundle = viewModel::buildDiagnosticsExport,
                 )
             }
 
@@ -691,6 +740,19 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
     var messageSubTab by rememberSaveable { mutableIntStateOf(0) } // 0: 通知(默认), 1: 聊天
     val holder = rememberSaveableStateHolder()
     val stack = stacks.getValue(selected)
+    // 主内容区登记为磨玻璃背景源，底栏与全局悬浮胶囊（兄弟节点）从这里采样。
+    val mainHaze = remember { HazeState() }
+    // ── 平板 / 折叠屏左右分栏：窗口宽度 >= 680dp 且开关开启时，话题详情放进右栏 ──
+    val splitLayoutEnabled by viewModel.splitLayoutEnabled.collectAsStateWithLifecycle()
+    val splitPaneFraction by viewModel.splitPaneFraction.collectAsStateWithLifecycle()
+    val wideWindow = LocalConfiguration.current.screenWidthDp >= SPLIT_LAYOUT_MIN_WIDTH_DP
+    var splitTemporarilySingle by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(wideWindow) { if (!wideWindow) splitTemporarilySingle = false }
+    val splitActive = splitLayoutEnabled && wideWindow && !splitTemporarilySingle
+    /** 页面之外（通知、剪贴板、快捷方式、弹层）发起的导航统一走左栏导航器：话题进右栏，其他页面留在左栏。 */
+    fun primaryNavigatorOf(tab: MainTab) = PaneNavigator(stacks.getValue(tab), Pane.Primary, splitActive)
+    val primaryNav = primaryNavigatorOf(selected)
+    val splitDetailOpen = splitActive && PaneNavigator.splitIndexOf(stack.entries, true) < stack.entries.size
     val scrollToTopRequest = scrollRequests.getValue(selected).intValue
     val feedStates by viewModel.feedStates.collectAsStateWithLifecycle()
     val details by viewModel.details.collectAsStateWithLifecycle()
@@ -716,6 +778,9 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
     val composer by viewModel.composer.collectAsStateWithLifecycle()
     val topicCreator by viewModel.topicCreator.collectAsStateWithLifecycle()
     val drafts by viewModel.drafts.collectAsStateWithLifecycle()
+    val pendingPosts by viewModel.pendingPosts.collectAsStateWithLifecycle()
+    val inviteLinks by viewModel.inviteLinks.collectAsStateWithLifecycle()
+    val exportSheetState by viewModel.exportSheetState.collectAsStateWithLifecycle()
     val accountState by viewModel.accounts.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val userCard by viewModel.userCard.collectAsStateWithLifecycle()
@@ -733,12 +798,14 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
     val topicSortAscending by viewModel.topicSortAscending.collectAsStateWithLifecycle()
     val floatingBallEnabled by viewModel.floatingBallEnabled.collectAsStateWithLifecycle()
     val floatingBallActions by viewModel.floatingBallActions.collectAsStateWithLifecycle()
+    val launcherShortcutActions by viewModel.launcherShortcutActions.collectAsStateWithLifecycle()
     val floatingBallXRatio by viewModel.floatingBallXRatio.collectAsStateWithLifecycle()
     val floatingBallYRatio by viewModel.floatingBallYRatio.collectAsStateWithLifecycle()
     val floatingBallOnRight by viewModel.floatingBallOnRight.collectAsStateWithLifecycle()
     val treeView by viewModel.treeView.collectAsStateWithLifecycle()
     val fontScale by viewModel.fontScale.collectAsStateWithLifecycle()
     val showTopicScrollbar by viewModel.showTopicScrollbar.collectAsStateWithLifecycle()
+    val glassEffectEnabled by viewModel.glassEffectEnabled.collectAsStateWithLifecycle()
     val syncReadProgress by viewModel.syncReadProgress.collectAsStateWithLifecycle()
     val showUnreadDot by viewModel.showUnreadDot.collectAsStateWithLifecycle()
     val unreadDotPosition by viewModel.unreadDotPosition.collectAsStateWithLifecycle()
@@ -778,6 +845,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
     val isSelfHealing by viewModel.isSelfHealing.collectAsStateWithLifecycle()
     val feedGraphicMode by viewModel.feedGraphicMode.collectAsStateWithLifecycle()
     val feedDisplayMode by viewModel.feedDisplayMode.collectAsStateWithLifecycle()
+    val listCoverGuardMode by viewModel.listCoverGuardMode.collectAsStateWithLifecycle()
     val blockedUsers by viewModel.blockedUsers.collectAsStateWithLifecycle()
     val blockedUsernameSet = remember(blockedUsers) { blockedUsers.map { it.username.lowercase() }.toSet() }
     val savedTopics by viewModel.savedTopics.collectAsStateWithLifecycle()
@@ -806,7 +874,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                 fromNotification = true,
             )
         } else {
-            stack.push(Route.TopicDetail(target.topicId, "", target.postNumber))
+            primaryNavigatorOf(MainTab.Latest).push(Route.TopicDetail(target.topicId, "", target.postNumber))
         }
         viewModel.clearPendingNotificationTarget()
     }
@@ -845,8 +913,10 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
     }
     var detailOverlay by rememberSaveable { mutableStateOf(false) }
     var showConnectSheet by rememberSaveable { mutableStateOf(false) }
+    var exportSheetTopicId by rememberSaveable { mutableStateOf<Long?>(null) }
     var privateMessageRecipient by rememberSaveable { mutableStateOf<String?>(null) }
     var globalBrowserUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    var showQrLoginShare by remember { mutableStateOf(false) }
     var browserAccountId by remember { mutableStateOf(savedTopicsUserId) }
     LaunchedEffect(savedTopicsUserId, accountState.switching) {
         if (browserAccountId != savedTopicsUserId || accountState.switching) {
@@ -856,21 +926,22 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
         browserAccountId = savedTopicsUserId
     }
     val contentObscured = topicCreator.open || composer.open || detailOverlay || showSavedTopics || topicSearch.open || metadataEditor.open ||
-        showConnectSheet || globalBrowserUrl != null || privateMessageRecipient != null || accountState.switching ||
+        showConnectSheet || exportSheetTopicId != null || globalBrowserUrl != null || privateMessageRecipient != null || accountState.switching ||
         userCard.loading || userCard.user != null || userCard.error != null
     val visibleRoute = stack.current
+    val probeRoute = if (splitActive) primaryNav.current else visibleRoute
     val navigationLifecycleState by lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     val listForeground = navigationLifecycleState.isAtLeast(Lifecycle.State.RESUMED) && !contentObscured
-    DisposableEffect(lifecycle, visibleRoute, browsing, contentObscured, state.homeFeed) {
+    DisposableEffect(lifecycle, probeRoute, visibleRoute, browsing, contentObscured, state.homeFeed) {
         fun updateProbeVisibility() {
-            val category = visibleRoute as? Route.CategoryTopics
+            val category = probeRoute as? Route.CategoryTopics
             val visible = browsing && !contentObscured &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                (visibleRoute == Route.TopicList || category != null)
+                (probeRoute == Route.TopicList || category != null)
             viewModel.setAutoProbeVisible(visible, category?.categoryId, category?.slug)
             val previewVisible = browsing && !contentObscured &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                (visibleRoute == Route.TopicList || category != null || visibleRoute is Route.TagTopics)
+                (probeRoute == Route.TopicList || category != null || probeRoute is Route.TagTopics)
             viewModel.setPreviewListVisible(previewVisible)
         }
         val observer = LifecycleEventObserver { _, _ -> updateProbeVisibility() }
@@ -884,7 +955,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
     }
     val openNotifications = {
         messageSubTab = 0
-        if (stack.current != Route.Notifications) stack.push(Route.Notifications)
+        if (primaryNav.current != Route.Notifications) primaryNav.push(Route.Notifications)
         viewModel.loadProfile(org.linuxdo.android.data.ProfileSection.Notifications, refresh = true)
         viewModel.refreshUnread(force = true)
     }
@@ -909,11 +980,116 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
         stacks.getValue(MainTab.Messages).popToRoot()
     }
 
+    val ldcRewardActions = remember(viewModel) {
+        org.linuxdo.android.ui.screen.LdcRewardActions(
+            maskedClientId = viewModel::ldcRewardMaskedClientId,
+            saveCredentials = viewModel::saveLdcRewardCredentials,
+            clearCredentials = viewModel::clearLdcRewardCredentials,
+            cooldownSeconds = viewModel::ldcRewardCooldownSeconds,
+            distribute = viewModel::distributeLdcReward,
+            openUrl = { url -> globalBrowserUrl = url },
+        )
+    }
+
+    // ── 桌面长按快捷方式路由：可浏览时单次消费，页面压在首页栈顶，返回键回到原先所在页面 ──
+    val pendingLauncherShortcut by viewModel.pendingLauncherShortcut.collectAsStateWithLifecycle()
+    var launcherSortRequested by remember { mutableStateOf(false) }
+    var pendingWelfareJump by remember { mutableStateOf(false) }
+    var welfareCategoriesRequested by remember { mutableStateOf(false) }
+    LaunchedEffect(pendingLauncherShortcut, browsing) {
+        val action = pendingLauncherShortcut ?: return@LaunchedEffect
+        if (!browsing) return@LaunchedEffect
+        // 清缓存与导出日志由 AppShell 顶层处理。
+        if (action == LauncherShortcutAction.ClearCache || action == LauncherShortcutAction.ExportDiagnostics) return@LaunchedEffect
+        viewModel.consumeLauncherShortcut(action)
+        val username = state.username
+        if (action.requiresLogin && username.isNullOrBlank()) {
+            Toast.makeText(context, "请先登录账号后再使用「${action.title}」", Toast.LENGTH_SHORT).show()
+            return@LaunchedEffect
+        }
+        globalBrowserUrl = null
+        showConnectSheet = false
+        showSavedTopics = false
+        val latestStack = stacks.getValue(MainTab.Latest)
+        fun pushOnLatest(route: Route) {
+            selected = MainTab.Latest
+            if (latestStack.current != route) primaryNavigatorOf(MainTab.Latest).push(route)
+        }
+        val user = username.orEmpty()
+        when (action) {
+            LauncherShortcutAction.WelfareCategory -> {
+                selected = MainTab.Latest
+                welfareCategoriesRequested = false
+                pendingWelfareJump = true
+            }
+            LauncherShortcutAction.LdcStore -> globalBrowserUrl = org.linuxdo.android.ui.screen.ProfileWebApp.Store.url
+            LauncherShortcutAction.Connect -> showConnectSheet = true
+            LauncherShortcutAction.CreateTopic -> viewModel.openTopicCreator(null)
+            LauncherShortcutAction.Sort -> {
+                selected = MainTab.Latest
+                latestStack.popToRoot()
+                launcherSortRequested = true
+            }
+            LauncherShortcutAction.Bookmarks -> pushOnLatest(Route.UserTopics(user, "我的收藏", isBookmark = true))
+            LauncherShortcutAction.Following -> pushOnLatest(Route.FollowList(user))
+            LauncherShortcutAction.Likes -> pushOnLatest(Route.UserReplies(user, "我的点赞", filter = "1"))
+            LauncherShortcutAction.Replies -> pushOnLatest(Route.UserReplies(user, "我的回复", filter = "5"))
+            LauncherShortcutAction.History -> pushOnLatest(Route.BrowsingHistory)
+            LauncherShortcutAction.Chat -> openChatInMessages()
+            LauncherShortcutAction.Drafts -> pushOnLatest(Route.Drafts)
+            LauncherShortcutAction.Search -> selected = MainTab.Search
+            LauncherShortcutAction.Categories -> selected = MainTab.Categories
+            LauncherShortcutAction.Apps -> globalBrowserUrl = org.linuxdo.android.ui.screen.LINUXDO_APPS_PLAZA_URL
+            LauncherShortcutAction.LdcMail -> globalBrowserUrl = org.linuxdo.android.ui.screen.ProfileWebApp.Mail.url
+            LauncherShortcutAction.PendingPosts -> pushOnLatest(Route.PendingPosts)
+            LauncherShortcutAction.ClearCache, LauncherShortcutAction.ExportDiagnostics -> Unit
+        }
+    }
+    // 福利羊毛按真实分类 slug / 名称解析，不写死分类 ID；冷启动时分类未加载就先单次加载。
+    LaunchedEffect(pendingWelfareJump, categories.loaded, categories.loading) {
+        if (!pendingWelfareJump) return@LaunchedEffect
+        if (!categories.loaded) {
+            if (categories.loading) return@LaunchedEffect
+            if (!welfareCategoriesRequested) {
+                welfareCategoriesRequested = true
+                viewModel.loadCategories()
+                // 加载状态一旦变化本协程就会被重启；若被冷却等原因直接拒绝而毫无变化，超时后兜底。
+                delay(8_000L)
+            }
+            pendingWelfareJump = false
+            Toast.makeText(context, "分类加载失败，已打开全部分类", Toast.LENGTH_SHORT).show()
+            selected = MainTab.Categories
+            return@LaunchedEffect
+        }
+        pendingWelfareJump = false
+        val all = org.linuxdo.android.data.flattenCategories(categories.items)
+        val welfare = all.firstOrNull { it.slug.equals("welfare", ignoreCase = true) }
+            ?: all.firstOrNull { it.name.contains("福利羊毛") }
+            ?: all.firstOrNull { it.name.contains("福利") || it.name.contains("羊毛") }
+        if (welfare != null) {
+            selected = MainTab.Latest
+            val route = Route.CategoryTopics(welfare.id, welfare.slug, welfare.name)
+            val latestStack = stacks.getValue(MainTab.Latest)
+            if (latestStack.current != route) primaryNavigatorOf(MainTab.Latest).push(route)
+        } else {
+            Toast.makeText(context, "未找到福利羊毛分类，已打开全部分类", Toast.LENGTH_SHORT).show()
+            selected = MainTab.Categories
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().appGlassSource(mainHaze)) {
             holder.SaveableStateProvider(selected.name) {
                 key(selected) {
-                    IosNavHost(stack, interactive = browsing && !topicCreator.open && !showSavedTopics && !topicSearch.open && !metadataEditor.open) { route ->
+                    // 页面内容里的 stack 是当前所在栏的导航器（有意遮蔽外层 NavStack），
+                    // 同一份路由代码放在左栏或右栏都能正确压栈与返回。
+                    IosNavHost(
+                        stack,
+                        interactive = browsing && !topicCreator.open && !showSavedTopics && !topicSearch.open && !metadataEditor.open,
+                        split = splitActive,
+                        splitFraction = splitPaneFraction,
+                        onSplitFractionChange = viewModel::setSplitPaneFraction,
+                    ) { route, stack ->
                         val active = browsing && stack.current == route
                         // 仅回写标题时保持加载身份，避免保存后重新按阅读游标跳楼。
                         val routeLoadIdentity = if (route is Route.TopicDetail) route.copy(title = "") else route
@@ -956,6 +1132,11 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     if (!categories.loaded && !categories.loading) viewModel.loadCategories()
                                     viewModel.loadDrafts(refresh = true)
                                 }
+                                Route.PendingPosts -> {
+                                    if (!categories.loaded && !categories.loading) viewModel.loadCategories()
+                                    viewModel.loadPendingPosts()
+                                }
+                                Route.InviteLinks -> viewModel.loadPendingInvites()
                                 Route.Chat -> viewModel.loadChatChannels()
                                 is Route.FollowList -> viewModel.loadFollowing(route.username)
                                 else -> Unit
@@ -967,6 +1148,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                 state = state.latest,
                                 feedGraphicMode = feedGraphicMode,
                                 feedDisplayMode = feedDisplayMode,
+                                listCoverGuardMode = listCoverGuardMode,
                                 showTopicUnreadDot = showTopicUnreadDot,
                                 topicUnreadDotPosition = topicUnreadDotPosition,
                                 blockedUsernames = blockedUsernameSet,
@@ -981,6 +1163,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                 },
                                 onPrefetchExcerpt = viewModel::prefetchTopicExcerpt,
                                 onPrefetchExcerpts = viewModel::prefetchTopicExcerpts,
+                                onSyncVisibleCounters = viewModel::syncVisibleTopicCounters,
                                 onScrollBusyChanged = viewModel::setTopicListScrollBusy,
                                 onBarsVisibilityChange = viewModel::setBottomBarVisible,
                                 barsVisible = isBottomBarVisible,
@@ -1007,12 +1190,16 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                 sortOrder = topicSortOrder,
                                 sortAscending = topicSortAscending,
                                 onSortChange = { viewModel.setTopicSort(it) },
+                                sortDialogRequested = launcherSortRequested && active,
+                                onSortDialogRequestConsumed = { launcherSortRequested = false },
                                 floatingBallEnabled = floatingBallEnabled,
                                 floatingBallActions = floatingBallActions,
                                 floatingBallXRatio = floatingBallXRatio,
                                 floatingBallYRatio = floatingBallYRatio,
                                 floatingBallOnRight = floatingBallOnRight,
                                 onFloatingBallPositionChange = viewModel::updateFloatingBallPosition,
+                                savedTopicCount = savedTopics.size,
+                                onOpenSavedTopics = { showSavedTopics = true },
                                 onNavigateToDrafts = { stack.push(Route.Drafts) },
                                 onNavigateToSearch = { selected = MainTab.Search },
                                 onNavigateToCategories = { selected = MainTab.Categories },
@@ -1077,6 +1264,10 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     initialPosition = route.savedPosition,
                                     onReadingPosition = { viewModel.updateSavedTopicPosition(savedTopicsUserId, route.topicId, it) },
                                     savedTopicCount = savedTopics.size,
+                                    showSavedTopicBall = !splitDetailOpen,
+                                    floatingBallXRatio = floatingBallXRatio,
+                                    floatingBallYRatio = floatingBallYRatio,
+                                    onFloatingBallPositionChange = viewModel::updateFloatingBallPosition,
                                     onOpenSavedTopics = { showSavedTopics = true },
                                     onBack = { stack.pop() },
                                     onRetry = { viewModel.retryTopic(route.topicId, resumePostNumber) },
@@ -1118,6 +1309,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     },
                                     onRefreshPost = { viewModel.refreshPost(route.topicId, it) },
                                     onSolution = { viewModel.setSolution(route.topicId, it) },
+                                    onToggleSharedIssue = { viewModel.toggleSharedIssue(route.topicId) },
                                     composer = composer,
                                     onOpenComposer = viewModel::openComposer,
                                     onDraftChange = viewModel::updateDraft,
@@ -1136,96 +1328,31 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     onOpenTag = { tag -> stack.push(Route.TagTopics(tag)) },
                                     active = isForeground,
                                     trailing = {
-                                        var more by remember { mutableStateOf(false) }
-                                        val shareActions = org.linuxdo.android.ui.screen.LocalTopicShareActions.current
-                                        Box {
-                                            TextButton(onClick = { more = true }, modifier = Modifier.width(44.dp)) {
-                                                Text("⋯", color = IosTheme.colors.accent, fontSize = 22.sp)
-                                            }
-                                            androidx.compose.material3.DropdownMenu(
-                                                expanded = more, onDismissRequest = { more = false },
-                                                containerColor = if (IosTheme.colors.isDark) IosTheme.colors.card else Color.White,
-                                                tonalElevation = 0.dp,
-                                                modifier = Modifier.background(if (IosTheme.colors.isDark) IosTheme.colors.card else Color.White),
-                                            ) {
-                                                val isSaved = savedTopics.any { it.topicId == route.topicId }
-                                                androidx.compose.material3.DropdownMenuItem(
-                                                    text = {
-                                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                                            PostActionIcon(PostAction.Bookmark, isSaved, modifier = Modifier.size(18.dp))
-                                                            Spacer(Modifier.width(8.dp))
-                                                            Text(
-                                                                text = if (isSaved) "已暂存" else "话题暂存",
-                                                                color = if (isSaved) IosTheme.colors.accent else IosTheme.colors.label,
-                                                            )
-                                                        }
-                                                    },
-                                                    enabled = savedTopicsUserId > 0L && !savedTopicsBusy && details[route.topicId]?.topic != null,
-                                                    onClick = {
-                                                        more = false
-                                                        if (isSaved) showSavedTopics = true else viewModel.saveTopic(savedTopicsUserId, route.topicId)
-                                                    },
-                                                )
-                                                if (details[route.topicId]?.topic?.details?.canEdit == true) {
-                                                    androidx.compose.material3.DropdownMenuItem(
-                                                        text = {
-                                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                                PostActionIcon(PostAction.Edit, false, modifier = Modifier.size(18.dp))
-                                                                Spacer(Modifier.width(8.dp))
-                                                                Text("话题编辑", color = IosTheme.colors.label)
-                                                            }
-                                                        },
-                                                        onClick = {
-                                                            more = false
-                                                            viewModel.openTopicMetadataEditor(route.topicId)
-                                                        },
-                                                    )
+                                        val topicDetail = details[route.topicId]?.topic
+                                        TopicDetailMoreMenu(
+                                            isSaved = savedTopics.any { it.topicId == route.topicId },
+                                            saveEnabled = savedTopicsUserId > 0L && !savedTopicsBusy && topicDetail != null,
+                                            canEdit = topicDetail?.details?.canEdit == true,
+                                            showSplitToggle = wideWindow && splitLayoutEnabled,
+                                            splitActive = splitActive,
+                                            exportEnabled = topicDetail != null,
+                                            onSaveClick = {
+                                                if (savedTopics.any { it.topicId == route.topicId }) {
+                                                    showSavedTopics = true
+                                                } else {
+                                                    viewModel.saveTopic(savedTopicsUserId, route.topicId)
                                                 }
-                                                androidx.compose.material3.DropdownMenuItem(
-                                                    text = {
-                                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                                            PostActionIcon(PostAction.Search, false, modifier = Modifier.size(18.dp))
-                                                            Spacer(Modifier.width(8.dp))
-                                                            Text("帖内搜索", color = IosTheme.colors.label)
-                                                        }
-                                                    },
-                                                    onClick = {
-                                                        more = false
-                                                        viewModel.openTopicSearch(route.topicId, details[route.topicId]?.topic?.title ?: route.title)
-                                                    },
-                                                )
-                                                shareActions?.let { actions ->
-                                                    androidx.compose.material3.DropdownMenuItem(
-                                                        text = {
-                                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                                PostActionIcon(PostAction.Share, false, modifier = Modifier.size(18.dp))
-                                                                Spacer(Modifier.width(8.dp))
-                                                                Text(if (actions.shareLoading) "正在生成分享图…" else "生成分享图", color = IosTheme.colors.label)
-                                                            }
-                                                        },
-                                                        enabled = !actions.shareLoading,
-                                                        onClick = {
-                                                            more = false
-                                                            actions.onShareImage()
-                                                        },
-                                                    )
-                                                    androidx.compose.material3.DropdownMenuItem(
-                                                        text = {
-                                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                                PostActionIcon(PostAction.Markdown, false, modifier = Modifier.size(18.dp))
-                                                                Spacer(Modifier.width(8.dp))
-                                                                Text(if (actions.copyLoading) "正在复制…" else "复制 Markdown 原文", color = IosTheme.colors.label)
-                                                            }
-                                                        },
-                                                        enabled = !actions.copyLoading,
-                                                        onClick = {
-                                                            more = false
-                                                            actions.onCopyMarkdown()
-                                                        },
-                                                    )
-                                                }
-                                            }
-                                        }
+                                            },
+                                            onEditClick = { viewModel.openTopicMetadataEditor(route.topicId) },
+                                            onToggleSplit = { splitTemporarilySingle = splitActive },
+                                            onSearchClick = {
+                                                viewModel.openTopicSearch(route.topicId, topicDetail?.title ?: route.title)
+                                            },
+                                            onExportClick = {
+                                                viewModel.refreshExportSheetState()
+                                                exportSheetTopicId = route.topicId
+                                            },
+                                        )
                                     },
                                     onToggleOrder = { viewModel.toggleCommentOrder(route.topicId) },
                                     onPostsVisible = { viewModel.onPostsVisible(route.topicId, it) },
@@ -1243,7 +1370,10 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     onSubmitFlag = { postId, reasonId, message ->
                                         viewModel.submitFlag(route.topicId, postId, reasonId, message)
                                     },
+                                    onWithdrawPendingComment = { viewModel.withdrawTopicPendingComment(route.topicId, it) },
+                                    onWithdrawAndEditPendingComment = { viewModel.withdrawAndEditTopicPendingComment(route.topicId, it) },
                                     blockedUsernames = blockedUsernameSet,
+                                    ldcRewardActions = ldcRewardActions,
                                 )
                             }
                             Route.CategoryList -> {
@@ -1286,6 +1416,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     state = topicState,
                                     feedGraphicMode = feedGraphicMode,
                                     feedDisplayMode = feedDisplayMode,
+                                    listCoverGuardMode = listCoverGuardMode,
                                     showTopicUnreadDot = showTopicUnreadDot,
                                     topicUnreadDotPosition = topicUnreadDotPosition,
                                     blockedUsernames = blockedUsernameSet,
@@ -1300,6 +1431,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     },
                                     onPrefetchExcerpt = viewModel::prefetchTopicExcerpt,
                                     onPrefetchExcerpts = viewModel::prefetchTopicExcerpts,
+                                    onSyncVisibleCounters = viewModel::syncVisibleTopicCounters,
                                     onScrollBusyChanged = viewModel::setTopicListScrollBusy,
                                     onBarsVisibilityChange = viewModel::setBottomBarVisible,
                                     barsVisible = isBottomBarVisible,
@@ -1319,6 +1451,8 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     floatingBallYRatio = floatingBallYRatio,
                                     floatingBallOnRight = floatingBallOnRight,
                                     onFloatingBallPositionChange = viewModel::updateFloatingBallPosition,
+                                    savedTopicCount = savedTopics.size,
+                                    onOpenSavedTopics = { showSavedTopics = true },
                                     onNavigateToDrafts = { stack.push(Route.Drafts) },
                                     onNavigateToSearch = { selected = MainTab.Search },
                                     onNavigateToCategories = { selected = MainTab.Categories },
@@ -1366,6 +1500,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     state = categoryTopics[route.categoryId] ?: TopicListUiState(),
                                     feedGraphicMode = feedGraphicMode,
                                     feedDisplayMode = feedDisplayMode,
+                                    listCoverGuardMode = listCoverGuardMode,
                                     showTopicUnreadDot = showTopicUnreadDot,
                                     topicUnreadDotPosition = topicUnreadDotPosition,
                                     blockedUsernames = blockedUsernameSet,
@@ -1380,6 +1515,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     },
                                     onPrefetchExcerpt = viewModel::prefetchTopicExcerpt,
                                     onPrefetchExcerpts = viewModel::prefetchTopicExcerpts,
+                                    onSyncVisibleCounters = viewModel::syncVisibleTopicCounters,
                                     onScrollBusyChanged = viewModel::setTopicListScrollBusy,
                                     onBarsVisibilityChange = viewModel::setBottomBarVisible,
                                     barsVisible = isBottomBarVisible,
@@ -1415,6 +1551,8 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     floatingBallYRatio = floatingBallYRatio,
                                     floatingBallOnRight = floatingBallOnRight,
                                     onFloatingBallPositionChange = viewModel::updateFloatingBallPosition,
+                                    savedTopicCount = savedTopics.size,
+                                    onOpenSavedTopics = { showSavedTopics = true },
                                     onNavigateToDrafts = { stack.push(Route.Drafts) },
                                     onNavigateToSearch = { selected = MainTab.Search },
                                     onNavigateToCategories = { selected = MainTab.Categories },
@@ -1471,69 +1609,18 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                 onClearHistory = viewModel::clearSearchHistory,
                             )
 
-                            Route.Profile -> ProfileScreen(state.username, profile, viewModel::loadProfile,
-                                onOpenTopic = { id, title, postNumber ->
-                                    val currentRoute = stack.current
-                                    if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
-                                        viewModel.loadTopic(
-                                            id,
-                                            postNumber = postNumber,
-                                            resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
-                                        )
-                                    } else {
-                                        stack.push(Route.TopicDetail(id, title, postNumber))
-                                    }
-                                },
-                                onOpenUserTopics = { username, title, isBookmark ->
-                                    stack.push(Route.UserTopics(username, title, isBookmark))
-                                },
-                                onOpenUserReplies = { username ->
-                                    stack.push(Route.UserReplies(username))
-                                },
-                                onOpenUserActions = { username, title, filter ->
-                                    stack.push(Route.UserReplies(username, title, filter))
-                                },
-                                draftCount = drafts.items.size.toString(),
-                                onOpenDrafts = { stack.push(Route.Drafts) },
-                                onDiagnostics = { stack.push(Route.Diagnostics) },
-                                onSettings = { stack.push(Route.Settings) },
-                                accountState = accountState,
-                                onRefreshAccounts = viewModel::refreshAccounts,
-                                onSwitchAccount = viewModel::switchAccount,
-                                onRemoveAccount = viewModel::removeAccount,
-                                onAddAccount = viewModel::addAccount,
-                                onOpenConnect = { showConnectSheet = true },
-                                onOpenHistory = { stack.push(Route.BrowsingHistory) },
-                                onOpenFollowing = { state.username?.let { stack.push(Route.FollowList(it)) } },
-                                onOpenChat = openChatInMessages,
-                                onOpenBlacklist = { stack.push(Route.Blacklist) },
-                                onOpenLdcStore = { globalBrowserUrl = org.linuxdo.android.ui.screen.ProfileWebApp.Store.url },
-                                onOpenLdcMail = { globalBrowserUrl = org.linuxdo.android.ui.screen.ProfileWebApp.Mail.url },
-                                onOpenAppsPlaza = { globalBrowserUrl = org.linuxdo.android.ui.screen.LINUXDO_APPS_PLAZA_URL },
-                                onOpenUser = { username, primaryAvatar, staticAvatar ->
-                                    stack.push(Route.UserProfile(username, primaryAvatar, staticAvatar))
-                                },
-                                onComposePrivateMessage = { recipient -> privateMessageRecipient = recipient },
-                                onLogout = viewModel::logout,
-                                userBadges = userBadges,
-                                isUserBadgesLoading = isUserBadgesLoading,
-                                onRefreshUserBadges = viewModel::loadUserBadges,
-                                cdkScore = cdkScoreState.score.takeIf {
-                                    cdkScoreState.username.equals(state.username, ignoreCase = true)
-                                },
-                                onLoadCdkScore = { viewModel.loadCdkScore() },
-                                cdkNeedsAuthorization = cdkScoreState.needsAuthorization &&
-                                    cdkScoreState.username.equals(state.username, ignoreCase = true),
-                                cdkLoading = cdkScoreState.loading &&
-                                    cdkScoreState.username.equals(state.username, ignoreCase = true),
-                                onAuthorizeCdk = viewModel::authorizeCdk,
+                            Route.Profile -> ProfileRoute(
+                                state = state,
+                                viewModel = viewModel,
+                                stack = stack,
                                 active = active,
-                                onReadNotification = viewModel::readNotification,
-                                notificationFilter = notificationFilter,
-                                onNotificationFilter = viewModel::setNotificationFilter,
-                                unreadFilters = state.unreadFilters,
                                 scrollToTopRequest = scrollToTopRequest,
-                                trailing = {})
+                                onOpenConnect = { showConnectSheet = true },
+                                onOpenChat = openChatInMessages,
+                                onOpenWebUrl = { globalBrowserUrl = it },
+                                onOpenDeviceLogin = { showQrLoginShare = true },
+                                onComposePrivateMessage = { recipient -> privateMessageRecipient = recipient },
+                            )
 
                             Route.Drafts -> DraftsScreen(
                                 state = drafts,
@@ -1551,6 +1638,30 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                 },
                                 onDeleteDraft = viewModel::deleteDraft,
                                 trailing = {},
+                            )
+
+                            Route.PendingPosts -> PendingPostsScreen(
+                                state = pendingPosts,
+                                categories = categories.items,
+                                onBack = { stack.pop() },
+                                onRefresh = { viewModel.loadPendingPosts(refresh = true) },
+                                onOpenTopic = { topicId, title ->
+                                    stack.push(Route.TopicDetail(topicId, title))
+                                },
+                                onWithdraw = viewModel::withdrawPendingPost,
+                                onWithdrawAndEdit = { item ->
+                                    viewModel.withdrawAndEditPendingPost(item) { topicId, title, postNumber ->
+                                        stack.pop()
+                                        stack.push(Route.TopicDetail(topicId, title, postNumber))
+                                    }
+                                },
+                            )
+
+                            Route.InviteLinks -> InviteLinksScreen(
+                                state = inviteLinks,
+                                onBack = { stack.pop() },
+                                onRefresh = { viewModel.loadPendingInvites(refresh = true) },
+                                onCreateInvite = viewModel::createInviteLink,
                             )
 
                             Route.BrowsingHistory -> HistoryScreen(
@@ -1622,6 +1733,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     state = userTopicStates[key] ?: TopicListUiState(),
                                     feedGraphicMode = feedGraphicMode,
                                     feedDisplayMode = feedDisplayMode,
+                                    listCoverGuardMode = listCoverGuardMode,
                                     showTopicUnreadDot = showTopicUnreadDot,
                                     topicUnreadDotPosition = topicUnreadDotPosition,
                                     blockedUsernames = blockedUsernameSet,
@@ -1636,6 +1748,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                         stack.push(Route.TopicDetail(item.topic.id, item.topic.title, item.targetPostNumber))
                                     },
                                     onRemoveBookmark = if (route.isBookmark && route.username.equals(state.username, ignoreCase = true)) viewModel::removeBookmarkFromList else null,
+                                    onSyncVisibleCounters = viewModel::syncVisibleTopicCounters,
                                     onScrollBusyChanged = viewModel::setTopicListScrollBusy,
                                     onBarsVisibilityChange = viewModel::setBottomBarVisible,
                                     barsVisible = isBottomBarVisible,
@@ -1665,6 +1778,8 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     floatingBallYRatio = floatingBallYRatio,
                                     floatingBallOnRight = floatingBallOnRight,
                                     onFloatingBallPositionChange = viewModel::updateFloatingBallPosition,
+                                    savedTopicCount = savedTopics.size,
+                                    onOpenSavedTopics = { showSavedTopics = true },
                                     onNavigateToDrafts = { stack.push(Route.Drafts) },
                                     onNavigateToSearch = { selected = MainTab.Search },
                                     onNavigateToCategories = { selected = MainTab.Categories },
@@ -1735,228 +1850,23 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                             }
 
 
-                            Route.Settings, is Route.SettingsDetail -> SettingsScreen(
+                            Route.Settings, is Route.SettingsDetail -> SettingsRoute(
                                 page = (route as? Route.SettingsDetail)?.page,
-                                onOpenPage = { stack.push(Route.SettingsDetail(it)) },
-                                treeView = treeView,
-                                onTreeView = viewModel::setTreeView,
-                                showUnreadDot = showUnreadDot,
-                                onShowUnreadDot = viewModel::setShowUnreadDot,
-                                unreadDotPosition = unreadDotPosition,
-                                onUnreadDotPosition = viewModel::setUnreadDotPosition,
-                                showTopicUnreadDot = showTopicUnreadDot,
-                                onShowTopicUnreadDot = viewModel::setShowTopicUnreadDot,
-                                topicUnreadDotPosition = topicUnreadDotPosition,
-                                onTopicUnreadDotPosition = viewModel::setTopicUnreadDotPosition,
-                                seeSignatures = seeSignatures,
-                                signatureSyncBusy = signatureSyncBusy,
-                                signatureSyncNotice = signatureSyncNotice,
-                                onSyncSeeSignatures = { viewModel.syncSignaturePreference(fromWebPreferences = false) },
-                                onOpenWebSignaturePreferences = {
-                                    viewModel.clearSignatureSyncNotice()
-                                    globalBrowserUrl = "${org.linuxdo.android.Config.BASE_URL}/my/preferences/profile"
-                                },
-                                onBack = { stack.pop() },
-                                themeMode = themeMode,
-                                onThemeMode = viewModel::setThemeMode,
-                                fontScale = fontScale,
-                                onFontScale = viewModel::setFontScale,
-                                showTopicScrollbar = showTopicScrollbar,
-                                onShowTopicScrollbar = viewModel::setShowTopicScrollbar,
-                                floatingBallEnabled = floatingBallEnabled,
-                                onFloatingBallEnabled = viewModel::setFloatingBallEnabled,
-                                floatingBallActions = floatingBallActions,
-                                onFloatingBallActions = viewModel::setFloatingBallActions,
-                                updateState = updateState,
-                                onCheckUpdate = viewModel::onVersionItemClick,
-                                syncReadProgress = syncReadProgress,
-                                onSyncReadProgress = viewModel::setSyncReadProgress,
-                                onDiagnostics = { stack.push(Route.Diagnostics) },
-                                onLogout = viewModel::logout,
-                                autoRefreshIncoming = autoRefreshIncoming,
-                                onAutoRefreshIncoming = viewModel::setAutoRefreshIncoming,
-                                autoRefreshInterval = autoRefreshInterval,
-                                onAutoRefreshInterval = viewModel::setAutoRefreshInterval,
-                                autoReadClipboard = autoReadClipboardEnabled,
-                                onAutoReadClipboard = viewModel::setAutoReadClipboardEnabled,
-                                backgroundNotification = backgroundNotification,
-                                onBackgroundNotification = viewModel::setBackgroundNotification,
-                                notificationPollInterval = notificationPollInterval,
-                                onNotificationPollInterval = viewModel::setNotificationPollInterval,
-                                customRealtimeSeconds = customRealtimeSeconds,
-                                onCustomRealtimeSeconds = viewModel::setCustomRealtimeSeconds,
-                                notificationScope = notificationScope,
-                                onNotificationScope = viewModel::setNotificationScope,
-                                keepAliveService = keepAliveService,
-                                onKeepAliveService = viewModel::setKeepAliveService,
-                                onTestNotification = viewModel::testPushNotification,
-                                // ── DoH ──────────────────────────────────────────
-                                dohEnabled = dohEnabled,
-                                onDohEnabled = viewModel::setDohEnabled,
-                                dohServers = dohServers,
-                                selectedDohServerUrl = selectedDohServerUrl,
-                                onDohServerSelected = viewModel::setDohServerSelected,
-                                dohAutoFailover = dohAutoFailover,
-                                onDohAutoFailover = viewModel::setDohAutoFailover,
-                                dohAutoOptimize = dohAutoOptimize,
-                                onDohAutoOptimize = viewModel::setDohAutoOptimize,
-                                dohForceOverProxy = dohForceOverProxy,
-                                onDohForceOverProxy = viewModel::setDohForceOverProxy,
-                                dohLatencies = dohLatencies,
-                                dohSummaries = dohSummaries,
-                                isTestingAllDoh = isTestingAllDoh,
-                                onTestDohServer = viewModel::testDohServer,
-                                onTestAllDohServers = viewModel::testAllDohServers,
-                                smartRouteMode = smartRouteMode,
-                                smartDirectLatency = smartDirectLatency,
-                                smartDohLatency = smartDohLatency,
-                                smartRouteSummary = smartRouteSummary,
-                                isSmartEvaluating = isSmartEvaluating,
-                                onEvaluateSmartRoute = viewModel::evaluateSmartRoute,
-                                onAddCustomDohServer = viewModel::addCustomDohServer,
-                                onUpdateDohServer = viewModel::updateDohServer,
-                                onDeleteDohServer = viewModel::deleteDohServer,
-                                onResetDohServers = viewModel::resetDohServersToDefault,
-                                feedGraphicMode = feedGraphicMode,
-                                onFeedGraphicMode = viewModel::setFeedGraphicMode,
-                                feedDisplayMode = feedDisplayMode,
-                                onFeedDisplayMode = viewModel::setFeedDisplayMode,
-                                skinPreset = skinPreset,
-                                onSkinPreset = viewModel::setSkinPreset,
-                                isSelfHealing = isSelfHealing,
-                                onSelfHealNetwork = { viewModel.selfHealNetwork(context) },
+                                viewModel = viewModel,
+                                stack = stack,
+                                onOpenWebUrl = { globalBrowserUrl = it },
                             )
 
-                            Route.Notifications -> {
-                                val messagePagerState = rememberPagerState(
-                                    initialPage = messageSubTab.coerceIn(0, 1),
-                                    pageCount = { 2 },
-                                )
-                                LaunchedEffect(messageSubTab) {
-                                    val target = messageSubTab.coerceIn(0, 1)
-                                    if (messagePagerState.currentPage != target) {
-                                        messagePagerState.animateScrollToPage(target)
-                                    }
-                                }
-                                LaunchedEffect(messagePagerState.settledPage) {
-                                    if (messageSubTab != messagePagerState.settledPage) {
-                                        messageSubTab = messagePagerState.settledPage
-                                    }
-                                }
-                                var markAllReadTrigger by remember { mutableIntStateOf(0) }
-                                var chatShowSearch by rememberSaveable { mutableStateOf(false) }
-                                var chatSearchQuery by rememberSaveable { mutableStateOf("") }
-
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(IosTheme.colors.groupedBackground),
-                                ) {
-                                    IosNavBar(
-                                        title = "",
-                                        customTitle = {
-                                            MessageCenterSegmentedTitle(
-                                                selectedTab = messagePagerState.currentPage,
-                                                notificationUnread = state.unreadCount,
-                                                chatUnread = chatUnread,
-                                                onSelect = { target -> messageSubTab = target },
-                                            )
-                                        },
-                                        onBack = null,
-                                        trailing = {
-                                            if (messagePagerState.currentPage == 0) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(34.dp)
-                                                        .clip(CircleShape)
-                                                        .clickable { markAllReadTrigger++ },
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    BroomGlyph(tint = IosTheme.colors.label)
-                                                }
-                                            } else {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    IconButton(onClick = {
-                                                        chatShowSearch = !chatShowSearch
-                                                        if (!chatShowSearch) chatSearchQuery = ""
-                                                    }) {
-                                                        Icon(
-                                                            imageVector = if (chatShowSearch) Icons.Default.Close else Icons.Default.Search,
-                                                            contentDescription = "搜索",
-                                                            tint = IosTheme.colors.label,
-                                                            modifier = Modifier.size(20.dp),
-                                                        )
-                                                    }
-                                                    TextButton(
-                                                        onClick = { viewModel.loadChatChannels(refresh = true) },
-                                                        enabled = !chat.loadingChannels,
-                                                    ) {
-                                                        Text("刷新", color = IosTheme.colors.accent)
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    )
-                                    HorizontalPager(
-                                        state = messagePagerState,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth(),
-                                        beyondViewportPageCount = 1,
-                                    ) { page ->
-                                        if (page == 0) {
-                                            ProfileScreen(
-                                                state.username,
-                                                profile,
-                                                viewModel::loadProfile,
-                                                onOpenTopic = { id, title, postNumber ->
-                                                    viewModel.markNotificationTopicPending(id, postNumber)
-                                                    val currentRoute = stack.current
-                                                    if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
-                                                        viewModel.loadTopic(
-                                                            id,
-                                                            postNumber = postNumber,
-                                                            resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
-                                                            fromNotification = true,
-                                                        )
-                                                    } else {
-                                                        stack.push(Route.TopicDetail(id, title, postNumber))
-                                                    }
-                                                },
-                                                onOpenUser = viewModel::openUserCard,
-                                                onDiagnostics = { stack.push(Route.Diagnostics) },
-                                                onSettings = { stack.push(Route.Settings) },
-                                                active = active && messagePagerState.currentPage == 0,
-                                                notificationOnly = true,
-                                                showTopBar = false,
-                                                markAllReadTrigger = markAllReadTrigger,
-                                                onBack = null,
-                                                onReadNotification = viewModel::readNotification,
-                                                onMarkAllNotificationsRead = viewModel::markAllNotificationsRead,
-                                                notificationFilter = notificationFilter,
-                                                onNotificationFilter = viewModel::setNotificationFilter,
-                                                unreadFilters = state.unreadFilters,
-                                                scrollToTopRequest = if (messagePagerState.currentPage == 0) scrollToTopRequest else 0,
-                                            )
-                                        } else {
-                                            ChatListScreen(
-                                                state = chat,
-                                                active = active && messagePagerState.currentPage == 1,
-                                                onLoad = { viewModel.loadChatChannels() },
-                                                onRefresh = { viewModel.loadChatChannels(refresh = true) },
-                                                onOpenChannel = { channel -> stack.push(Route.ChatRoom(channel.id, channel.displayTitle)) },
-                                                onBack = null,
-                                                embedded = true,
-                                                showTopBar = false,
-                                                externalShowSearch = chatShowSearch,
-                                                externalSearchQuery = chatSearchQuery,
-                                                onExternalSearchQueryChange = { chatSearchQuery = it },
-                                                bottomContentPadding = 72.dp,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            Route.Notifications -> MessagesCenterRoute(
+                                state = state,
+                                viewModel = viewModel,
+                                stack = stack,
+                                chatUnread = chatUnread,
+                                messageSubTab = messageSubTab,
+                                onMessageSubTabChange = { messageSubTab = it },
+                                active = active,
+                                scrollToTopRequest = scrollToTopRequest,
+                            )
 
 
                             Route.Diagnostics -> DiagnosticsScreen(
@@ -1984,7 +1894,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                     onSaveDraft = viewModel::saveTopicDraft,
                     onSubmit = {
                         viewModel.submitTopicCreator { topicId, title, postNumber ->
-                            stack.push(Route.TopicDetail(topicId, title, postNumber))
+                            primaryNav.push(Route.TopicDetail(topicId, title, postNumber))
                         }
                     },
                     onClose = viewModel::closeTopicCreator,
@@ -1993,14 +1903,21 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
             }
         }
         val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        val isDetailRoute = stack.current is Route.TopicDetail || stack.current is Route.Chat || stack.current is Route.ChatRoom
-        val isTopicListRoute = stack.current is Route.TopicList || stack.current is Route.CategoryTopics || stack.current is Route.UserTopics || stack.current is Route.TagTopics
+        // 分栏时底栏只服务左栏：按左栏页面判断显隐，右栏正文与输入框不被遮挡。
+        val barRoute = primaryNav.current
+        val isDetailRoute = barRoute is Route.TopicDetail || barRoute is Route.Chat || barRoute is Route.ChatRoom
+        val isTopicListRoute = barRoute is Route.TopicList || barRoute is Route.CategoryTopics || barRoute is Route.UserTopics || barRoute is Route.TagTopics
         val effectiveBottomBarVisible = isBottomBarVisible || !isTopicListRoute
         val shouldShowTabBar = effectiveBottomBarVisible && !isDetailRoute && !composer.open && !topicCreator.open && !detailOverlay && !isKeyboardOpen
-        if (savedTopics.isNotEmpty() && !isDetailRoute && browsing && !contentObscured && !isKeyboardOpen) {
+        if (savedTopics.isNotEmpty() && !isDetailRoute && !isTopicListRoute && browsing && !contentObscured && !isKeyboardOpen) {
             SavedTopicChip(
-                savedTopics.size, { showSavedTopics = true },
-                Modifier.align(Alignment.BottomStart).padding(start = 16.dp, bottom = if (shouldShowTabBar) 76.dp else 16.dp),
+                count = savedTopics.size,
+                onClick = { showSavedTopics = true },
+                modifier = Modifier.fillMaxSize(),
+                initialXRatio = floatingBallXRatio,
+                initialYRatio = floatingBallYRatio,
+                onPositionChange = viewModel::updateFloatingBallPosition,
+                hazeState = mainHaze,
             )
         }
         if (showSavedTopics) {
@@ -2038,7 +1955,11 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = shouldShowTabBar,
-            modifier = Modifier.align(Alignment.BottomCenter),
+            modifier = if (splitDetailOpen) {
+                Modifier.align(Alignment.BottomStart).fillMaxWidth(splitPaneFraction)
+            } else {
+                Modifier.align(Alignment.BottomCenter)
+            },
             enter = androidx.compose.animation.slideInVertically(animationSpec = androidx.compose.animation.core.tween(220)) { it } +
                 androidx.compose.animation.fadeIn(animationSpec = androidx.compose.animation.core.tween(180)),
             exit = androidx.compose.animation.slideOutVertically(animationSpec = androidx.compose.animation.core.tween(220)) { it } +
@@ -2049,6 +1970,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                 homeFeedLabel = state.homeFeed.label,
                 categoriesTabLabel = if (categorySubTab == org.linuxdo.android.ui.CategorySectionTab.TAGS) "标签" else "分类",
                 unreadCount = state.unreadCount + chatUnread,
+                hazeState = mainHaze,
             ) { tab ->
                 if (browsing) {
                     if (tab == selected) {
@@ -2086,6 +2008,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                 ClipboardLinkDetectionCard(
                     rawUrl = target.first,
                     link = target.second,
+                    hazeState = mainHaze,
                     onView = {
                         val consumed = viewModel.consumeClipboardTarget(context, target.first)
                         val linkToOpen = consumed ?: target.second
@@ -2103,7 +2026,7 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
                                     fromNotification = true,
                                 )
                             } else {
-                                latestStack.push(Route.TopicDetail(linkToOpen.topicId, "", linkToOpen.postNumber))
+                                primaryNavigatorOf(MainTab.Latest).push(Route.TopicDetail(linkToOpen.topicId, "", linkToOpen.postNumber))
                             }
                         }
                     },
@@ -2117,6 +2040,17 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
         org.linuxdo.android.ui.screen.MiniAppFloatingPill(
             onRestore = { url -> globalBrowserUrl = url },
             modifier = Modifier.zIndex(18f),
+            hazeState = mainHaze,
+        )
+    }
+    val qrShareUsername = state.username
+    if (showQrLoginShare && qrShareUsername != null) {
+        org.linuxdo.android.ui.screen.QrLoginShareSheet(
+            username = qrShareUsername,
+            createShare = viewModel::createQrLoginShare,
+            isShareAlive = viewModel::isQrLoginShareAlive,
+            revokeShare = viewModel::revokeQrLoginShare,
+            onDismiss = { showQrLoginShare = false },
         )
     }
     if (showConnectSheet) {
@@ -2155,12 +2089,12 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
             },
             onChat = { username ->
                 viewModel.openChatWithUser(username) { route ->
-                    stack.push(route)
+                    primaryNav.push(route)
                 }
             },
             onOpenTopics = { username ->
                 viewModel.closeUserCard()
-                stack.push(Route.UserProfile(username))
+                primaryNav.push(Route.UserProfile(username))
             },
             onToggleBlock = viewModel::toggleBlacklistForUserCard,
         )
@@ -2173,10 +2107,559 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
             onUploadAttachment = viewModel::uploadAttachmentDirect,
             onCreated = { topicId, title ->
                 viewModel.loadProfile(org.linuxdo.android.data.ProfileSection.Messages, refresh = true)
-                stack.push(Route.TopicDetail(topicId, title))
+                primaryNav.push(Route.TopicDetail(topicId, title))
             },
         )
     }
+    exportSheetTopicId?.let { targetTopicId ->
+        val detail = details[targetTopicId]
+        val totalPostCount = maxOf(
+            detail?.topic?.postStream?.stream?.size ?: 0,
+            detail?.topic?.postsCount ?: 0,
+            detail?.posts?.size ?: 0,
+        ).coerceAtLeast(1)
+        TopicExportBottomSheet(
+            totalPostCount = totalPostCount,
+            state = exportSheetState,
+            onDismiss = { exportSheetTopicId = null },
+            onSaveMarkdown = { firstPostOnly ->
+                viewModel.exportTopicMarkdownToDownloads(context, targetTopicId, firstPostOnly)
+            },
+            onShareMarkdown = { firstPostOnly ->
+                viewModel.shareTopicMarkdownFile(context, targetTopicId, firstPostOnly)
+            },
+            onClearHistory = viewModel::clearExportHistory,
+        )
+    }
+}
+
+@Composable
+private fun TopicDetailMoreMenu(
+    isSaved: Boolean,
+    saveEnabled: Boolean,
+    canEdit: Boolean,
+    showSplitToggle: Boolean,
+    splitActive: Boolean,
+    exportEnabled: Boolean,
+    onSaveClick: () -> Unit,
+    onEditClick: () -> Unit,
+    onToggleSplit: () -> Unit,
+    onSearchClick: () -> Unit,
+    onExportClick: () -> Unit,
+) {
+    var more by remember { mutableStateOf(false) }
+    val shareActions = org.linuxdo.android.ui.screen.LocalTopicShareActions.current
+    Box {
+        TextButton(onClick = { more = true }, modifier = Modifier.width(44.dp)) {
+            Text("⋯", color = IosTheme.colors.accent, fontSize = 22.sp)
+        }
+        androidx.compose.material3.DropdownMenu(
+            expanded = more, onDismissRequest = { more = false },
+            containerColor = if (IosTheme.colors.isDark) IosTheme.colors.card else Color.White,
+            tonalElevation = 0.dp,
+            modifier = Modifier.background(if (IosTheme.colors.isDark) IosTheme.colors.card else Color.White),
+        ) {
+            androidx.compose.material3.DropdownMenuItem(
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PostActionIcon(PostAction.Bookmark, isSaved, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (isSaved) "已暂存" else "话题暂存",
+                            color = if (isSaved) IosTheme.colors.accent else IosTheme.colors.label,
+                        )
+                    }
+                },
+                enabled = saveEnabled,
+                onClick = {
+                    more = false
+                    onSaveClick()
+                },
+            )
+            if (canEdit) {
+                androidx.compose.material3.DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PostActionIcon(PostAction.Edit, false, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("话题编辑", color = IosTheme.colors.label)
+                        }
+                    },
+                    onClick = {
+                        more = false
+                        onEditClick()
+                    },
+                )
+            }
+            if (showSplitToggle) {
+                androidx.compose.material3.DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (splitActive) "⤢" else "◫", color = IosTheme.colors.label, fontSize = 16.sp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (splitActive) "切换单栏全屏" else "恢复左右分栏", color = IosTheme.colors.label)
+                        }
+                    },
+                    onClick = {
+                        more = false
+                        onToggleSplit()
+                    },
+                )
+            }
+            androidx.compose.material3.DropdownMenuItem(
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PostActionIcon(PostAction.Search, false, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("帖内搜索", color = IosTheme.colors.label)
+                    }
+                },
+                onClick = {
+                    more = false
+                    onSearchClick()
+                },
+            )
+            shareActions?.let { actions ->
+                androidx.compose.material3.DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PostActionIcon(PostAction.Share, false, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (actions.shareLoading) "正在生成分享图…" else "生成分享图", color = IosTheme.colors.label)
+                        }
+                    },
+                    enabled = !actions.shareLoading,
+                    onClick = {
+                        more = false
+                        actions.onShareImage()
+                    },
+                )
+                androidx.compose.material3.DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PostActionIcon(PostAction.Markdown, false, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (actions.copyLoading) "正在复制…" else "复制 Markdown 原文", color = IosTheme.colors.label)
+                        }
+                    },
+                    enabled = !actions.copyLoading,
+                    onClick = {
+                        more = false
+                        actions.onCopyMarkdown()
+                    },
+                )
+            }
+            androidx.compose.material3.DropdownMenuItem(
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PostActionIcon(PostAction.Markdown, false, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("导出 Markdown", color = IosTheme.colors.label)
+                    }
+                },
+                enabled = exportEnabled,
+                onClick = {
+                    more = false
+                    onExportClick()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MessagesCenterRoute(
+    state: UiState,
+    viewModel: MainViewModel,
+    stack: PaneNavigator,
+    chatUnread: Int,
+    messageSubTab: Int,
+    onMessageSubTabChange: (Int) -> Unit,
+    active: Boolean,
+    scrollToTopRequest: Int,
+) {
+    val profile by viewModel.profile.collectAsStateWithLifecycle()
+    val chat by viewModel.chat.collectAsStateWithLifecycle()
+    val notificationFilter by viewModel.notificationFilter.collectAsStateWithLifecycle()
+    val messagePagerState = rememberPagerState(
+        initialPage = messageSubTab.coerceIn(0, 1),
+        pageCount = { 2 },
+    )
+    LaunchedEffect(messageSubTab) {
+        val target = messageSubTab.coerceIn(0, 1)
+        if (messagePagerState.currentPage != target) {
+            messagePagerState.animateScrollToPage(target)
+        }
+    }
+    LaunchedEffect(messagePagerState.settledPage) {
+        if (messageSubTab != messagePagerState.settledPage) {
+            onMessageSubTabChange(messagePagerState.settledPage)
+        }
+    }
+    var markAllReadTrigger by remember { mutableIntStateOf(0) }
+    var chatShowSearch by rememberSaveable { mutableStateOf(false) }
+    var chatSearchQuery by rememberSaveable { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(IosTheme.colors.groupedBackground),
+    ) {
+        IosNavBar(
+            title = "",
+            customTitle = {
+                MessageCenterSegmentedTitle(
+                    selectedTab = messagePagerState.currentPage,
+                    notificationUnread = state.unreadCount,
+                    chatUnread = chatUnread,
+                    onSelect = onMessageSubTabChange,
+                )
+            },
+            onBack = null,
+            trailing = {
+                if (messagePagerState.currentPage == 0) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable { markAllReadTrigger++ },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BroomGlyph(tint = IosTheme.colors.label)
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = {
+                            chatShowSearch = !chatShowSearch
+                            if (!chatShowSearch) chatSearchQuery = ""
+                        }) {
+                            Icon(
+                                imageVector = if (chatShowSearch) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = "搜索",
+                                tint = IosTheme.colors.label,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        TextButton(
+                            onClick = { viewModel.loadChatChannels(refresh = true) },
+                            enabled = !chat.loadingChannels,
+                        ) {
+                            Text("刷新", color = IosTheme.colors.accent)
+                        }
+                    }
+                }
+            },
+        )
+        HorizontalPager(
+            state = messagePagerState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            beyondViewportPageCount = 1,
+        ) { page ->
+            if (page == 0) {
+                ProfileScreen(
+                    state.username,
+                    profile,
+                    viewModel::loadProfile,
+                    onOpenTopic = { id, title, postNumber ->
+                        viewModel.markNotificationTopicPending(id, postNumber)
+                        val currentRoute = stack.current
+                        if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
+                            viewModel.loadTopic(
+                                id,
+                                postNumber = postNumber,
+                                resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
+                                fromNotification = true,
+                            )
+                        } else {
+                            stack.push(Route.TopicDetail(id, title, postNumber))
+                        }
+                    },
+                    onOpenUser = viewModel::openUserCard,
+                    onDiagnostics = { stack.push(Route.Diagnostics) },
+                    onSettings = { stack.push(Route.Settings) },
+                    active = active && messagePagerState.currentPage == 0,
+                    notificationOnly = true,
+                    showTopBar = false,
+                    markAllReadTrigger = markAllReadTrigger,
+                    onBack = null,
+                    onReadNotification = viewModel::readNotification,
+                    onMarkAllNotificationsRead = viewModel::markAllNotificationsRead,
+                    notificationFilter = notificationFilter,
+                    onNotificationFilter = viewModel::setNotificationFilter,
+                    unreadFilters = state.unreadFilters,
+                    scrollToTopRequest = if (messagePagerState.currentPage == 0) scrollToTopRequest else 0,
+                )
+            } else {
+                ChatListScreen(
+                    state = chat,
+                    active = active && messagePagerState.currentPage == 1,
+                    onLoad = { viewModel.loadChatChannels() },
+                    onRefresh = { viewModel.loadChatChannels(refresh = true) },
+                    onOpenChannel = { channel -> stack.push(Route.ChatRoom(channel.id, channel.displayTitle)) },
+                    onBack = null,
+                    embedded = true,
+                    showTopBar = false,
+                    externalShowSearch = chatShowSearch,
+                    externalSearchQuery = chatSearchQuery,
+                    onExternalSearchQueryChange = { chatSearchQuery = it },
+                    bottomContentPadding = 72.dp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileRoute(
+    state: UiState,
+    viewModel: MainViewModel,
+    stack: PaneNavigator,
+    active: Boolean,
+    scrollToTopRequest: Int,
+    onOpenConnect: () -> Unit,
+    onOpenChat: () -> Unit,
+    onOpenWebUrl: (String) -> Unit,
+    onOpenDeviceLogin: () -> Unit,
+    onComposePrivateMessage: (String) -> Unit,
+) {
+    val profile by viewModel.profile.collectAsStateWithLifecycle()
+    val drafts by viewModel.drafts.collectAsStateWithLifecycle()
+    val accountState by viewModel.accounts.collectAsStateWithLifecycle()
+    val userBadges by viewModel.userBadges.collectAsStateWithLifecycle()
+    val isUserBadgesLoading by viewModel.isUserBadgesLoading.collectAsStateWithLifecycle()
+    val cdkScoreState by viewModel.cdkScore.collectAsStateWithLifecycle()
+    val notificationFilter by viewModel.notificationFilter.collectAsStateWithLifecycle()
+
+    ProfileScreen(
+        state.username,
+        profile,
+        viewModel::loadProfile,
+        onOpenTopic = { id, title, postNumber ->
+            val currentRoute = stack.current
+            if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
+                viewModel.loadTopic(
+                    id,
+                    postNumber = postNumber,
+                    resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
+                )
+            } else {
+                stack.push(Route.TopicDetail(id, title, postNumber))
+            }
+        },
+        onOpenUserTopics = { username, title, isBookmark ->
+            stack.push(Route.UserTopics(username, title, isBookmark))
+        },
+        onOpenUserReplies = { username ->
+            stack.push(Route.UserReplies(username))
+        },
+        onOpenUserActions = { username, title, filter ->
+            stack.push(Route.UserReplies(username, title, filter))
+        },
+        draftCount = drafts.items.size.toString(),
+        onOpenDrafts = { stack.push(Route.Drafts) },
+        onDiagnostics = { stack.push(Route.Diagnostics) },
+        onSettings = { stack.push(Route.Settings) },
+        accountState = accountState,
+        onRefreshAccounts = viewModel::refreshAccounts,
+        onSwitchAccount = viewModel::switchAccount,
+        onRemoveAccount = viewModel::removeAccount,
+        onAddAccount = viewModel::addAccount,
+        onOpenConnect = onOpenConnect,
+        onOpenHistory = { stack.push(Route.BrowsingHistory) },
+        onOpenFollowing = { state.username?.let { stack.push(Route.FollowList(it)) } },
+        onOpenChat = onOpenChat,
+        onOpenBlacklist = { stack.push(Route.Blacklist) },
+        onOpenLdcStore = { onOpenWebUrl(org.linuxdo.android.ui.screen.ProfileWebApp.Store.url) },
+        onOpenLdcMail = { onOpenWebUrl(org.linuxdo.android.ui.screen.ProfileWebApp.Mail.url) },
+        onOpenAppsPlaza = { onOpenWebUrl(org.linuxdo.android.ui.screen.LINUXDO_APPS_PLAZA_URL) },
+        onOpenPendingPosts = { stack.push(Route.PendingPosts) },
+        onOpenInviteLinks = { stack.push(Route.InviteLinks) },
+        onOpenDeviceLogin = onOpenDeviceLogin,
+        onOpenUser = { username, primaryAvatar, staticAvatar ->
+            stack.push(Route.UserProfile(username, primaryAvatar, staticAvatar))
+        },
+        onComposePrivateMessage = onComposePrivateMessage,
+        onLogout = viewModel::logout,
+        userBadges = userBadges,
+        isUserBadgesLoading = isUserBadgesLoading,
+        onRefreshUserBadges = viewModel::loadUserBadges,
+        cdkScore = cdkScoreState.score.takeIf {
+            cdkScoreState.username.equals(state.username, ignoreCase = true)
+        },
+        onLoadCdkScore = { viewModel.loadCdkScore() },
+        cdkNeedsAuthorization = cdkScoreState.needsAuthorization &&
+            cdkScoreState.username.equals(state.username, ignoreCase = true),
+        cdkLoading = cdkScoreState.loading &&
+            cdkScoreState.username.equals(state.username, ignoreCase = true),
+        onAuthorizeCdk = viewModel::authorizeCdk,
+        active = active,
+        onReadNotification = viewModel::readNotification,
+        notificationFilter = notificationFilter,
+        onNotificationFilter = viewModel::setNotificationFilter,
+        unreadFilters = state.unreadFilters,
+        scrollToTopRequest = scrollToTopRequest,
+        trailing = {},
+    )
+}
+
+@Composable
+private fun SettingsRoute(
+    page: org.linuxdo.android.ui.nav.SettingsPage?,
+    viewModel: MainViewModel,
+    stack: PaneNavigator,
+    onOpenWebUrl: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val treeView by viewModel.treeView.collectAsStateWithLifecycle()
+    val showUnreadDot by viewModel.showUnreadDot.collectAsStateWithLifecycle()
+    val unreadDotPosition by viewModel.unreadDotPosition.collectAsStateWithLifecycle()
+    val showTopicUnreadDot by viewModel.showTopicUnreadDot.collectAsStateWithLifecycle()
+    val topicUnreadDotPosition by viewModel.topicUnreadDotPosition.collectAsStateWithLifecycle()
+    val seeSignatures by viewModel.seeSignatures.collectAsStateWithLifecycle()
+    val signatureSyncBusy by viewModel.signatureSyncBusy.collectAsStateWithLifecycle()
+    val signatureSyncNotice by viewModel.signatureSyncNotice.collectAsStateWithLifecycle()
+    val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+    val fontScale by viewModel.fontScale.collectAsStateWithLifecycle()
+    val showTopicScrollbar by viewModel.showTopicScrollbar.collectAsStateWithLifecycle()
+    val splitLayoutEnabled by viewModel.splitLayoutEnabled.collectAsStateWithLifecycle()
+    val glassEffectEnabled by viewModel.glassEffectEnabled.collectAsStateWithLifecycle()
+    val floatingBallEnabled by viewModel.floatingBallEnabled.collectAsStateWithLifecycle()
+    val floatingBallIdleAlpha by viewModel.floatingBallIdleAlpha.collectAsStateWithLifecycle()
+    val floatingBallActions by viewModel.floatingBallActions.collectAsStateWithLifecycle()
+    val launcherShortcutActions by viewModel.launcherShortcutActions.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val syncReadProgress by viewModel.syncReadProgress.collectAsStateWithLifecycle()
+    val autoRefreshIncoming by viewModel.autoRefreshIncoming.collectAsStateWithLifecycle()
+    val autoRefreshInterval by viewModel.autoRefreshInterval.collectAsStateWithLifecycle()
+    val autoReadClipboardEnabled by viewModel.autoReadClipboardEnabled.collectAsStateWithLifecycle()
+    val backgroundNotification by viewModel.backgroundNotification.collectAsStateWithLifecycle()
+    val notificationPollInterval by viewModel.notificationPollInterval.collectAsStateWithLifecycle()
+    val customRealtimeSeconds by viewModel.customRealtimeSeconds.collectAsStateWithLifecycle()
+    val notificationScope by viewModel.notificationScope.collectAsStateWithLifecycle()
+    val keepAliveService by viewModel.keepAliveService.collectAsStateWithLifecycle()
+    val dohEnabled by viewModel.dohEnabled.collectAsStateWithLifecycle()
+    val dohServers by viewModel.dohServers.collectAsStateWithLifecycle()
+    val selectedDohServerUrl by viewModel.selectedDohServerUrl.collectAsStateWithLifecycle()
+    val dohAutoFailover by viewModel.dohAutoFailover.collectAsStateWithLifecycle()
+    val dohAutoOptimize by viewModel.dohAutoOptimize.collectAsStateWithLifecycle()
+    val dohForceOverProxy by viewModel.dohForceOverProxy.collectAsStateWithLifecycle()
+    val dohLatencies by viewModel.dohLatencies.collectAsStateWithLifecycle()
+    val dohSummaries by viewModel.dohSummaries.collectAsStateWithLifecycle()
+    val isTestingAllDoh by viewModel.isTestingAllDoh.collectAsStateWithLifecycle()
+    val smartRouteMode by viewModel.smartRouteMode.collectAsStateWithLifecycle()
+    val smartDirectLatency by viewModel.smartDirectLatency.collectAsStateWithLifecycle()
+    val smartDohLatency by viewModel.smartDohLatency.collectAsStateWithLifecycle()
+    val smartRouteSummary by viewModel.smartRouteSummary.collectAsStateWithLifecycle()
+    val isSmartEvaluating by viewModel.isSmartEvaluating.collectAsStateWithLifecycle()
+    val feedGraphicMode by viewModel.feedGraphicMode.collectAsStateWithLifecycle()
+    val feedDisplayMode by viewModel.feedDisplayMode.collectAsStateWithLifecycle()
+    val listCoverGuardMode by viewModel.listCoverGuardMode.collectAsStateWithLifecycle()
+    val skinPreset by viewModel.skinPreset.collectAsStateWithLifecycle()
+    val isSelfHealing by viewModel.isSelfHealing.collectAsStateWithLifecycle()
+
+    SettingsScreen(
+        page = page,
+        onOpenPage = { stack.push(Route.SettingsDetail(it)) },
+        treeView = treeView,
+        onTreeView = viewModel::setTreeView,
+        showUnreadDot = showUnreadDot,
+        onShowUnreadDot = viewModel::setShowUnreadDot,
+        unreadDotPosition = unreadDotPosition,
+        onUnreadDotPosition = viewModel::setUnreadDotPosition,
+        showTopicUnreadDot = showTopicUnreadDot,
+        onShowTopicUnreadDot = viewModel::setShowTopicUnreadDot,
+        topicUnreadDotPosition = topicUnreadDotPosition,
+        onTopicUnreadDotPosition = viewModel::setTopicUnreadDotPosition,
+        seeSignatures = seeSignatures,
+        signatureSyncBusy = signatureSyncBusy,
+        signatureSyncNotice = signatureSyncNotice,
+        onSyncSeeSignatures = { viewModel.syncSignaturePreference(fromWebPreferences = false) },
+        onOpenWebSignaturePreferences = {
+            viewModel.clearSignatureSyncNotice()
+            onOpenWebUrl("${org.linuxdo.android.Config.BASE_URL}/my/preferences/profile")
+        },
+        onBack = { stack.pop() },
+        themeMode = themeMode,
+        onThemeMode = viewModel::setThemeMode,
+        fontScale = fontScale,
+        onFontScale = viewModel::setFontScale,
+        showTopicScrollbar = showTopicScrollbar,
+        onShowTopicScrollbar = viewModel::setShowTopicScrollbar,
+        splitLayoutEnabled = splitLayoutEnabled,
+        onSplitLayoutEnabled = viewModel::setSplitLayoutEnabled,
+        glassEffectEnabled = glassEffectEnabled,
+        onGlassEffectEnabled = viewModel::setGlassEffectEnabled,
+        floatingBallEnabled = floatingBallEnabled,
+        onFloatingBallEnabled = viewModel::setFloatingBallEnabled,
+        floatingBallIdleAlpha = floatingBallIdleAlpha,
+        onFloatingBallIdleAlphaChange = viewModel::setFloatingBallIdleAlpha,
+        floatingBallActions = floatingBallActions,
+        onFloatingBallActions = viewModel::setFloatingBallActions,
+        launcherShortcutActions = launcherShortcutActions,
+        onLauncherShortcutActions = viewModel::setLauncherShortcutActions,
+        updateState = updateState,
+        onCheckUpdate = viewModel::onVersionItemClick,
+        syncReadProgress = syncReadProgress,
+        onSyncReadProgress = viewModel::setSyncReadProgress,
+        onDiagnostics = { stack.push(Route.Diagnostics) },
+        onLogout = viewModel::logout,
+        autoRefreshIncoming = autoRefreshIncoming,
+        onAutoRefreshIncoming = viewModel::setAutoRefreshIncoming,
+        autoRefreshInterval = autoRefreshInterval,
+        onAutoRefreshInterval = viewModel::setAutoRefreshInterval,
+        autoReadClipboard = autoReadClipboardEnabled,
+        onAutoReadClipboard = viewModel::setAutoReadClipboardEnabled,
+        backgroundNotification = backgroundNotification,
+        onBackgroundNotification = viewModel::setBackgroundNotification,
+        notificationPollInterval = notificationPollInterval,
+        onNotificationPollInterval = viewModel::setNotificationPollInterval,
+        customRealtimeSeconds = customRealtimeSeconds,
+        onCustomRealtimeSeconds = viewModel::setCustomRealtimeSeconds,
+        notificationScope = notificationScope,
+        onNotificationScope = viewModel::setNotificationScope,
+        keepAliveService = keepAliveService,
+        onKeepAliveService = viewModel::setKeepAliveService,
+        onTestNotification = viewModel::testPushNotification,
+        dohEnabled = dohEnabled,
+        onDohEnabled = viewModel::setDohEnabled,
+        dohServers = dohServers,
+        selectedDohServerUrl = selectedDohServerUrl,
+        onDohServerSelected = viewModel::setDohServerSelected,
+        dohAutoFailover = dohAutoFailover,
+        onDohAutoFailover = viewModel::setDohAutoFailover,
+        dohAutoOptimize = dohAutoOptimize,
+        onDohAutoOptimize = viewModel::setDohAutoOptimize,
+        dohForceOverProxy = dohForceOverProxy,
+        onDohForceOverProxy = viewModel::setDohForceOverProxy,
+        dohLatencies = dohLatencies,
+        dohSummaries = dohSummaries,
+        isTestingAllDoh = isTestingAllDoh,
+        onTestDohServer = viewModel::testDohServer,
+        onTestAllDohServers = viewModel::testAllDohServers,
+        smartRouteMode = smartRouteMode,
+        smartDirectLatency = smartDirectLatency,
+        smartDohLatency = smartDohLatency,
+        smartRouteSummary = smartRouteSummary,
+        isSmartEvaluating = isSmartEvaluating,
+        onEvaluateSmartRoute = viewModel::evaluateSmartRoute,
+        onAddCustomDohServer = viewModel::addCustomDohServer,
+        onUpdateDohServer = viewModel::updateDohServer,
+        onDeleteDohServer = viewModel::deleteDohServer,
+        onResetDohServers = viewModel::resetDohServersToDefault,
+        feedGraphicMode = feedGraphicMode,
+        onFeedGraphicMode = viewModel::setFeedGraphicMode,
+        feedDisplayMode = feedDisplayMode,
+        onFeedDisplayMode = viewModel::setFeedDisplayMode,
+        listCoverGuardMode = listCoverGuardMode,
+        onListCoverGuardMode = viewModel::setListCoverGuardMode,
+        skinPreset = skinPreset,
+        onSkinPreset = viewModel::setSkinPreset,
+        isSelfHealing = isSelfHealing,
+        onSelfHealNetwork = { viewModel.selfHealNetwork(context) },
+        exportDiagnosticsBundle = viewModel::buildDiagnosticsExport,
+    )
 }
 
 @Composable
@@ -2196,6 +2679,7 @@ private fun ClipboardLinkDetectionCard(
     onView: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
 ) {
     val accentColor = IosTheme.colors.accent
     val miniAppName = link.miniAppUrl?.let { org.linuxdo.android.ui.screen.rememberMiniAppName(it) }
@@ -2203,9 +2687,7 @@ private fun ClipboardLinkDetectionCard(
         modifier = modifier
             .fillMaxWidth()
             .shadow(12.dp, RoundedCornerShape(16.dp))
-            .clip(RoundedCornerShape(16.dp))
-            .background(IosTheme.colors.card)
-            .border(0.5.dp, IosTheme.colors.separator.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .appGlassEffect(hazeState, RoundedCornerShape(16.dp))
             .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         Row(

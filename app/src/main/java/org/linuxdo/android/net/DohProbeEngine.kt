@@ -47,20 +47,32 @@ object DohProbeEngine {
      * 测试单个 DoH 节点的端到端延迟（兼容既有接口）。
      * 返回毫秒级直连延迟；失败/超时返回 null。
      */
-    fun testLatency(server: DohServer, testHost: String = "linux.do", userAgent: String): Long? {
-        return probeDetailed(server, testHost, userAgent).latencyMs
+    fun testLatency(
+        server: DohServer,
+        testHost: String = "linux.do",
+        userAgent: String,
+        networkHandle: Long = 0L,
+        bypassNetwork: android.net.Network? = null,
+    ): Long? {
+        return probeDetailed(server, testHost, userAgent, networkHandle, bypassNetwork).latencyMs
     }
 
     /**
      * 对单节点发起端到端真实校验，返回详细诊断结果与延迟。
      */
-    fun probeDetailed(server: DohServer, testHost: String = "linux.do", userAgent: String): DohProbeResult {
+    fun probeDetailed(
+        server: DohServer,
+        testHost: String = "linux.do",
+        userAgent: String,
+        networkHandle: Long = 0L,
+        bypassNetwork: android.net.Network? = null,
+    ): DohProbeResult {
         // 优先使用 Rust 原生 ECH 传输层进行端到端探测
         return try {
-            probeWithNativeEch(server, userAgent)
+            probeWithNativeEch(server, userAgent, networkHandle)
         } catch (e: LinkageError) {
             Log.w(TAG, "DoH 原生库不可用，降级为常规 DNS 探测: ${e.message}")
-            probeFallbackDns(server, testHost)
+            probeFallbackDns(server, testHost, bypassNetwork)
         } catch (e: Exception) {
             Log.w(TAG, "DoH ${server.name} 探测失败 [${e.javaClass.simpleName}]: ${e.message}")
             val msg = if (e is IOException) dohErrorMessage(e) else (e.message ?: "连接失败")
@@ -81,11 +93,12 @@ object DohProbeEngine {
         timeoutSeconds: Long = 6L,
         canProbe: () -> Boolean = { true },
         userAgent: String,
+        networkHandle: Long = 0L,
     ): DohProbeResult {
         if (!canProbe()) return DohProbeResult(null, false, "测速暂缓")
         var accepted = false
         val probeTransport = runCatching {
-            DohTransport(server) { host, ech ->
+            DohTransport(server, networkHandle = networkHandle) { host, ech ->
                 if (host == "linux.do") accepted = ech
             }
         }.getOrNull() ?: return DohProbeResult(null, false, "原生传输组件不可用")
@@ -133,9 +146,9 @@ object DohProbeEngine {
     /**
      * 使用 Rust 原生 DohTransport 发起端到端请求 https://linux.do/latest.json
      */
-    private fun probeWithNativeEch(server: DohServer, userAgent: String): DohProbeResult {
+    private fun probeWithNativeEch(server: DohServer, userAgent: String, networkHandle: Long = 0L): DohProbeResult {
         var accepted = false
-        val probeTransport = DohTransport(server) { host, ech ->
+        val probeTransport = DohTransport(server, networkHandle = networkHandle) { host, ech ->
             if (host == "linux.do") accepted = ech
         }
         val startMs = System.currentTimeMillis()
@@ -178,9 +191,13 @@ object DohProbeEngine {
     /**
      * 降级方案：仅做纯 DNS 解析探测
      */
-    private fun probeFallbackDns(server: DohServer, testHost: String): DohProbeResult {
+    private fun probeFallbackDns(
+        server: DohServer,
+        testHost: String,
+        bypassNetwork: android.net.Network? = null,
+    ): DohProbeResult {
         val startMs = System.currentTimeMillis()
-        val bootstrapClient = buildBootstrapClient(server)
+        val bootstrapClient = buildBootstrapClient(server, bypassNetwork)
         val dohBuilder = DnsOverHttps.Builder()
             .client(bootstrapClient)
             .url(server.url.toHttpUrl())
@@ -228,19 +245,27 @@ object DohProbeEngine {
         error.message.orEmpty().contains("dns_timeout") -> "DoH 查询超时"
         error.message.orEmpty().contains("bootstrap_lookup_failed") -> "无法解析 DoH 服务器"
         error.message.orEmpty().contains("tls_handshake_or_certificate_failed") -> "TLS 握手或证书校验失败"
+        error.message.orEmpty().contains("vpn_bypass_denied") -> "当前代理禁止应用绕过"
         error.message.orEmpty().contains("native_unavailable") -> "原生组件不可用"
         error.message.orEmpty().contains("socket_timeout") -> "连接超时"
         else -> "DoH + ECH 连接失败 [${error.message?.take(30)}]"
     }
 
-    private fun buildBootstrapClient(server: DohServer): OkHttpClient {
+    private fun buildBootstrapClient(
+        server: DohServer,
+        bypassNetwork: android.net.Network? = null,
+    ): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .callTimeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
 
-        if (server.bootstrapIps.isNotEmpty()) {
-            builder.dns(BootstrapDns(server.url, server.bootstrapIps))
+        if (bypassNetwork != null) {
+            builder.socketFactory(bypassNetwork.socketFactory)
+                .proxy(java.net.Proxy.NO_PROXY)
+        }
+        if (server.bootstrapIps.isNotEmpty() || bypassNetwork != null) {
+            builder.dns(BootstrapDns(server.url, server.bootstrapIps, bypassNetwork))
         }
 
         return builder.build()
@@ -253,6 +278,7 @@ object DohProbeEngine {
     private class BootstrapDns(
         serverUrl: String,
         bootstrapIps: List<String>,
+        private val bypassNetwork: android.net.Network? = null,
     ) : okhttp3.Dns {
         private val serverHost: String = runCatching {
             serverUrl.toHttpUrl().host
@@ -265,7 +291,7 @@ object DohProbeEngine {
             if (hostname == serverHost && presetAddresses.isNotEmpty()) {
                 return presetAddresses
             }
-            return okhttp3.Dns.SYSTEM.lookup(hostname)
+            return bypassNetwork?.getAllByName(hostname)?.toList() ?: okhttp3.Dns.SYSTEM.lookup(hostname)
         }
     }
 }

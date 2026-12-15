@@ -90,15 +90,22 @@ fun loadDohServers(store: DohConfigProvider): List<DohServer> {
 /**
  * 根据持久化偏好构建 [AdaptiveDohDns] 实例。
  */
-fun buildDohDns(store: DohConfigProvider): AdaptiveDohDns {
+fun buildDohDns(
+    store: DohConfigProvider,
+    bypassNetwork: android.net.Network? = null,
+): AdaptiveDohDns {
     val allServers = loadDohServers(store)
     val selectedUrl = store.getDohServerUrl() ?: DohPresets.DEFAULT.url
     val autoFailover = store.isDohAutoFailoverEnabled()
+    val fallbackDns = if (bypassNetwork != null) {
+        networkBoundDns(bypassNetwork)
+    } else okhttp3.Dns.SYSTEM
 
     return AdaptiveDohDns(
         servers = allServers,
-        bootstrapClient = buildBootstrapClient(),
+        bootstrapClient = buildBootstrapClient(bypassNetwork),
         autoFailover = autoFailover,
+        fallbackDns = fallbackDns,
     ).also { dns ->
         val selected = allServers.firstOrNull { it.id == selectedUrl.trimEnd('/') } ?: allServers.firstOrNull()
         if (selected != null) dns.primaryServerId = selected.id
@@ -108,13 +115,16 @@ fun buildDohDns(store: DohConfigProvider): AdaptiveDohDns {
 /**
  * 根据持久化偏好构建原生 [DohTransport] 实例（开启 ECH TLS 传输）。
  */
-fun buildActiveDohTransport(store: DohConfigProvider): DohTransport? {
+fun buildActiveDohTransport(
+    store: DohConfigProvider,
+    bypassNetwork: android.net.Network? = null,
+): DohTransport? {
     return runCatching {
         val allServers = loadDohServers(store)
         val selectedUrl = store.getDohServerUrl() ?: DohPresets.DEFAULT.url
         val selected = allServers.firstOrNull { it.id == selectedUrl.trimEnd('/') } ?: allServers.firstOrNull()
         if (selected != null) {
-            DohTransport(selected)
+            DohTransport(selected, networkHandle = bypassNetwork?.networkHandle ?: 0L)
         } else {
             null
         }

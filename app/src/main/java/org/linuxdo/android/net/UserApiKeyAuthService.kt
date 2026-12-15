@@ -171,6 +171,119 @@ class UserApiKeyAuthService(
         }
     }
 
+    /** 已登录端签发的临时分享凭据：apiKey 用于对方兑换后自我吊销，otp 是 10 分钟内一次性有效的登录口令。 */
+    data class CrossDeviceKey(val apiKey: String, val otp: String)
+
+    /**
+     * 已登录端：用当前会话向 POST /user-api-key 申请仅含 one_time_password scope 的临时 Key 与一次性 OTP。
+     *
+     * 本地临时生成 RSA 密钥对解密服务端回传的 payload / OTP，私钥只在内存里存在于本次调用；
+     * 同一 [clientId] 重新生成会让服务端销毁上一枚未使用的分享 Key。
+     */
+    suspend fun createCrossDeviceKey(clientId: String): CrossDeviceKey = withContext(Dispatchers.IO) {
+        val generation = store.sessionGeneration
+        checkSession(generation)
+        val keyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val nonce = UUID.randomUUID().toString()
+        val base64Pub = Base64.encodeToString(keyPair.public.encoded, Base64.NO_WRAP)
+        val pem = buildString {
+            append("-----BEGIN PUBLIC KEY-----\n")
+            base64Pub.chunked(64).forEach { append(it).append("\n") }
+            append("-----END PUBLIC KEY-----")
+        }
+        val csrf = fetchCsrf(generation)
+        val form = okhttp3.FormBody.Builder()
+            .add("application_name", QrLoginPayload.APPLICATION_NAME)
+            .add("client_id", clientId)
+            .add("scopes", "one_time_password")
+            .add("public_key", pem)
+            .add("nonce", nonce)
+            .add("auth_redirect", AUTH_REDIRECT)
+            .build()
+        val client = httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .build()
+        val request = Request.Builder()
+            .url("${Config.BASE_URL}/user-api-key")
+            .tag(ActiveSessionRequest::class.java, ActiveSessionRequest(generation))
+            .post(form)
+            .header("X-CSRF-Token", csrf)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Accept", "application/json, text/javascript, */*; q=0.01")
+            .build()
+        var location: String? = null
+        val response = executeAuthRequest(client, request, "/user-api-key", generation) { headers ->
+            location = headers["Location"]
+        }
+        if (response.challenged) throw NeedsInteractiveVerification("生成登录码需要完成安全验证", readProbePath = "/session/csrf")
+        if (response.status !in 200..399) throw HttpStatusException(response.status, "生成登录码失败，请稍后重试")
+        val redirectUrl = runCatching {
+            json.parseToJsonElement(response.body).jsonObject["redirect_url"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: location?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("服务端未返回授权结果，请确认站点允许 User API Key 授权")
+        val redirect = Uri.parse(redirectUrl)
+        val payloadParam = redirect.getQueryParameter("payload") ?: throw IllegalStateException("授权结果缺少 payload")
+        val otpParam = redirect.getQueryParameter("oneTimePassword") ?: throw IllegalStateException("授权结果缺少一次性登录口令")
+        val decryptedPayload = decryptRsa(payloadParam, keyPair.private) ?: throw IllegalStateException("授权结果解密失败")
+        val payloadObj = runCatching { json.parseToJsonElement(decryptedPayload).jsonObject }.getOrNull()
+            ?: throw IllegalStateException("授权结果格式异常")
+        if (payloadObj["nonce"]?.jsonPrimitive?.contentOrNull != nonce) throw IllegalStateException("授权结果校验失败 (nonce 不匹配)")
+        val apiKey = payloadObj["key"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("授权结果未包含 API Key")
+        val otp = decryptRsa(otpParam, keyPair.private)?.trim()?.takeIf { it.matches(Regex("^[0-9a-fA-F]+$")) }
+            ?: throw IllegalStateException("一次性登录口令解密失败")
+        diagnostics.log("已签发跨设备登录码: apiKeyLen=${apiKey.length}, otpLen=${otp.length}")
+        CrossDeviceKey(apiKey = apiKey, otp = otp.lowercase())
+    }
+
+    /**
+     * 待登录端：兑换扫码 / 粘贴得到的一次性口令拿到 `_t`，随后立即吊销该 Key。
+     * 走与网页授权完全相同的兑换路径：只替换业务会话 Cookie，设备级 cf_clearance 原样保留。
+     */
+    suspend fun redeemSharedLogin(otp: String, apiKey: String) = withContext(Dispatchers.IO) {
+        val generation = store.sessionGeneration
+        checkSession(generation)
+        val cleanOtp = otp.trim().lowercase()
+        if (!cleanOtp.matches(Regex("^[0-9a-f]+$"))) throw IllegalStateException("登录口令格式不正确")
+        redeemOtp(cleanOtp, generation)
+        revokeKey(apiKey, generation)
+        diagnostics.log("跨设备登录口令兑换完成，已吊销分享 Key (apiKeyLen=${apiKey.length})")
+    }
+
+    /**
+     * 已登录端：关闭登录码弹窗或超时后作废尚未被使用的登录码（失败静默忽略）。
+     *
+     * 吊销 Key 并不会让 OTP 失效（OTP 独立存放、10 分钟有效），所以先用本机会话访问一次 GET /session/otp/:token：
+     * Discourse 发现请求者就是 OTP 所属用户时只删除 OTP 并重定向首页，不会重新登录或改写本机会话。
+     */
+    suspend fun revokeSharedKey(apiKey: String, otp: String?) = withContext(Dispatchers.IO) {
+        val generation = store.sessionGeneration
+        val cleanOtp = otp?.trim()?.lowercase()?.takeIf { it.matches(Regex("^[0-9a-f]+$")) }
+        if (cleanOtp != null) {
+            try {
+                val burnClient = httpClient.newBuilder()
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .retryOnConnectionFailure(false)
+                    .build()
+                val request = Request.Builder()
+                    .url("${Config.BASE_URL}/session/otp/$cleanOtp")
+                    .tag(ActiveSessionRequest::class.java, ActiveSessionRequest(generation))
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .build()
+                val response = executeAuthRequest(burnClient, request, "/session/otp(作废)", generation)
+                diagnostics.log("作废未使用的跨设备登录口令: HTTP ${response.status}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                diagnostics.log("作废跨设备登录口令失败 (可忽略): ${error.javaClass.simpleName}")
+            }
+        }
+        if (apiKey.isNotBlank()) revokeKey(apiKey, generation)
+    }
+
     private fun decryptRsa(base64Cipher: String, privateKey: PrivateKey): String? = runCatching {
         val normalized = base64Cipher.replace("\\s".toRegex(), "")
         val cipherBytes = Base64.decode(normalized, Base64.DEFAULT)
@@ -301,6 +414,7 @@ class UserApiKeyAuthService(
         request: Request,
         label: String,
         generation: Long,
+        onHeaders: ((okhttp3.Headers) -> Unit)? = null,
     ): TransportResult {
         val execute: suspend (Long) -> TransportResult = { requestRound ->
             checkSession(generation)
@@ -329,6 +443,7 @@ class UserApiKeyAuthService(
                                     HttpHeaderUtils.parseRetryAfter(response.header("Retry-After"))
                                 }
                                 val mitigated = response.header("cf-mitigated")
+                                onHeaders?.invoke(response.headers)
                                 diagnostics.log("网页授权 $label: HTTP ${response.code}, cf-mitigated=${mitigated ?: "-"}")
                                 if (response.code == 429) {
                                     val remaining = TopicRepository.enterRateLimitCooldown(

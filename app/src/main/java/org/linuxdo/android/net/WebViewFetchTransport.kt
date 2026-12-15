@@ -49,9 +49,14 @@ class WebViewFetchTransport(
     override suspend fun getForVerification(path: String, present: Boolean): TransportResult =
         getWithoutRevalidate(path, present)
 
-    override suspend fun revalidate(reason: String, failedClearanceFp: String, requestHost: String): Boolean {
+    override suspend fun revalidate(
+        reason: String,
+        failedClearanceFp: String,
+        requestHost: String,
+        invalidateBeforeAcquire: Boolean,
+    ): Boolean {
         diagnostics.recordSilentRevalidation()
-        return browser.clearChallenge("B: $reason", failedClearanceFp, requestHost)
+        return browser.clearChallenge("B: $reason", failedClearanceFp, requestHost, invalidateBeforeAcquire = invalidateBeforeAcquire)
     }
 
     override suspend fun ensureReady(): Boolean = browser.ensureReady()

@@ -20,6 +20,10 @@ import androidx.webkit.CookieManagerCompat
 import androidx.webkit.WebViewFeature
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.linuxdo.android.Config
 
 class EncryptedStorageUnavailableException(cause: Throwable? = null) :
@@ -619,8 +623,12 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
      * 服务端明确判定未登录时才调用。合并式同步会一直保着 _t,不主动清掉的话每次启动都会
      * 拿这个已经失效的 token 白跑一次 /session/current,还可能被重新塞回 WebView。
      */
-    fun clearSessionCookie() {
+    fun clearSessionCookie(reason: String = "未注明") {
         val uid = currentUserId()
+        val beforeKeys = storedCookies().keys.sorted()
+        org.linuxdo.android.net.NetDiagnostics.log(
+            "[会话状态] 清除登录凭据 _t: reason=$reason, uid=$uid, gen=$sessionGeneration, cookieKeys=$beforeKeys",
+        )
         saveCsrfToken(uid, null)
         noteRejectedAuthToken(authTokenHash(storedCookies()[Config.SESSION_COOKIE]), uid, sessionGeneration)
         advanceSessionGeneration()
@@ -1017,6 +1025,13 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             if (expired) {
                 if (mainAuth && cookie.name == Config.SESSION_COOKIE) {
                     noteRejectedAuthToken(authTokenHash(sentCookies[cookie.name]), currentUserId(), sessionGeneration)
+                    org.linuxdo.android.net.NetDiagnostics.log(
+                        "[会话状态] 服务端响应撤销/过期 _t Cookie: source=$source, path=${requestUrl.toHttpUrl().encodedPath}, uid=${currentUserId()}, gen=$sessionGeneration",
+                    )
+                } else if (requestUrl.toHttpUrl().host == Config.HOST && cookie.name == Config.SESSION_COOKIE) {
+                    org.linuxdo.android.net.NetDiagnostics.log(
+                        "[会话状态] 响应移除 _t Cookie(domain=${cookie.domain}, source=$source, uid=${currentUserId()}, gen=$sessionGeneration)",
+                    )
                 }
                 if (requestUrl.toHttpUrl().host == Config.HOST) merged.remove(cookie.name)
                 val domain = if (mainAuth || cookie.hostOnly) "" else "; Domain=${cookie.domain}"
@@ -1202,6 +1217,20 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         plainPrefs.edit().putString(KEY_FLOATING_BALL_ACTIONS, FloatingAction.serializeActions(actions)).apply()
     }
 
+    fun getLauncherShortcutActions(): List<LauncherShortcutAction> =
+        LauncherShortcutAction.parseActions(plainPrefs.getString(KEY_LAUNCHER_SHORTCUT_ACTIONS, null))
+
+    fun setLauncherShortcutActions(actions: List<LauncherShortcutAction>) {
+        plainPrefs.edit().putString(KEY_LAUNCHER_SHORTCUT_ACTIONS, LauncherShortcutAction.serializeActions(actions)).apply()
+    }
+
+    /** 上次成功同步到系统桌面的快捷方式签名；签名不变时启动不再重复调用 ShortcutManager。 */
+    fun getLauncherShortcutSignature(): String = plainPrefs.getString(KEY_LAUNCHER_SHORTCUT_SIGNATURE, "").orEmpty()
+
+    fun setLauncherShortcutSignature(signature: String) {
+        plainPrefs.edit().putString(KEY_LAUNCHER_SHORTCUT_SIGNATURE, signature).apply()
+    }
+
     fun getFloatingBallXRatio(): Float =
         plainPrefs.getFloat(KEY_FLOATING_BALL_X_RATIO, if (isFloatingBallOnRight()) 0.95f else 0.05f)
 
@@ -1221,6 +1250,13 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
 
     fun setFloatingBallOnRight(onRight: Boolean) {
         plainPrefs.edit().putBoolean(KEY_FLOATING_BALL_ON_RIGHT, onRight).apply()
+    }
+
+    fun getFloatingBallIdleAlpha(): Float =
+        plainPrefs.getFloat(KEY_FLOATING_BALL_IDLE_ALPHA, 0.18f).coerceIn(0.10f, 1.00f)
+
+    fun setFloatingBallIdleAlpha(alpha: Float) {
+        plainPrefs.edit().putFloat(KEY_FLOATING_BALL_IDLE_ALPHA, alpha.coerceIn(0.10f, 1.00f)).apply()
     }
 
     fun savedLogin(): String? = readDisplayPreference(null) { prefs.getString(KEY_SAVED_LOGIN, null) }
@@ -1632,6 +1668,112 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         setFeedDisplayMode(target)
     }
 
+    /** 列表配图防剧透与折叠保护模式：smart（智能防护）/ blur_all（全部磨玻璃）/ off（关闭）。 */
+    fun getListCoverGuardMode(): String = when (plainPrefs.getString(KEY_LIST_COVER_GUARD_MODE, "smart")) {
+        "blur_all" -> "blur_all"
+        "off" -> "off"
+        else -> "smart"
+    }
+
+    fun setListCoverGuardMode(mode: String) {
+        val normalized = when (mode) {
+            "blur_all", "off" -> mode
+            else -> "smart"
+        }
+        plainPrefs.edit().putString(KEY_LIST_COVER_GUARD_MODE, normalized).apply()
+    }
+
+    /** 按用户隔离的待用邀请链接本地缓存。 */
+    fun getPendingInvitesCache(userId: Long = currentUserId()): List<InviteItem> {
+        if (userId <= 0L) return emptyList()
+        val raw = plainPrefs.getString("${KEY_PENDING_INVITES_PREFIX}_$userId", null) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(InviteItem.serializer()), raw)
+        }.getOrDefault(emptyList())
+    }
+
+    fun savePendingInvitesCache(items: List<InviteItem>, userId: Long = currentUserId()) {
+        if (userId <= 0L) return
+        val raw = runCatching {
+            json.encodeToString(kotlinx.serialization.builtins.ListSerializer(InviteItem.serializer()), items.take(30))
+        }.getOrNull() ?: return
+        plainPrefs.edit().putString("${KEY_PENDING_INVITES_PREFIX}_$userId", raw).apply()
+    }
+
+    /** Notion Integration Token 优先存放加密偏好；不可用时安全返回空串不崩溃。 */
+    fun getNotionToken(): String = runCatching { prefs.getString(KEY_NOTION_TOKEN, null) }.getOrNull().orEmpty().trim()
+
+    fun setNotionToken(token: String) {
+        val trimmed = token.trim()
+        runCatching {
+            if (trimmed.isEmpty()) prefs.edit().remove(KEY_NOTION_TOKEN).apply()
+            else prefs.edit().putString(KEY_NOTION_TOKEN, trimmed).apply()
+        }
+    }
+
+    /**
+     * LDC 打赏商户凭据按账号存进加密偏好；clientId 与 clientSecret 作为一个 JSON 整体写入，避免只写一半。
+     * 加密存储不可用时读到 null、写入返回 false，不回退明文。
+     */
+    fun getLdcRewardCredentials(userId: Long = currentUserId()): org.linuxdo.android.net.LdcRewardCredentials? {
+        if (userId <= 0L) return null
+        val raw = runCatching { prefs.getString("$KEY_LDC_REWARD_CREDENTIALS_PREFIX$userId", null) }.getOrNull() ?: return null
+        return runCatching {
+            val obj = Json.parseToJsonElement(raw).jsonObject
+            org.linuxdo.android.net.LdcRewardCredentials(
+                clientId = obj["clientId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                clientSecret = obj["clientSecret"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            )
+        }.getOrNull()?.takeIf { it.isValid }
+    }
+
+    fun setLdcRewardCredentials(credentials: org.linuxdo.android.net.LdcRewardCredentials?, userId: Long = currentUserId()): Boolean {
+        if (userId <= 0L) return false
+        val key = "$KEY_LDC_REWARD_CREDENTIALS_PREFIX$userId"
+        return runCatching {
+            if (credentials == null || !credentials.isValid) {
+                prefs.edit().remove(key).commit()
+            } else {
+                val encoded = kotlinx.serialization.json.buildJsonObject {
+                    put("clientId", JsonPrimitive(credentials.clientId))
+                    put("clientSecret", JsonPrimitive(credentials.clientSecret))
+                }.toString()
+                prefs.edit().putString(key, encoded).commit()
+            }
+        }.getOrDefault(false)
+    }
+
+    fun getNotionDatabaseId(): String = plainPrefs.getString(KEY_NOTION_DATABASE_ID, null).orEmpty().trim()
+
+    fun setNotionDatabaseId(rawInput: String): String {
+        val extracted = extractNotionDatabaseId(rawInput)
+        if (extracted.isEmpty()) plainPrefs.edit().remove(KEY_NOTION_DATABASE_ID).apply()
+        else plainPrefs.edit().putString(KEY_NOTION_DATABASE_ID, extracted).apply()
+        return extracted
+    }
+
+    fun getExportHistory(): List<ExportHistoryItem> {
+        val raw = plainPrefs.getString(KEY_EXPORT_HISTORY_JSON, null) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(ExportHistoryItem.serializer()), raw)
+                .filterNot { it.kind == "notion" }
+                .take(5)
+        }.getOrDefault(emptyList())
+    }
+
+    fun addExportHistory(item: ExportHistoryItem): List<ExportHistoryItem> {
+        val updated = (listOf(item) + getExportHistory().filterNot { it.id == item.id || it.kind == "notion" }).take(5)
+        val raw = runCatching {
+            json.encodeToString(kotlinx.serialization.builtins.ListSerializer(ExportHistoryItem.serializer()), updated)
+        }.getOrNull() ?: return updated
+        plainPrefs.edit().putString(KEY_EXPORT_HISTORY_JSON, raw).apply()
+        return updated
+    }
+
+    fun clearExportHistory() {
+        plainPrefs.edit().remove(KEY_EXPORT_HISTORY_JSON).apply()
+    }
+
     /** 搜索历史记录（最多保留20条，最新在最前） */
     fun getSearchHistory(): List<String> {
         val raw = plainPrefs.getString(KEY_SEARCH_HISTORY_JSON, null) ?: return emptyList()
@@ -1778,9 +1920,13 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         private const val KEY_TOPIC_SORT_ASCENDING = "topic_sort_ascending"
         private const val KEY_FLOATING_BALL_ENABLED = "floating_ball_enabled"
         private const val KEY_FLOATING_BALL_ACTIONS = "floating_ball_actions"
+        private const val KEY_LAUNCHER_SHORTCUT_ACTIONS = "launcher_shortcut_actions"
+        private const val KEY_LDC_REWARD_CREDENTIALS_PREFIX = "ldc_reward_credentials_"
+        private const val KEY_LAUNCHER_SHORTCUT_SIGNATURE = "launcher_shortcut_signature"
         private const val KEY_FLOATING_BALL_X_RATIO = "floating_ball_x_ratio"
         private const val KEY_FLOATING_BALL_Y_RATIO = "floating_ball_y_ratio"
         private const val KEY_FLOATING_BALL_ON_RIGHT = "floating_ball_on_right"
+        private const val KEY_FLOATING_BALL_IDLE_ALPHA = "floating_ball_idle_alpha"
         private const val KEY_SAVED_LOGIN = "saved_login"
         private const val KEY_LAST_SEEN_NOTIFICATION_ID = "last_seen_notification_id"
         private const val KEY_SAVED_PASSWORD = "saved_password"
@@ -1822,6 +1968,11 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         const val KEY_DOH_BACKUP_PRESET_MIGRATED_V1 = "doh_backup_preset_migrated_v1"
         const val KEY_FEED_GRAPHIC_MODE = "feed_graphic_mode"
         const val KEY_FEED_DISPLAY_MODE = "feed_display_mode"
+        const val KEY_LIST_COVER_GUARD_MODE = "list_cover_guard_mode"
+        private const val KEY_PENDING_INVITES_PREFIX = "pending_invites_cache"
+        private const val KEY_NOTION_TOKEN = "notion_integration_token"
+        private const val KEY_NOTION_DATABASE_ID = "notion_database_id"
+        private const val KEY_EXPORT_HISTORY_JSON = "export_history_json"
         const val KEY_SKIN_PRESET = "skin_preset"
         const val KEY_SEARCH_HISTORY_JSON = "search_history_json"
         const val KEY_RATE_LIMITED_UNTIL = "rate_limited_until_wall_ms"
@@ -1865,6 +2016,17 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 if (index <= 0) null else part.substring(0, index).trim() to part.substring(index + 1).trim()
             }.toMap()
 
+        /** 支持用户直接粘贴 32 位 ID、带连字符 UUID 或完整 Notion Database 链接。 */
+        fun extractNotionDatabaseId(rawInput: String): String {
+            val trimmed = rawInput.trim()
+            if (trimmed.isEmpty()) return ""
+            val uuidRegex = Regex("""([0-9a-fA-F]{8})-?([0-9a-fA-F]{4})-?([0-9a-fA-F]{4})-?([0-9a-fA-F]{4})-?([0-9a-fA-F]{12})""")
+            val noQuery = trimmed.substringBefore('?').substringBefore('#')
+            val match = uuidRegex.findAll(noQuery).lastOrNull() ?: uuidRegex.findAll(trimmed).lastOrNull()
+            return match?.let { "${it.groupValues[1]}-${it.groupValues[2]}-${it.groupValues[3]}-${it.groupValues[4]}-${it.groupValues[5]}".lowercase() }
+                ?: trimmed
+        }
+
         fun toCookieHeader(cookies: Map<String, String>): String =
             cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
@@ -1893,13 +2055,18 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 .filterValues { it.equals(cleanHost, ignoreCase = true) }
                 .keys
             if (cookieNames.isEmpty()) return false
-            val rawHeader = runCatching {
-                CookieManager.getInstance()?.getCookie("https://$cleanHost")
-            }.getOrNull().orEmpty()
-            if (rawHeader.isBlank()) return false
-            val parsed = parseCookieHeader(rawHeader)
-            return cookieNames.any { name ->
-                parsed.entries.any { it.key.equals(name, ignoreCase = true) && it.value.isNotBlank() }
+            val requestUrl = if (cleanHost == "connect.linux.do") "https://$cleanHost/oauth2/authorize"
+                else "https://$cleanHost/api/v1/oauth/user-info"
+            val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return false
+            return listOf("https://$cleanHost", requestUrl).any { url ->
+                val rawHeader = runCatching { manager.getCookie(url) }.getOrNull().orEmpty()
+                if (rawHeader.isBlank()) false
+                else {
+                    val parsed = parseCookieHeader(rawHeader)
+                    cookieNames.any { name ->
+                        parsed.entries.any { it.key.equals(name, ignoreCase = true) && it.value.isNotBlank() }
+                    }
+                }
             }
         }
     }

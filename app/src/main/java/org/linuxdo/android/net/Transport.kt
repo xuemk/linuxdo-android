@@ -2,6 +2,10 @@ package org.linuxdo.android.net
 
 import org.linuxdo.android.Config
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.TimeUnit
 
 enum class NetworkPath(val label: String) {
     OKHTTP("A: OkHttp"),
@@ -81,7 +85,12 @@ interface Transport {
      * 必须连 token 一起重取才能重发。
      * [failedClearanceFp] 本次被挑战拦截时请求实际携带的 cf_clearance 指纹，用于锁内去重合并。
      */
-    suspend fun revalidate(reason: String, failedClearanceFp: String = "-", requestHost: String = Config.HOST): Boolean
+    suspend fun revalidate(
+        reason: String,
+        failedClearanceFp: String = "-",
+        requestHost: String = Config.HOST,
+        invalidateBeforeAcquire: Boolean = true,
+    ): Boolean
 
     /**
      * 确保传输层环境就绪并处于有效会话状态。
@@ -151,9 +160,37 @@ class SiteAuthorizationDeferredException(val retryAfterMs: Long = 15_000L) :
     SiteAuthorizationRequiredException("正在等待合适时机自动授权")
 
 internal data object NoRedirectRequest
+internal data object BackgroundSilentApiRequest
+
+private val taggedClientCache = Collections.synchronizedMap(WeakHashMap<OkHttpClient, Array<OkHttpClient?>>())
 
 internal fun withoutSiteRedirects(client: OkHttpClient): OkHttpClient =
-    client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    derivedTaggedClient(client, noRedirect = true, bgSilent = false)
+
+/** 按请求 Tag 派生禁用重定向或后台静默短超时客户端，基于基础 OkHttpClient 弱引用缓存避免重复构建。 */
+internal fun clientForRequestTags(client: OkHttpClient, request: Request): OkHttpClient {
+    val noRedirect = request.tag(NoRedirectRequest::class.java) != null
+    val bgSilent = request.tag(BackgroundSilentApiRequest::class.java) != null
+    if (!noRedirect && !bgSilent) return client
+    return derivedTaggedClient(client, noRedirect = noRedirect, bgSilent = bgSilent)
+}
+
+private fun derivedTaggedClient(client: OkHttpClient, noRedirect: Boolean, bgSilent: Boolean): OkHttpClient {
+    val slotIndex = (if (noRedirect) 1 else 0) or (if (bgSilent) 2 else 0)
+    if (slotIndex == 0) return client
+    synchronized(taggedClientCache) {
+        val slots = taggedClientCache.getOrPut(client) { arrayOfNulls(4) }
+        slots[slotIndex]?.let { return it }
+        val builder = client.newBuilder()
+        if (noRedirect) {
+            builder.followRedirects(false).followSslRedirects(false)
+        }
+        if (bgSilent) {
+            builder.connectTimeout(6, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS)
+        }
+        return builder.build().also { slots[slotIndex] = it }
+    }
+}
 
 /**
  * 用户操作（[allowAuthorization]）直接允许 OAuth；自动读取由 [autoAuthorization] 判定是否允许本次自动授权
@@ -165,8 +202,17 @@ internal suspend fun <T> readWithExplicitAuthorization(
     authorize: suspend () -> Boolean,
     allowAuthorization: Boolean = false,
     autoAuthorization: (() -> Boolean)? = null,
+    hasSessionCookie: (() -> Boolean)? = null,
 ): T {
     checkSession()
+    if (hasSessionCookie != null && !hasSessionCookie()) {
+        if (!allowAuthorization && autoAuthorization?.invoke() != true) {
+            throw SiteAuthorizationRequiredException()
+        }
+        if (!authorize()) throw SiteAuthorizationRequiredException()
+        checkSession()
+        return read().also { checkSession() }
+    }
     val result = try {
         read()
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -190,7 +236,8 @@ class RateLimitException(
     val sessionGeneration: Long = -1L,
     val receivedAtElapsedMs: Long = 0L,
     val alreadyRecorded: Boolean = false,
-) : Exception("请求过于频繁，请在 ${((retryAfterMs + 999L) / 1_000L).coerceAtLeast(1L)} 秒后重试")
+    detail: String? = null,
+) : Exception(detail ?: "请求过于频繁，请在 ${((retryAfterMs + 999L) / 1_000L).coerceAtLeast(1L)} 秒后重试")
 
 object ChallengeDetector {
     private val challengeTitles = listOf(

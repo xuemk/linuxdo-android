@@ -125,6 +125,9 @@ enum class ApiQuotaPool(
 
     /** 列表首楼摘要的静默预取。前台活跃时让行并保持最小间隔，避免与前台抢占额度触发 429。 */
     EXCERPT_PREFETCH("摘要预取", 3_000L, true, 45_000L),
+
+    /** 列表当前可见卡片的统计数（浏览量 / 评论数 / 点赞数）低频批量静默校准。 */
+    TOPIC_COUNTERS("列表统计校准", 45_000L, true, 60_000L),
     ;
 
     private var lastAcquiredAt = 0L

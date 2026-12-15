@@ -61,8 +61,18 @@ object GeckoManager {
         val container = (context.applicationContext as? App)?.container ?: return
         val store = container.sessionStore
         val dohUri = resolveEffectiveDohUri(container)
-        val useDoh = store.isDohEnabled() &&
-            !container.networkMonitor.detect().shouldYieldToSystem(store.isDohForceOverProxyEnabled())
+        val forceOverProxy = store.isDohForceOverProxyEnabled()
+        val netState = container.networkMonitor.detect()
+        val bypassVpn = netState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)
+        val bypassPort = if (bypassVpn) {
+            val physNet = container.networkMonitor.activePhysicalNetwork(forceOverProxy)
+            container.localProxyServer.updateBypassNetwork(physNet) {
+                container.networkMonitor.noteVpnBypassRejected()
+            }
+        } else 0
+        val useBypassProxy = bypassVpn && bypassPort > 0
+        GeckoAuthBridge.syncBypassProxyPort(if (useBypassProxy) bypassPort else 0)
+        val useDoh = !useBypassProxy && store.isDohEnabled() && !netState.shouldYieldToSystem(forceOverProxy)
         rt.settings.setTrustedRecursiveResolverUri(dohUri)
         rt.settings.setTrustedRecursiveResolverMode(
             if (useDoh) GeckoRuntimeSettings.TRR_MODE_ONLY else GeckoRuntimeSettings.TRR_MODE_DISABLED,
@@ -79,10 +89,23 @@ object GeckoManager {
         val container = (context.applicationContext as? App)?.container
         val store = container?.sessionStore
         val dohUri = resolveEffectiveDohUri(container)
-        val useDoh = store?.isDohEnabled() != false &&
-            container?.networkMonitor?.detect()?.shouldYieldToSystem(store?.isDohForceOverProxyEnabled() == true) != true
+        val forceOverProxy = store?.isDohForceOverProxyEnabled() == true
+        val netState = container?.networkMonitor?.detect()
+        val bypassVpn = netState?.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) == true
+        val bypassPort = if (bypassVpn) {
+            container?.let { c ->
+                val physNet = c.networkMonitor.activePhysicalNetwork(forceOverProxy)
+                c.localProxyServer.updateBypassNetwork(physNet) {
+                    c.networkMonitor.noteVpnBypassRejected()
+                }
+            } ?: 0
+        } else 0
+        val useBypassProxy = bypassVpn && bypassPort > 0
+        val useDoh = !useBypassProxy && store?.isDohEnabled() != false &&
+            netState?.shouldYieldToSystem(forceOverProxy) != true
         val trrMode = if (useDoh) GeckoRuntimeSettings.TRR_MODE_ONLY else GeckoRuntimeSettings.TRR_MODE_DISABLED
         runtime?.let {
+            GeckoAuthBridge.syncBypassProxyPort(if (useBypassProxy) bypassPort else 0)
             it.settings.setTrustedRecursiveResolverUri(dohUri)
             it.settings.setTrustedRecursiveResolverMode(trrMode)
             return it
@@ -123,8 +146,9 @@ object GeckoManager {
 
         val rt = GeckoRuntime.create(context.applicationContext, settings)
         runtime = rt
+        GeckoAuthBridge.syncBypassProxyPort(if (useBypassProxy) bypassPort else 0)
         GeckoAuthBridge.warmUpExtension(rt)
-        Log.d(TAG, "GeckoRuntime 已启用 ECH，TRR mode=$trrMode，DoH host=${Uri.parse(dohUri).host}")
+        Log.d(TAG, "GeckoRuntime 已启用 ECH，TRR mode=$trrMode，bypassVpn=$useBypassProxy，DoH host=${Uri.parse(dohUri).host}")
         return rt
     }
 
@@ -133,13 +157,19 @@ object GeckoManager {
         val container = (context.applicationContext as? App)?.container
         val store = container?.sessionStore
         val dohUri = resolveEffectiveDohUri(container)
-        val pauseDoh = container?.networkMonitor?.detect()?.shouldPauseDoh == true
+        val netState = container?.networkMonitor?.detect()
+        val pauseDoh = netState?.shouldPauseDoh == true
         val forceOverProxy = store?.isDohForceOverProxyEnabled() == true
-        val useDoh = store?.isDohEnabled() != false &&
-            container?.networkMonitor?.detect()?.shouldYieldToSystem(forceOverProxy) != true
-        val trrLabel = if (useDoh) "ONLY(DoH+ECH)" else "DISABLED(系统/代理)"
+        val bypassVpn = netState?.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) == true
+        val useDoh = !bypassVpn && store?.isDohEnabled() != false &&
+            netState?.shouldYieldToSystem(forceOverProxy) != true
+        val trrLabel = when {
+            bypassVpn -> "BYPASS_VPN(物理网卡直连)"
+            useDoh -> "ONLY(DoH+ECH)"
+            else -> "DISABLED(系统/代理)"
+        }
         val dohHost = runCatching { Uri.parse(dohUri).host }.getOrNull() ?: "-"
-        return "TRR=$trrLabel doh=$dohHost pauseDoh=$pauseDoh forceOverProxy=$forceOverProxy"
+        return "TRR=$trrLabel doh=$dohHost pauseDoh=$pauseDoh bypassVpn=$bypassVpn forceOverProxy=$forceOverProxy"
     }
 
     /** 验证视图共用 TextureView，并兼容宿主转发的非标准触摸序列。 */

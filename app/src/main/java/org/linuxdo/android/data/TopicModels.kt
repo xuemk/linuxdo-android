@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import org.linuxdo.android.Config
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -236,6 +237,57 @@ enum class FloatingAction(
 
         fun serializeActions(actions: List<FloatingAction>): String =
             actions.distinct().take(MAX_ACTIONS).joinToString(",") { it.id }
+    }
+}
+
+/**
+ * 桌面图标长按快捷菜单的可选动作。与悬浮球重叠的条目通过 [floatingAction] 关联同一个动作定义，
+ * 用户可勾选多项并排序，但系统桌面只展示排在最前的 [LAUNCHER_VISIBLE_LIMIT] 项。
+ */
+enum class LauncherShortcutAction(
+    val id: String,
+    val title: String,
+    val shortLabel: String,
+    val description: String,
+    val requiresLogin: Boolean,
+    val floatingAction: FloatingAction? = null,
+) {
+    WelfareCategory("welfare_category", "福利羊毛", "福利羊毛", "直达福利羊毛分类话题", requiresLogin = false),
+    LdcStore("ldc_store", "LDC 商店", "LDC商店", "打开 LDCstore 商店", requiresLogin = false, floatingAction = FloatingAction.LdcStore),
+    Connect("connect", "等级和积分", "等级积分", "查看升级进度与我的积分", requiresLogin = true, floatingAction = FloatingAction.Connect),
+    CreateTopic("create_topic", "发帖", "发帖", "快速发布新话题", requiresLogin = true, floatingAction = FloatingAction.CreateTopic),
+    ClearCache("clear_cache", "清理缓存", "清理缓存", "停止播放并清理图片、视频与网络临时缓存", requiresLogin = false),
+    Sort("sort", "话题排序", "话题排序", "回到首页并打开排序面板", requiresLogin = false, floatingAction = FloatingAction.Sort),
+    Bookmarks("bookmarks", "我的收藏", "收藏", "查看我收藏的话题", requiresLogin = true, floatingAction = FloatingAction.Bookmarks),
+    Following("following", "我的关注", "关注", "查看关注的用户", requiresLogin = true, floatingAction = FloatingAction.Following),
+    Likes("likes", "我的点赞", "点赞", "查看我的点赞", requiresLogin = true, floatingAction = FloatingAction.Likes),
+    Replies("replies", "我的回帖", "回帖", "查看我发表的回复", requiresLogin = true, floatingAction = FloatingAction.Replies),
+    History("history", "浏览历史", "历史", "查看阅读历史记录", requiresLogin = false, floatingAction = FloatingAction.History),
+    Chat("chat", "实时聊天", "聊天", "进入实时聊天室", requiresLogin = true, floatingAction = FloatingAction.Chat),
+    Drafts("drafts", "草稿箱", "草稿", "查看与编辑草稿", requiresLogin = true, floatingAction = FloatingAction.Drafts),
+    Search("search", "全站搜索", "搜索", "打开发现页搜索", requiresLogin = false, floatingAction = FloatingAction.Search),
+    Categories("categories", "全部分类", "分类", "浏览全部话题分类", requiresLogin = false, floatingAction = FloatingAction.Categories),
+    Apps("apps", "应用广场", "应用广场", "进入 L 站应用广场", requiresLogin = false, floatingAction = FloatingAction.Apps),
+    LdcMail("ldc_mail", "专属邮箱", "邮箱", "打开 L 站 H5 邮箱", requiresLogin = true, floatingAction = FloatingAction.LdcMail),
+    PendingPosts("pending_posts", "待审内容", "待审", "查看等待审核的帖子", requiresLogin = true),
+    ExportDiagnostics("export_diagnostics", "导出诊断日志", "导出日志", "打包脱敏诊断日志并分享或保存", requiresLogin = false);
+
+    companion object {
+        /** 主流桌面长按面板稳定展示的条数；超出部分系统不显示，设置页会明确标出。 */
+        const val LAUNCHER_VISIBLE_LIMIT = 4
+        val DEFAULT_ACTIONS = listOf(WelfareCategory, LdcStore, Connect, CreateTopic)
+
+        fun fromId(id: String?): LauncherShortcutAction? =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) || it.name.equals(id, ignoreCase = true) }
+
+        /** null 表示从未配置（用默认 4 项）；空串表示用户主动关闭了全部快捷方式。 */
+        fun parseActions(serialized: String?): List<LauncherShortcutAction> {
+            if (serialized == null) return DEFAULT_ACTIONS
+            return serialized.split(",").mapNotNull { fromId(it.trim()) }.distinct()
+        }
+
+        fun serializeActions(actions: List<LauncherShortcutAction>): String =
+            actions.distinct().joinToString(",") { it.id }
     }
 }
 
@@ -478,6 +530,22 @@ fun Topic.thumbnailUrlForList(targetWidth: Int = 400): String? {
 
 /** 仅用于缩略图拉取失败时的最后回退，正常列表路径优先 [thumbnailUrlForList]。 */
 fun Topic.originalImageUrl(): String? = normalizeTopicImageUrl(imageUrl)
+
+private val SENSITIVE_COVER_KEYWORDS = listOf(
+    "nsfw", "r18", "18+", "慎点", "慎入", "重口", "剧透", "spoiler", "福利图", "擦边", "社死", "高能慎入", "密集恐惧",
+)
+
+/** 零请求未读兜底：按标题与标签判断列表封面是否默认套用磨玻璃保护。 */
+fun Topic.hasSensitiveCoverKeyword(): Boolean {
+    val haystack = buildString {
+        append(title.lowercase())
+        if (tags.isNotEmpty()) {
+            append(' ')
+            tags.forEach { tag -> append(tag.lowercase()).append(' ') }
+        }
+    }
+    return SENSITIVE_COVER_KEYWORDS.any { keyword -> haystack.contains(keyword) }
+}
 
 private data class ThumbnailCandidate(
     val url: String,
@@ -1023,9 +1091,18 @@ internal fun mergeTopicCounters(items: List<TopicListItem>, fresh: Map<Long, Top
     var changed = false
     val merged = items.map { item ->
         val source = fresh[item.topic.id] ?: return@map item
-        val topic = item.topic.copy(postsCount = source.postsCount, replyCount = source.replyCount,
-            views = source.views, lastPostedAt = source.lastPostedAt,
-            highestPostNumber = source.highestPostNumber ?: item.topic.highestPostNumber.takeIf { source.postsCount <= item.topic.postsCount })
+        val nextPostsCount = source.postsCount.takeIf { it > 0 } ?: item.topic.postsCount
+        val nextHighest = source.highestPostNumber
+            ?: item.topic.highestPostNumber?.takeIf { nextPostsCount <= item.topic.postsCount }
+        val topic = item.topic.copy(
+            postsCount = nextPostsCount,
+            replyCount = source.replyCount,
+            views = maxOf(source.views, item.topic.views),
+            likeCount = source.likeCount,
+            lastPostedAt = source.lastPostedAt ?: item.topic.lastPostedAt,
+            bumpedAt = source.bumpedAt ?: item.topic.bumpedAt,
+            highestPostNumber = nextHighest,
+        )
         if (topic == item.topic) item else item.copy(topic = topic).also { changed = true }
     }
     return if (changed) merged else items
@@ -1062,7 +1139,11 @@ data class DraftItem(
 
 sealed class PostResult {
     data class Success(val post: Post) : PostResult()
-    data object Enqueued : PostResult()
+    data class Enqueued(
+        val pendingId: Long? = null,
+        val pendingRaw: String? = null,
+        val createdAt: String? = null,
+    ) : PostResult()
 
     companion object {
         fun decode(response: JsonElement, json: Json): PostResult {
@@ -1070,7 +1151,18 @@ sealed class PostResult {
                 ?: error("提交结果无法确认，请先检查回复是否已发布")
             val action = (root["action"] as? JsonPrimitive)?.contentOrNull
             val queued = (root["queued"] as? JsonPrimitive)?.booleanOrNull == true
-            if (action == "enqueued" || root["pending_post"] is JsonObject || queued) return Enqueued
+            val pendingObj = root["pending_post"] as? JsonObject
+            if (action == "enqueued" || pendingObj != null || queued) {
+                val pendingId = (pendingObj?.get("id") as? JsonPrimitive)?.longOrNull
+                val pendingRaw = (pendingObj?.get("raw") as? JsonPrimitive)?.contentOrNull
+                    ?: (pendingObj?.get("raw_text") as? JsonPrimitive)?.contentOrNull
+                val createdAt = (pendingObj?.get("created_at") as? JsonPrimitive)?.contentOrNull
+                return Enqueued(
+                    pendingId = pendingId,
+                    pendingRaw = pendingRaw,
+                    createdAt = createdAt,
+                )
+            }
             return Success(json.decodeFromJsonElement(Post.serializer(), root))
         }
     }
@@ -1719,10 +1811,25 @@ data class TopicDetails(
 )
 
 @Serializable
+data class TopicPendingPost(
+    val id: Long = 0L,
+    val raw: String = "",
+    @SerialName("raw_text") val rawText: String = "",
+    @SerialName("created_at") val createdAt: String? = null,
+) {
+    val body: String get() = raw.ifBlank { rawText }
+}
+
+@Serializable
 data class TopicDetail(
     val id: Long,
     val title: String,
+    val slug: String = "",
     @SerialName("posts_count") val postsCount: Int = 0,
+    @SerialName("reply_count") val replyCount: Int = 0,
+    val views: Int = 0,
+    @SerialName("like_count") val likeCount: Int = 0,
+    @SerialName("last_posted_at") val lastPostedAt: String? = null,
     @SerialName("last_read_post_number") val lastReadPostNumber: Int? = null,
     @SerialName("category_id") val categoryId: Int? = null,
     @SerialName("post_stream") val postStream: PostStream = PostStream(),
@@ -1734,6 +1841,11 @@ data class TopicDetail(
     @SerialName("highest_post_number") val highestPostNumber: Int? = null,
     val tags: List<@Serializable(with = TagNameSerializer::class) String> = emptyList(),
     val archetype: String = "regular",
+    @SerialName("shared_issue_visible") val sharedIssueVisible: Boolean = false,
+    @SerialName("can_create_shared_issue") val canCreateSharedIssue: Boolean = false,
+    @SerialName("shared_issue_count") val sharedIssueCount: Int = 0,
+    @SerialName("user_created_shared_issue") val userCreatedSharedIssue: Boolean = false,
+    @SerialName("pending_posts") val pendingPosts: List<TopicPendingPost> = emptyList(),
 ) {
     val canReply: Boolean get() = details.canCreatePost && !closed && !archived
     val isPrivateMessage: Boolean get() = archetype == "private_message"
@@ -1927,10 +2039,12 @@ data class ProfilePage(
     val entries: List<ProfileEntry> = emptyList(),
     val hasMore: Boolean = false,
     /**
-     * 下一页游标。通知分区是服务端 offset —— 按类型筛选后"已显示条数"和 offset 不再等价,
-     * 用页码递推会漏掉被过滤掉的那些条目。其余分区游标就是页码。
+     * 下一页游标。通知分区用于标记翻页进度（搭配 [nextPath] 使用服务端游标分页）；
+     * 其余分区游标为页码。
      */
     val nextCursor: Int = 0,
+    /** 通知分区的服务端下一页路径（Discourse 新版 `load_more_notifications`，使用 `before_created_at` + `before_id`，已废弃 `offset`）。 */
+    val nextPath: String? = null,
 )
 
 /**
@@ -2018,17 +2132,23 @@ object ExcerptCache {
     private const val MAX_ENTRIES = 500
     private val excerptMap = androidx.compose.runtime.mutableStateMapOf<Long, String>()
     private val coverMap = androidx.compose.runtime.mutableStateMapOf<Long, String>()
+    private val visibilityMap = androidx.compose.runtime.mutableStateMapOf<Long, Int>()
     private var opStore: TopicOpStore? = null
 
     fun initialize(store: TopicOpStore) {
         opStore = store
     }
 
-    fun record(topicId: Long, plainText: String?, coverImageUrl: String? = null) {
+    fun record(
+        topicId: Long,
+        plainText: String?,
+        coverImageUrl: String? = null,
+        coverVisibility: Int = TopicOpStore.COVER_PUBLIC,
+    ) {
         if (topicId <= 0L) return
         val text = plainText?.trim()?.takeIf { it.isNotEmpty() }
         val image = coverImageUrl?.trim()?.takeIf { it.isNotEmpty() }
-        if (text == null && image == null) return
+        if (text == null && image == null && coverVisibility == TopicOpStore.COVER_PUBLIC) return
 
         if (text != null) {
             if (excerptMap.size > MAX_ENTRIES) {
@@ -2037,14 +2157,22 @@ object ExcerptCache {
             }
             excerptMap[topicId] = text
         }
-        if (image != null) {
+        if (visibilityMap.size > MAX_ENTRIES) {
+            val firstKey = visibilityMap.keys.firstOrNull()
+            if (firstKey != null) visibilityMap.remove(firstKey)
+        }
+        visibilityMap[topicId] = coverVisibility
+        if (coverVisibility == TopicOpStore.COVER_HIDDEN_DETAILS) {
+            coverMap.remove(topicId)
+        } else if (image != null) {
             if (coverMap.size > MAX_ENTRIES) {
                 val firstKey = coverMap.keys.firstOrNull()
                 if (firstKey != null) coverMap.remove(firstKey)
             }
             coverMap[topicId] = image
         }
-        opStore?.put(topicId, text ?: excerptMap[topicId], image ?: coverMap[topicId])
+        val persistedCover = if (coverVisibility == TopicOpStore.COVER_HIDDEN_DETAILS) null else (image ?: coverMap[topicId])
+        opStore?.put(topicId, text ?: excerptMap[topicId], persistedCover, coverVisibility)
     }
 
     fun get(topicId: Long): String? {
@@ -2053,7 +2181,10 @@ object ExcerptCache {
         val record = opStore?.get(topicId)
         if (record != null) {
             record.excerpt?.let { excerptMap[topicId] = it }
-            record.coverImageUrl?.let { coverMap[topicId] = it }
+            if (record.coverVisibility != TopicOpStore.COVER_HIDDEN_DETAILS) {
+                record.coverImageUrl?.let { coverMap[topicId] = it }
+            }
+            visibilityMap[topicId] = record.coverVisibility
             return record.excerpt
         }
         return null
@@ -2068,10 +2199,27 @@ object ExcerptCache {
         val record = opStore?.get(topicId)
         if (record != null) {
             record.excerpt?.let { excerptMap[topicId] = it }
-            record.coverImageUrl?.let { coverMap[topicId] = it }
-            return record.coverImageUrl
+            if (record.coverVisibility != TopicOpStore.COVER_HIDDEN_DETAILS) {
+                record.coverImageUrl?.let { coverMap[topicId] = it }
+            }
+            visibilityMap[topicId] = record.coverVisibility
+            return if (record.coverVisibility == TopicOpStore.COVER_HIDDEN_DETAILS) null else record.coverImageUrl
         }
         return null
+    }
+
+    fun peekCoverVisibility(topicId: Long): Int? = visibilityMap[topicId]
+
+    fun getCoverVisibility(topicId: Long): Int? {
+        if (topicId <= 0L) return null
+        visibilityMap[topicId]?.let { return it }
+        val record = opStore?.get(topicId) ?: return null
+        record.excerpt?.let { excerptMap[topicId] = it }
+        if (record.coverVisibility != TopicOpStore.COVER_HIDDEN_DETAILS) {
+            record.coverImageUrl?.let { coverMap[topicId] = it }
+        }
+        visibilityMap[topicId] = record.coverVisibility
+        return record.coverVisibility
     }
 
     /**
@@ -2084,7 +2232,12 @@ object ExcerptCache {
             if (record.excerpt != null && !excerptMap.containsKey(id)) {
                 excerptMap[id] = record.excerpt
             }
-            if (record.coverImageUrl != null && !coverMap.containsKey(id)) {
+            if (!visibilityMap.containsKey(id)) {
+                visibilityMap[id] = record.coverVisibility
+            }
+            if (record.coverVisibility != TopicOpStore.COVER_HIDDEN_DETAILS &&
+                record.coverImageUrl != null && !coverMap.containsKey(id)
+            ) {
                 coverMap[id] = record.coverImageUrl
             }
         }
@@ -2093,6 +2246,7 @@ object ExcerptCache {
     fun clear() {
         excerptMap.clear()
         coverMap.clear()
+        visibilityMap.clear()
     }
 }
 
@@ -2242,7 +2396,10 @@ data class LdcUserInfo(
     @SerialName("pay_level") val payLevel: Int = 0,
     @SerialName("daily_limit") val dailyLimit: Int = 0,
     @SerialName("gamification_score") val gamificationScore: Int? = null,
+    @SerialName("gamification_score_updated_at") val gamificationScoreUpdatedAt: Long = 0L,
     @SerialName("today_income") val todayIncome: String? = null,
+    @SerialName("today_income_date") val todayIncomeDate: String? = null,
+    @SerialName("user_info_fetched_at") val userInfoFetchedAt: Long = 0L,
 ) {
     /**
      * 今日已结算入账的 LDC（来自 /api/v1/dashboard/stats/daily 当日 income）。
@@ -2257,12 +2414,35 @@ data class LdcUserInfo(
         }
 
     /**
+     * 主站活跃度分缓存是否落后于本次积分站结算快照（需要补刷主站实时分）。
+     */
+    val isGamificationScoreStale: Boolean
+        get() {
+            val score = gamificationScore ?: return true
+            if (gamificationScoreUpdatedAt <= 0L) return true
+            val settled = communityBalance.toDoubleOrNull() ?: 0.0
+            if (score + 0.001 < settled && (userInfoFetchedAt <= 0L || gamificationScoreUpdatedAt < userInfoFetchedAt)) {
+                return true
+            }
+            if (userInfoFetchedAt > 0L && gamificationScoreUpdatedAt + 60_000L < userInfoFetchedAt) {
+                return true
+            }
+            return false
+        }
+
+    /**
      * 今日实时新增、待明日凌晨结算的 LDC（= 主站实时 gamification_score - 积分站已结算 community_balance）。
+     * 若本地主站分早于积分站拉取时间且低于已结算基线，属于跨凌晨结算后的旧缓存错位，返回 null 待实时分刷新后再展示。
      */
     val dailyGrowthLdc: Int?
         get() {
             val score = gamificationScore ?: return null
             val settled = communityBalance.toDoubleOrNull() ?: 0.0
+            if (score + 0.001 < settled &&
+                (gamificationScoreUpdatedAt <= 0L || userInfoFetchedAt <= 0L || gamificationScoreUpdatedAt < userInfoFetchedAt)
+            ) {
+                return null
+            }
             return kotlin.math.round(score - settled).toInt()
         }
 }
@@ -2310,4 +2490,54 @@ data class NativeMailDraft(
     val text: String,
     val inReplyTo: String? = null,
     val references: String? = null,
+)
+
+data class SharedIssueResult(
+    val count: Int,
+    val userCreatedSharedIssue: Boolean,
+)
+
+data class PendingPostItem(
+    val id: Long,
+    val raw: String,
+    val title: String,
+    val topicId: Long?,
+    val categoryId: Int?,
+    val createdAt: String?,
+    val tags: List<String> = emptyList(),
+    val replyToPostNumber: Int? = null,
+    val replyTargetKnown: Boolean = false,
+) {
+    val isNewTopic: Boolean get() = topicId == null
+}
+
+@Serializable
+data class InviteItem(
+    val id: Long = 0L,
+    val inviteKey: String = "",
+    val inviteLink: String = "",
+    val maxRedemptionsAllowed: Int = 1,
+    val redemptionCount: Int = 0,
+    val expired: Boolean = false,
+    val createdAt: String? = null,
+    val expiresAt: String? = null,
+    val description: String? = null,
+    val email: String? = null,
+) {
+    val resolvedLink: String
+        get() = inviteLink.trim().ifBlank {
+            inviteKey.trim().takeIf { it.isNotEmpty() }?.let { "${Config.BASE_URL}/invites/$it" }.orEmpty()
+        }
+}
+
+@Serializable
+data class ExportHistoryItem(
+    val id: String,
+    val topicId: Long,
+    val title: String,
+    /** "markdown_save" | "markdown_share" | "notion" */
+    val kind: String,
+    val target: String,
+    val postCount: Int,
+    val createdAtMillis: Long = System.currentTimeMillis(),
 )

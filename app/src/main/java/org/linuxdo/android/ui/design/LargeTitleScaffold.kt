@@ -51,6 +51,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Text
 import androidx.compose.foundation.Canvas
+import androidx.compose.runtime.CompositionLocalProvider
+import dev.chrisbanes.haze.HazeState
 
 /** 回顶请求由各 Tab 独立递增;保存消费位置,避免切回页面时再次回顶。 */
 @Composable
@@ -96,6 +98,8 @@ fun IosLargeTitleScaffold(
 ) {
     ScrollToTopOnRequest(listState, scrollToTopRequest)
     val density = LocalDensity.current
+    // 列表本来就从导航栏下方滚过；把列表登记为模糊背景源，导航栏才能做成磨玻璃。
+    val hazeState = remember { HazeState() }
     var navBarHeight by remember { mutableStateOf(IosMetrics.navBarHeight) }
     val titleBoxHeight = maxOf(
         if (compactTop) IosMetrics.largeTitleHeight else 34.dp,
@@ -127,7 +131,8 @@ fun IosLargeTitleScaffold(
                     .fillMaxSize()
                     .graphicsLayer {
                         translationX = secondaryPageOffsetXProvider()
-                    },
+                    }
+                    .appGlassSource(hazeState),
                 contentPadding = PaddingValues(top = topPadding, bottom = bottomPadding),
             ) {
                 if (showLargeTitle) {
@@ -155,7 +160,8 @@ fun IosLargeTitleScaffold(
                     } else {
                         Modifier
                     }
-                ),
+                )
+                .appGlassSource(hazeState),
             contentPadding = PaddingValues(top = topPadding, bottom = bottomPadding),
         ) {
             if (showLargeTitle) {
@@ -211,25 +217,32 @@ fun IosLargeTitleScaffold(
                 titleAlpha = if (!showLargeTitle) 1f else collapse,
                 showDivider = if (!showLargeTitle) true else collapse > 0.01f,
                 backLabel = backLabel,
-                // 顶部时与大标题区同色、看起来融为一体,折叠后过渡成实色条。
+                // 顶部时与大标题区同色、看起来融为一体,折叠后过渡成磨玻璃(不支持时为实色条)。
                 background = if (!showLargeTitle) IosTheme.colors.card else lerp(
                     IosTheme.colors.groupedBackground,
                     IosTheme.colors.card,
                     collapse,
                 ),
+                hazeState = hazeState,
+                glassRestColor = if (showLargeTitle) IosTheme.colors.groupedBackground else null,
+                glassProgress = if (showLargeTitle) collapse else 1f,
                 onBack = onBack,
                 trailing = trailing,
                 customTitle = customCollapsedTitle,
             )
         }
 
-        floatingOverlay?.invoke(this)
+        floatingOverlay?.let { overlay ->
+            CompositionLocalProvider(LocalHazeState provides hazeState) { overlay(this) }
+        }
     }
 }
 
 /**
  * iOS 导航栏。44dp 高、标题居中、返回键是"箭头 + 上一页标题"的形态。
- * 背景必须不透明:Compose 没有原生毛玻璃,半透明会把滚动内容清晰地透出来。
+ * 默认背景不透明:半透明会把滚动内容清晰地透出来。传入 [hazeState] 时改为磨玻璃，
+ * 对背景源做实时模糊；系统不支持或用户关闭时仍使用不透明的 [background]。
+ * [glassRestColor] / [glassProgress] 让大标题页在顶部时保持与大标题区同色，随折叠过渡到磨玻璃。
  */
 @Composable
 fun IosNavBar(
@@ -239,6 +252,9 @@ fun IosNavBar(
     showDivider: Boolean = true,
     backLabel: String = "返回",
     background: Color = IosTheme.colors.card,
+    hazeState: HazeState? = null,
+    glassRestColor: Color? = null,
+    glassProgress: Float = 1f,
     onBack: (() -> Unit)? = null,
     trailing: @Composable () -> Unit = {},
     customTitle: (@Composable () -> Unit)? = null,
@@ -248,7 +264,18 @@ fun IosNavBar(
         72.dp,
         with(density) { (IosTheme.type.subheadline.fontSize * backLabel.length).toDp() } + 40.dp,
     )
-    Column(modifier.fillMaxWidth().background(background)) {
+    val barSurface = if (hazeState != null) {
+        Modifier.appGlassEffect(
+            state = hazeState,
+            fallbackColor = background,
+            highlightBorder = false,
+            restColor = glassRestColor,
+            progress = glassProgress,
+        )
+    } else {
+        Modifier.background(background)
+    }
+    Column(modifier.fillMaxWidth().then(barSurface)) {
         Box(
             Modifier
                 .fillMaxWidth()

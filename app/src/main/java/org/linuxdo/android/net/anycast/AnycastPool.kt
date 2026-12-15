@@ -1,9 +1,13 @@
 package org.linuxdo.android.net.anycast
 
+import android.net.Network
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -11,6 +15,10 @@ import org.linuxdo.android.net.NativeTunnelCore
 import org.linuxdo.android.net.TunnelConfig
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 池中单个节点的健康状态。
@@ -76,8 +84,27 @@ class AnycastPool(
     @Volatile
     private var stickyWinner: String? = null
 
-    /** 当前池快照，按优先级排序。 */
-    fun snapshot(): List<AnycastNode> = nodes.values.sortedWith(PRIORITY)
+    /** 已确认非 linux.do Zone 的不良 IP，进程期内不再入选与合并。 */
+    private val invalidZoneIps: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+
+    /** 已通过 `/cdn-cgi/trace` 验证 `h=linux.do` 的 IP 缓存。 */
+    private val verifiedZoneIps: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+
+    private val originCheckScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val originCheckInFlight = AtomicBoolean(false)
+    private val lastOriginCheckAtMs = AtomicLong(0L)
+
+    /** 开启 VPN 物理网卡绕过时注入，确保节点探测和借壳解析走物理网络而非代理通道。 */
+    @Volatile
+    var boundNetworkProvider: (() -> Network?)? = null
+
+    @Volatile
+    var onBypassDenied: (() -> Unit)? = null
+
+    /** 当前池快照，按优先级排序（已剔除回源验证失败的不良 IP）。 */
+    fun snapshot(): List<AnycastNode> = nodes.values
+        .filter { it.ip !in invalidZoneIps }
+        .sortedWith(PRIORITY)
 
     /**
      * 按优先级排序的可用 IP 列表（对齐 cfluxdo 1.1.0 的单一赢家与出口 IP 粘性策略）。
@@ -106,6 +133,13 @@ class AnycastPool(
             runCatching { NativeTunnelCore.setProxyUpstreamIp(elected) }
         }
         return elected
+    }
+
+    /**
+     * 解除旧网络环境下的粘性赢家绑定（不累加失败计数），下次请求时重新从健康池选优。
+     */
+    fun clearStickyWinner() = synchronized(lock) {
+        stickyWinner = null
     }
 
     /**
@@ -163,10 +197,14 @@ class AnycastPool(
     suspend fun refresh(): List<AnycastNode> {
         val targets = nodes.keys.toList()
         val gate = Semaphore(PROBE_CONCURRENCY)
+        val boundNetwork = boundNetworkProvider?.invoke()
+        val bypassCallback = onBypassDenied
         coroutineScope {
             targets.map { ip ->
                 async(Dispatchers.IO) {
-                    val result = gate.withPermit { AnycastProbe.probe(ip) }
+                    val result = gate.withPermit {
+                        AnycastProbe.probe(ip, network = boundNetwork, onBypassDenied = bypassCallback)
+                    }
                     synchronized(lock) {
                         val current = nodes[result.ip] ?: return@synchronized
                         val updatedNode = if (result.ok) {
@@ -207,9 +245,9 @@ class AnycastPool(
         ))
     }
 
-    /** 合并新节点（L3 的 OTA 列表、L4 的借壳结果）。已存在的节点保留其既有健康状态。 */
+    /** 合并新节点（L3 的 OTA 列表、L4 的借壳结果）。已存在的节点保留其既有健康状态，已证实无效的 IP 不再合并。 */
     fun merge(ips: List<String>) = synchronized(lock) {
-        val additions = ips.filter { it.isNotBlank() && it !in nodes }
+        val additions = ips.filter { it.isNotBlank() && it !in invalidZoneIps && it !in nodes }
         if (additions.isEmpty()) return
         nodes = nodes + additions.associateWith { AnycastNode(ip = it) }
     }
@@ -217,23 +255,74 @@ class AnycastPool(
     /**
      * L4 紧急再生：用系统 DNS 解析通用 CF 域名，借其 A 记录作为 Anycast 节点。
      *
-     * 这些域名在境内普遍未被污染，而它们的 A 记录本身就是 CF 泛播 IP，天然可复用。
-     *
-     * 结果经 [isUsablePublicIpv4] 过滤 —— 这一步不是形式主义：设备或宿主若运行分流工具，系统
-     * DNS 会返回 `198.18.0.0/15` 段的 fake-ip，拿去直连必然失败且极难排查。
+     * 对不在内置种子池中的未知新 IP，单点执行 1 次无 Cookie `/cdn-cgi/trace` 校验 `h=linux.do`，
+     * 淘汰不可回源节点，兼顾准确性与零日常风控。
      */
     suspend fun borrowViaSystemDns(): List<String> = withContext(Dispatchers.IO) {
         val hosts = listOf(targetHost, "www.$targetHost")
-        hosts.asSequence()
+        val boundNetwork = boundNetworkProvider?.invoke()
+        val bypassCallback = onBypassDenied
+        val candidates = hosts.asSequence()
             .flatMap { host ->
-                runCatching { InetAddress.getAllByName(host).asSequence() }
-                    .getOrElse { emptySequence() }
+                runCatching {
+                    val resolved = boundNetwork?.getAllByName(host) ?: InetAddress.getAllByName(host)
+                    resolved.asSequence()
+                }.getOrElse { emptySequence() }
             }
             .filterIsInstance<Inet4Address>()
             .mapNotNull { it.hostAddress }
-            .filter { isUsablePublicIpv4(it) }
+            .filter { isUsablePublicIpv4(it) && it !in invalidZoneIps }
             .distinct()
+            .take(3)
             .toList()
+        candidates.filter { ip ->
+            if (ip in DEFAULT_SEEDS || ip in FALLBACK_SEEDS || ip in verifiedZoneIps) {
+                true
+            } else {
+                val valid = AnycastProbe.verifyZoneOrigin(
+                    ip = ip,
+                    targetHost = targetHost,
+                    network = boundNetwork,
+                    onBypassDenied = bypassCallback,
+                )
+                if (valid) verifiedZoneIps.add(ip) else invalidZoneIps.add(ip)
+                valid
+            }
+        }
+    }
+
+    /** 当业务遭遇疑似非目标 Zone 回源错误码时，按需异步单点校验当前赢家；异常立即拉黑并轮换。 */
+    fun checkWinnerOriginAsync() {
+        val targetIp = winner() ?: return
+        if (targetIp in verifiedZoneIps && lastOriginCheckAtMs.get() > 0L) return
+        val now = System.currentTimeMillis()
+        val prev = lastOriginCheckAtMs.get()
+        if (now - prev < 60_000L) return
+        if (!originCheckInFlight.compareAndSet(false, true)) return
+        lastOriginCheckAtMs.set(now)
+        originCheckScope.launch {
+            try {
+                val boundNetwork = boundNetworkProvider?.invoke()
+                val valid = AnycastProbe.verifyZoneOrigin(
+                    ip = targetIp,
+                    targetHost = targetHost,
+                    network = boundNetwork,
+                    onBypassDenied = onBypassDenied,
+                )
+                if (valid) {
+                    verifiedZoneIps.add(targetIp)
+                } else {
+                    invalidZoneIps.add(targetIp)
+                    synchronized(lock) {
+                        nodes = nodes - targetIp
+                        if (stickyWinner == targetIp) stickyWinner = null
+                    }
+                    rotateWinner()
+                }
+            } finally {
+                originCheckInFlight.set(false)
+            }
+        }
     }
 
     companion object {

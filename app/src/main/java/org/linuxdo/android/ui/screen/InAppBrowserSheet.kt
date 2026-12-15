@@ -150,6 +150,7 @@ import org.linuxdo.android.net.gecko.LINKED_H5_CONTEXT_PREFIX
 import org.linuxdo.android.net.NeedsInteractiveVerification
 import org.linuxdo.android.net.gecko.GeckoManager
 import org.linuxdo.android.ui.design.IosTheme
+import org.linuxdo.android.ui.design.appGlassEffect
 import org.linuxdo.android.ui.design.FullscreenDialog
 import android.Manifest
 import android.content.ContentValues
@@ -3416,6 +3417,7 @@ private fun ActionSheetItem(
 fun MiniAppFloatingPill(
     onRestore: (url: String) -> Unit,
     modifier: Modifier = Modifier,
+    hazeState: dev.chrisbanes.haze.HazeState? = null,
 ) {
     val holder = MiniAppSessionPool.activeHolder
     val visible = holder != null && MiniAppSessionPool.isFloating && !MiniAppSessionPool.isContainerVisible
@@ -3449,6 +3451,8 @@ fun MiniAppFloatingPill(
         }
 
         val pillShape = RoundedCornerShape(22.dp)
+        // 拖动时不挂实时模糊，松手后恢复磨玻璃。
+        var dragging by remember { mutableStateOf(false) }
         val bgBrush = if (isDark) {
             Brush.horizontalGradient(listOf(Color(0xEE222631), Color(0xEE1A1D26)))
         } else {
@@ -3462,7 +3466,13 @@ fun MiniAppFloatingPill(
                 .widthIn(min = 124.dp, max = 168.dp)
                 .shadow(10.dp, pillShape, ambientColor = Color(0xFF07C160).copy(alpha = 0.25f))
                 .clip(pillShape)
-                .background(bgBrush)
+                .then(
+                    if (!dragging && hazeState != null && org.linuxdo.android.ui.design.AppGlass.active) {
+                        Modifier.appGlassEffect(hazeState, pillShape, highlightBorder = false)
+                    } else {
+                        Modifier.background(bgBrush)
+                    },
+                )
                 .border(
                     1.dp,
                     if (isDark) Color(0x5507C160) else Color(0x6607C160),
@@ -3470,7 +3480,10 @@ fun MiniAppFloatingPill(
                 )
                 .pointerInput(maxWidthPx, maxHeightPx) {
                     detectDragGestures(
+                        onDragStart = { dragging = true },
+                        onDragCancel = { dragging = false },
                         onDragEnd = {
+                            dragging = false
                             val centerX = currentX + pillWidthPx / 2f
                             val snapRight = centerX >= maxWidthPx / 2f
                             MiniAppSessionPool.floatXOnRight = snapRight
@@ -4124,11 +4137,12 @@ private fun NativeMailField(
 @Composable
 private fun NativeMailReader(body: NativeMailBody, modifier: Modifier) {
     var htmlMode by remember(body.summary.uid) { mutableStateOf(body.html != null) }
+    var htmlRendererGone by remember(body.summary.uid) { mutableStateOf(false) }
     Column(modifier) {
-        if (body.html != null) TextButton(onClick = { htmlMode = !htmlMode }) {
+        if (body.html != null && !htmlRendererGone) TextButton(onClick = { htmlMode = !htmlMode }) {
             Text(if (htmlMode) "纯文本阅读" else "显示格式正文", color = IosTheme.colors.accent)
         }
-        if (!htmlMode || body.html == null) SelectionContainer(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+        if (!htmlMode || htmlRendererGone || body.html == null) SelectionContainer(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             Text(body.text, color = IosTheme.colors.label, fontSize = 16.sp, modifier = Modifier.padding(16.dp))
         } else {
             val context = LocalContext.current
@@ -4148,6 +4162,17 @@ private fun NativeMailReader(body: NativeMailBody, modifier: Modifier) {
                             if (request.hasGesture() && request.url.scheme in setOf("https", "http", "mailto")) openExternal(context, request.url.toString())
                             return true
                         }
+
+                        override fun onRenderProcessGone(
+                            view: android.webkit.WebView?,
+                            detail: android.webkit.RenderProcessGoneDetail?,
+                        ): Boolean {
+                            (context.applicationContext as? App)?.container?.diagnostics
+                                ?.log("邮件正文 WebView渲染进程退出(didCrash=${detail?.didCrash()})，已退回纯文本")
+                            htmlRendererGone = true
+                            destroyWebViewSafely(view)
+                            return true
+                        }
                     }
                     val textColor = if (colors.isDark) "#eeeeee" else "#222222"
                     loadDataWithBaseURL("https://mail.invalid/", "<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>" +
@@ -4155,7 +4180,7 @@ private fun NativeMailReader(body: NativeMailBody, modifier: Modifier) {
                         "</head><body>${body.html}</body></html>", "text/html", "UTF-8", null)
                 }
             }
-            DisposableEffect(view) { onDispose { view.stopLoading(); view.destroy() } }
+            DisposableEffect(view) { onDispose { destroyWebViewSafely(view) } }
             AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
         }
     }

@@ -22,8 +22,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.chrisbanes.haze.HazeState
 import org.linuxdo.android.ui.design.IosFullDivider
 import org.linuxdo.android.ui.design.IosTheme
+import org.linuxdo.android.ui.design.appGlassEffect
 
 enum class MainTab(val label: String, val root: Route) {
     Latest("首页", Route.TopicList),
@@ -39,6 +41,7 @@ fun TabBar(
     homeFeedLabel: String = "首页",
     categoriesTabLabel: String = "分类",
     unreadCount: Int = 0,
+    hazeState: HazeState? = null,
     onSelect: (MainTab) -> Unit,
 ) {
     val isDark = IosTheme.colors.isDark
@@ -46,13 +49,11 @@ fun TabBar(
     val activeTint = if (isDark) Color(0xFFFFFFFF) else Color(0xFF181818)
     val inactiveTint = if (isDark) Color(0xFF8A8A8A) else Color(0xFF767676)
 
-    // 微博/iOS 风格半透明毛玻璃底栏：82%~85% 半透明主题卡片色 + 顶部极细微透描边，通透轻盈
-    val barBackground = IosTheme.colors.card.copy(alpha = if (isDark) 0.82f else 0.85f)
-
+    // 支持时实时模糊背后的列表（不再透出清晰的文字与图片）；不支持或关闭时用 94%~95% 高不透明度实色。
     Column(
         Modifier
             .fillMaxWidth()
-            .background(barBackground)
+            .appGlassEffect(hazeState, highlightBorder = false)
     ) {
         Box(
             Modifier

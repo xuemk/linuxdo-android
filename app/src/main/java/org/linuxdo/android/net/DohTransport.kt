@@ -42,14 +42,27 @@ internal fun normalizeNativeConnectFailure(error: IOException): IOException {
 class DohTransport(
     val serverUrl: String,
     val bootstrapIps: List<String> = emptyList(),
+    val networkHandle: Long = 0L,
     private val handshake: (String, Boolean) -> Unit = { _, _ -> }
 ) : Closeable {
-    constructor(server: DohServer, handshake: (String, Boolean) -> Unit = { _, _ -> }) :
-        this(server.url, server.bootstrapIps, handshake)
+    constructor(
+        server: DohServer,
+        networkHandle: Long = 0L,
+        handshake: (String, Boolean) -> Unit = { _, _ -> },
+    ) : this(server.url, server.bootstrapIps, networkHandle, handshake)
+
+    companion object {
+        @Volatile
+        var onVpnBypassDenied: (() -> Unit)? = null
+    }
 
     init { NativeAlpnPlatform.install() }
     private val profile = NativeDoh.createProfile(
-        JSONObject().put("url", serverUrl).put("bootstrap", JSONArray(bootstrapIps)).toString()
+        JSONObject()
+            .put("url", serverUrl)
+            .put("bootstrap", JSONArray(bootstrapIps))
+            .put("network", networkHandle)
+            .toString()
     )
     private val lock = Any()
     private var closed = false
@@ -58,16 +71,29 @@ class DohTransport(
     val dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             synchronized(lock) { if (closed) throw UnknownHostException("DoH: profile_closed") }
-            val ips = JSONObject(NativeDoh.lookup(profile, hostname)).getJSONArray("ips")
-            return (0 until ips.length()).map {
-                InetAddress.getByAddress(hostname, InetAddress.getByName(ips.getString(it)).address)
+            return try {
+                val ips = JSONObject(NativeDoh.lookup(profile, hostname)).getJSONArray("ips")
+                (0 until ips.length()).map {
+                    InetAddress.getByAddress(hostname, InetAddress.getByName(ips.getString(it)).address)
+                }
+            } catch (error: IOException) {
+                if (networkHandle != 0L && error.message?.contains("vpn_bypass_denied") == true) {
+                    onVpnBypassDenied?.invoke()
+                }
+                throw error
             }
         }
     }
 
     private fun socket(): RustSocket = synchronized(lock) {
         if (closed) throw SocketException("DoH: profile_closed")
-        RustSocket(NativeDoh.openSocket(profile), dns) { socket ->
+        RustSocket(
+            handle = NativeDoh.openSocket(profile),
+            dns = dns,
+            onBypassDenied = {
+                if (networkHandle != 0L) onVpnBypassDenied?.invoke()
+            },
+        ) { socket ->
             synchronized(lock) { sockets.remove(socket) }
         }.also { sockets += it }
     }
@@ -120,7 +146,12 @@ class DohTransport(
     }
 }
 
-private class RustSocket(val handle: Long, private val dns: Dns, private val onClose: (RustSocket) -> Unit) : Socket() {
+private class RustSocket(
+    val handle: Long,
+    private val dns: Dns,
+    private val onBypassDenied: () -> Unit,
+    private val onClose: (RustSocket) -> Unit,
+) : Socket() {
     private val closed = AtomicBoolean(false)
     private var remote: InetSocketAddress? = null
     private var readTimeout = 0
@@ -156,6 +187,9 @@ private class RustSocket(val handle: Long, private val dns: Dns, private val onC
         try {
             NativeDoh.connect(handle, ip.hostAddress.orEmpty(), address.port, timeout)
         } catch (error: IOException) {
+            if (error.message?.contains("vpn_bypass_denied") == true) {
+                onBypassDenied()
+            }
             throw normalizeNativeConnectFailure(error)
         }
         remote = InetSocketAddress(ip, address.port)

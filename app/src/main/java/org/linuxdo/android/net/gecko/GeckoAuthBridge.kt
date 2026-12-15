@@ -246,6 +246,8 @@ class GeckoAuthBridge private constructor(
         private val cookieRequests = mutableMapOf<String, CompletableDeferred<JSONObject>>()
         private val cookieScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
         private var boundSessionStore: SessionStore? = null
+        @Volatile private var desiredBypassProxyPort: Int = 0
+        @Volatile private var lastSyncedBypassProxyPort: Int = -1
 
         internal fun bindSessionStore(store: SessionStore) {
             boundSessionStore = store
@@ -398,6 +400,7 @@ class GeckoAuthBridge private constructor(
         private fun disconnectCookieControl(port: WebExtension.Port) {
             if (cookiePort !== port) return
             cookiePort = null
+            lastSyncedBypassProxyPort = -1
             cookieConnection = CompletableDeferred()
             val waiting = cookieRequests.values.toList()
             cookieRequests.clear()
@@ -450,6 +453,20 @@ class GeckoAuthBridge private constructor(
 
                         override fun onDisconnect(port: WebExtension.Port) = disconnectCookieControl(port)
                     })
+                    val pendingBypassPort = desiredBypassProxyPort
+                    if (pendingBypassPort > 0) {
+                        val sent = runCatching {
+                            port.postMessage(
+                                JSONObject()
+                                    .put("id", "sync-bypass-${UUID.randomUUID()}")
+                                    .put("command", "setBypassProxy")
+                                    .put("port", pendingBypassPort),
+                            )
+                        }.isSuccess
+                        if (sent) lastSyncedBypassProxyPort = pendingBypassPort
+                    } else {
+                        lastSyncedBypassProxyPort = 0
+                    }
                     if (!cookieConnection.isCompleted) cookieConnection.complete(port)
                 }
             }, COOKIE_CONTROL_APP)
@@ -509,6 +526,28 @@ class GeckoAuthBridge private constructor(
                 for (index in 0 until array.length()) {
                     array.optString(index).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
+            }
+        }
+
+        /**
+         * 同步 GeckoView 本地物理网卡绕过代理端口（port<=0 表示取消绕过）。
+         * 仅记录期望端口并在已建立的扩展控制端口上直接投递，严禁反调 GeckoManager 触发重入死循环。
+         */
+        internal fun syncBypassProxyPort(port: Int) {
+            val targetPort = if (port > 0) port else 0
+            desiredBypassProxyPort = targetPort
+            val activePort = cookiePort ?: return
+            if (lastSyncedBypassProxyPort == targetPort) return
+            val sent = runCatching {
+                activePort.postMessage(
+                    JSONObject()
+                        .put("id", "sync-bypass-${UUID.randomUUID()}")
+                        .put("command", "setBypassProxy")
+                        .put("port", targetPort),
+                )
+            }.isSuccess
+            if (sent) {
+                lastSyncedBypassProxyPort = targetPort
             }
         }
 

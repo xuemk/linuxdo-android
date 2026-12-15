@@ -192,19 +192,20 @@ object Config {
      */
     const val FALLBACK_VERSION_MANIFEST_JSON = """
         {
-          "versionCode": 21,
-          "versionName": "1.6.3",
+          "versionCode": 23,
+          "versionName": "1.7.0",
           "forceUpdate": false,
           "minVersionCode": 1,
-          "title": "LINUX DO Android v1.6.3 正式版更新说明",
+          "title": "LINUX DO Android v1.7.0 正式版更新说明",
           "changelog": [
-            "1、合并社区佬友多项 PR 贡献（#12 #13 #14）：支持帖子 @用户 直达原生主页、个人简介表情渲染与展开，修复导航页点击穿透",
-            "2、阅读与页面交互升级：新增图片与文字磨玻璃遮罩（点击查看）、适配 Discourse 新版 POST /srv/pv 浏览统计、修复最小化回前台新帖自动感知失效",
-            "3、更新容灾与直连稳定增强：应用内更新支持 CDN 与主备直连节点多级自动回退加速，新增备灾 DoH 并联动内置浏览器同步切线",
-            "4、会话风控与微应用修复：实现 _t 凭据双端同步防掉登录、修复新安装徽章无法加载与 cdk 授权误中断，修复专属邮箱重登与微应用保存图片"
+            "1、视觉与大屏升级：引入全局实时毛玻璃效果（Android 12L+），新增平板与折叠屏大屏左右分栏阅读，重塑悬浮胶囊合体交互与四档可视化透明度/字号调节",
+            "2、社区重磅新功能：支持帖内他人楼层 LDC 积分打赏、跨设备扫码/口令快捷登录、帖内 Mermaid 图表离线高清渲染、桌面长按自定义快捷菜单",
+            "3、效率与内容管理：「我的」新增待审内容（主帖+评论）与邀请链接管理，话题支持极简一屏导出 Markdown（主帖/全帖评论）与系统好友直享，新增全量脱敏诊断日志一级导出",
+            "4、列表动态进化：新增评论数与查看数三层静默动态同步、自动剔除已删除/404 话题、列表配图防剧透与折叠智能保护，修复回前台新话题横幅感知",
+            "5、全场景直连与流畅度：升级代理环境保持 DoH（全面兼容 Clash、Tailscale 组网及本地跳广/DNS 类 VPN 直连免频繁弹盾），新增帖内音视频 256MB 磁盘缓存秒播，根治消息页偶发 HTTP 400 报错与跨天积分待结负分"
           ],
-          "apkUrl": "https://dl.mkx.cc.cd/releases/v1.6.3/linuxdo-1.6.3-release.apk?sha=bba071bf",
-          "apkSha256": "bba071bfad3f26b5ebeb4add03da6229b59bf848a2d6e61c1fc45d9d33ec474a"
+          "apkUrl": "https://dl.mkx.cc.cd/releases/v1.7.0/linuxdo-1.7.0-release.apk",
+          "apkSha256": ""
         }
     """
 }

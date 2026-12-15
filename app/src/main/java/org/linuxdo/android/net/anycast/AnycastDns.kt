@@ -63,6 +63,13 @@ class AnycastDns(
             try {
                 pool.refresh()
                 if (!pool.hasHealthyProbedNode()) {
+                    val borrowed = pool.borrowViaSystemDns()
+                    if (borrowed.isNotEmpty()) {
+                        pool.merge(borrowed)
+                        pool.refresh()
+                    }
+                }
+                if (!pool.hasHealthyProbedNode()) {
                     lastRefreshAtNanos = 0L
                 }
             } finally {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "LinuxDo authentication bridge",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "browser_specific_settings": {
     "gecko": { "id": "linuxdo-auth@linuxdo.android" }
   },
@@ -10,9 +10,11 @@
     "nativeMessagingFromContent",
     "geckoViewAddons",
     "cookies",
+    "proxy",
     "webRequest",
     "webRequestBlocking",
-    "https://linux.do/*"
+    "https://linux.do/*",
+    "<all_urls>"
   ],
   "background": { "scripts": ["background.js"] },
   "content_scripts": [{

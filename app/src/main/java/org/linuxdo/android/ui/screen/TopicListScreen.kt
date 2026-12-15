@@ -76,6 +76,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
@@ -97,6 +98,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
@@ -109,6 +111,15 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.linuxdo.android.ui.SavedTopicsLayersIcon
+import org.linuxdo.android.ui.UNIFIED_FLOATING_PILL_IDLE_ALPHA
+import org.linuxdo.android.ui.design.LocalFloatingBallIdleAlpha
+import org.linuxdo.android.ui.design.LocalHazeState
+import org.linuxdo.android.ui.design.appFloatingGlassEffect
+import org.linuxdo.android.ui.design.appGlassEffect
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -151,6 +162,8 @@ import kotlin.math.roundToInt
 import org.jsoup.Jsoup
 import org.linuxdo.android.data.Category
 import org.linuxdo.android.data.Topic
+import org.linuxdo.android.data.TopicOpStore
+import org.linuxdo.android.data.hasSensitiveCoverKeyword
 import org.linuxdo.android.data.originalImageUrl
 import org.linuxdo.android.data.thumbnailUrlForList
 import org.linuxdo.android.net.IMAGE_AUTO_RETRY_LIMIT
@@ -219,12 +232,17 @@ fun TopicListScreen(
     sortOrder: TopicSortOrder = TopicSortOrder.Default,
     sortAscending: Boolean = false,
     onSortChange: (TopicSortOrder) -> Unit = {},
+    /** 外部（桌面快捷方式）请求打开排序面板；打开后回调 [onSortDialogRequestConsumed] 清除请求。 */
+    sortDialogRequested: Boolean = false,
+    onSortDialogRequestConsumed: () -> Unit = {},
     floatingBallEnabled: Boolean = true,
     floatingBallActions: List<FloatingAction> = FloatingAction.DEFAULT_ACTIONS,
     floatingBallXRatio: Float = 0.95f,
     floatingBallYRatio: Float = 1.0f,
     floatingBallOnRight: Boolean = true,
     onFloatingBallPositionChange: (Float, Float) -> Unit = { _, _ -> },
+    savedTopicCount: Int = 0,
+    onOpenSavedTopics: (() -> Unit)? = null,
     onNavigateToDrafts: (() -> Unit)? = null,
     onNavigateToSearch: (() -> Unit)? = null,
     onNavigateToCategories: (() -> Unit)? = null,
@@ -240,10 +258,12 @@ fun TopicListScreen(
     onNavigateToReplies: (() -> Unit)? = null,
     feedGraphicMode: Boolean = true,
     feedDisplayMode: String = "no_excerpt",
+    listCoverGuardMode: String = "smart",
     showTopicUnreadDot: Boolean = true,
     topicUnreadDotPosition: TopicUnreadDotPosition = TopicUnreadDotPosition.Avatar,
     onPrefetchExcerpt: ((Any, List<Long>, () -> Set<Long>) -> Unit)? = null,
     onPrefetchExcerpts: ((List<Topic>) -> Unit)? = null,
+    onSyncVisibleCounters: ((List<Long>) -> Unit)? = null,
     onScrollBusyChanged: ((Any, Boolean) -> Unit)? = null,
     onBarsVisibilityChange: ((Boolean) -> Unit)? = null,
     barsVisible: Boolean = true,
@@ -451,6 +471,12 @@ fun TopicListScreen(
     val clipboardManager = LocalClipboardManager.current
     var noticeToast by remember { mutableStateOf<String?>(null) }
     var showSortDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(sortDialogRequested) {
+        if (sortDialogRequested) {
+            showSortDialog = true
+            onSortDialogRequestConsumed()
+        }
+    }
     var flagTargetTopic by remember { mutableStateOf<Topic?>(null) }
     var flagSubmitting by remember { mutableStateOf(false) }
     var flagError by remember { mutableStateOf<String?>(null) }
@@ -528,6 +554,72 @@ fun TopicListScreen(
     // 全量模式（大图 / 小图 / 无图）均不主动爬取话题正文，只展示列表接口自带标题与元信息。
     LaunchedEffect(active, currentPrefetchExcerpt) {
         currentPrefetchExcerpt?.invoke(scrollBusySource, emptyList()) { emptySet() }
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var resumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val topicIdsByLazyKey = remember(pinnedGroups, plainItems, previewKeyPrefix) {
+        buildMap<String, List<Long>> {
+            pinnedGroups.forEach { group ->
+                if (group.isNotEmpty()) {
+                    put("${previewKeyPrefix}_pinned_${group.first().topic.id}", group.map { it.topic.id })
+                }
+            }
+            plainItems.forEach { item ->
+                put("${previewKeyPrefix}_${item.listKey}", listOf(item.topic.id))
+            }
+        }
+    }
+    val visibleCounterTopicIds by remember(listState, topicIdsByLazyKey, plainItems) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val visibleKeys = layout.visibleItemsInfo
+                .filter { it.offset < layout.viewportEndOffset && it.offset + it.size > layout.viewportStartOffset }
+                .mapNotNull { it.key as? String }
+            val directIds = visibleKeys.flatMap { topicIdsByLazyKey[it].orEmpty() }
+            if (directIds.isEmpty()) emptyList()
+            else {
+                val lastDirectId = directIds.last()
+                val idx = plainItems.indexOfFirst { it.topic.id == lastDirectId }
+                val lookahead = if (idx >= 0) {
+                    plainItems.subList((idx + 1).coerceAtMost(plainItems.size), (idx + 7).coerceAtMost(plainItems.size))
+                        .map { it.topic.id }
+                } else emptyList()
+                (directIds + lookahead).distinct().take(20)
+            }
+        }
+    }
+    val currentSyncVisibleCounters by rememberUpdatedState(onSyncVisibleCounters)
+    val latestVisibleCounterIds by rememberUpdatedState(visibleCounterTopicIds)
+    LaunchedEffect(
+        active,
+        currentFeed,
+        currentCategoryId,
+        listState.isScrollInProgress,
+        visibleCounterTopicIds,
+        resumeTick,
+    ) {
+        val sync = currentSyncVisibleCounters ?: return@LaunchedEffect
+        if (!active || listState.isScrollInProgress || effectiveState.refreshing || effectiveState.initialLoading) {
+            return@LaunchedEffect
+        }
+        if (latestVisibleCounterIds.isEmpty()) return@LaunchedEffect
+        delay(2_500L)
+        while (isActive && active && !listState.isScrollInProgress) {
+            val ids = latestVisibleCounterIds
+            if (ids.isNotEmpty()) {
+                sync(ids)
+            }
+            delay(50_000L)
+        }
     }
 
     val feedDragOffsetPx = remember { Animatable(0f) }
@@ -796,6 +888,7 @@ fun TopicListScreen(
                     onClick = { if (onOpenItem != null) onOpenItem(item) else onOpenTopic(item.topic) },
                     feedGraphicMode = isGraphic,
                     feedDisplayMode = feedDisplayMode,
+                    listCoverGuardMode = listCoverGuardMode,
                     showTopicUnreadDot = showTopicUnreadDot,
                     topicUnreadDotPosition = topicUnreadDotPosition,
                 )
@@ -954,12 +1047,11 @@ fun TopicListScreen(
             },
             floatingOverlay = {
                 var bannerAlphaTarget by remember { mutableFloatStateOf(1f) }
-                LaunchedEffect(listState.isScrollInProgress, effectiveState.incomingTopicIds.isEmpty()) {
-                    if (listState.isScrollInProgress || effectiveState.incomingTopicIds.isEmpty()) {
-                        bannerAlphaTarget = 1f
-                    } else {
-                        delay(2000L)
-                        bannerAlphaTarget = FLOATING_BALL_IDLE_ALPHA
+                LaunchedEffect(listState.isScrollInProgress, effectiveState.incomingTopicIds, resumeTick) {
+                    bannerAlphaTarget = 1f
+                    if (!listState.isScrollInProgress && effectiveState.incomingTopicIds.isNotEmpty()) {
+                        delay(3_500L)
+                        bannerAlphaTarget = INCOMING_BANNER_IDLE_ALPHA
                     }
                 }
                 val bannerAlpha by animateFloatAsState(
@@ -990,9 +1082,31 @@ fun TopicListScreen(
                         modifier = Modifier.graphicsLayer { alpha = bannerAlpha },
                     )
                 }
-                if (floatingBallEnabled && floatingBallActions.isNotEmpty()) {
+                val showAssistiveZone = floatingBallEnabled && floatingBallActions.isNotEmpty()
+                val showSavedZone = savedTopicCount > 0 && onOpenSavedTopics != null
+                if (!showAssistiveZone) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 14.dp, bottom = 68.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TopicSortFab(
+                            sortOrder = sortOrder,
+                            ascending = sortAscending,
+                            onClick = { showSortDialog = true },
+                        )
+                        if (onCreateTopic != null) {
+                            CreateTopicFab(onClick = onCreateTopic)
+                        }
+                    }
+                }
+                if (showAssistiveZone || showSavedZone) {
                     FloatingAssistiveBall(
-                        actions = floatingBallActions,
+                        actions = if (showAssistiveZone) floatingBallActions else emptyList(),
+                        savedTopicCount = if (showSavedZone) savedTopicCount else 0,
+                        onOpenSavedTopics = onOpenSavedTopics,
                         sortOrder = sortOrder,
                         sortAscending = sortAscending,
                         initialXRatio = floatingBallXRatio,
@@ -1019,23 +1133,6 @@ fun TopicListScreen(
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 14.dp, bottom = 68.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        TopicSortFab(
-                            sortOrder = sortOrder,
-                            ascending = sortAscending,
-                            onClick = { showSortDialog = true },
-                        )
-                        if (onCreateTopic != null) {
-                            CreateTopicFab(onClick = onCreateTopic)
-                        }
-                    }
                 }
                 if (showSortDialog) {
                     TopicSortDialog(
@@ -1114,19 +1211,17 @@ fun TopicListScreen(
 /** 列表右下角创建新话题悬浮按钮（笔状图标，与详情页回复按钮风格一致）。 */
 @Composable
 private fun CreateTopicFab(onClick: () -> Unit) {
+    val hazeState = LocalHazeState.current
+    val idleAlpha = LocalFloatingBallIdleAlpha.current.coerceIn(0.10f, 1.00f)
     val tintColor = IosTheme.colors.accent
-    val bgBase = IosTheme.colors.card.copy(alpha = 0.95f)
-    val bgTint = tintColor.copy(alpha = 0.12f)
-    val borderColor = tintColor.copy(alpha = 0.28f)
+    val fallbackColor = lerp(IosTheme.colors.card, tintColor, 0.12f).copy(alpha = 0.95f)
     val fabShape = RoundedCornerShape(16.dp)
     Box(
         Modifier
             .size(48.dp)
-            .shadow(elevation = 3.dp, shape = fabShape, clip = false)
-            .clip(fabShape)
-            .background(bgBase)
-            .background(bgTint)
-            .border(1.dp, borderColor, fabShape)
+            .graphicsLayer { alpha = idleAlpha }
+            .shadow(elevation = (3f * idleAlpha).dp, shape = fabShape, clip = false)
+            .appFloatingGlassEffect(state = hazeState, shape = fabShape, fallbackColor = fallbackColor)
             .clickable(onClick = onClick)
             .semantics { contentDescription = "创建新话题" },
         contentAlignment = Alignment.Center,
@@ -1157,19 +1252,19 @@ private fun TopicSortFab(
     ascending: Boolean,
     onClick: () -> Unit,
 ) {
+    val hazeState = LocalHazeState.current
+    val idleAlpha = LocalFloatingBallIdleAlpha.current.coerceIn(0.10f, 1.00f)
     val isDefault = sortOrder == TopicSortOrder.Default
     val activeColor = IosTheme.colors.accent
     val tintColor = if (isDefault) IosTheme.colors.secondaryLabel else activeColor
     val bgBase = IosTheme.colors.card.copy(alpha = 0.94f)
-    val borderColor = if (isDefault) IosTheme.colors.separator.copy(alpha = 0.4f) else activeColor.copy(alpha = 0.45f)
 
     Box(
         Modifier
             .size(44.dp)
-            .shadow(elevation = 3.dp, shape = CircleShape, clip = false)
-            .clip(CircleShape)
-            .background(bgBase)
-            .border(1.dp, borderColor, CircleShape)
+            .graphicsLayer { alpha = idleAlpha }
+            .shadow(elevation = (3f * idleAlpha).dp, shape = CircleShape, clip = false)
+            .appFloatingGlassEffect(state = hazeState, shape = CircleShape, fallbackColor = bgBase)
             .clickable(onClick = onClick)
             .semantics { contentDescription = "列表排序：${sortOrder.label}" },
         contentAlignment = Alignment.Center,
@@ -2280,6 +2375,9 @@ private fun TopicThumbnailImage(
     widthPx: Int,
     heightPx: Int,
     modifier: Modifier,
+    blurred: Boolean = false,
+    compact: Boolean = false,
+    onReveal: (() -> Unit)? = null,
 ) {
     var useFallback by remember(thumbnailUrl, fallbackUrl) { mutableStateOf(false) }
     var retry by remember(thumbnailUrl, fallbackUrl) { mutableIntStateOf(0) }
@@ -2297,18 +2395,46 @@ private fun TopicThumbnailImage(
             retry++
         }
     }
-    AsyncImage(
-        model = if (useFallback) fallbackRequest else thumbnailRequest,
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
-        modifier = modifier,
-        onError = { state ->
-            when {
-                isTransientImageError(state.result.throwable) && retry < IMAGE_AUTO_RETRY_LIMIT -> pendingRetry = true
-                !useFallback && canFallback -> useFallback = true
+    Box(modifier = modifier) {
+        val imageModifier = if (blurred && android.os.Build.VERSION.SDK_INT >= 31) {
+            Modifier.fillMaxSize().blur(20.dp)
+        } else {
+            Modifier.fillMaxSize()
+        }
+        AsyncImage(
+            model = if (useFallback) fallbackRequest else thumbnailRequest,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = imageModifier,
+            onError = { state ->
+                when {
+                    isTransientImageError(state.result.throwable) && retry < IMAGE_AUTO_RETRY_LIMIT -> pendingRetry = true
+                    !useFallback && canFallback -> useFallback = true
+                }
+            },
+        )
+        if (blurred) {
+            val scrimAlpha = if (android.os.Build.VERSION.SDK_INT >= 31) 0.56f else 0.95f
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(IosTheme.colors.fieldBackground.copy(alpha = scrimAlpha))
+                    .then(if (onReveal != null) Modifier.clickable { onReveal() } else Modifier),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (compact) "👁 预览" else "👁 剧透/敏感配图 · 点击预览",
+                    style = IosTheme.type.caption.copy(fontSize = if (compact) 11.sp else 12.sp),
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.Black.copy(alpha = 0.52f))
+                        .padding(horizontal = if (compact) 7.dp else 12.dp, vertical = if (compact) 3.dp else 6.dp),
+                )
             }
-        },
-    )
+        }
+    }
 }
 
 /**
@@ -2332,6 +2458,7 @@ fun TopicRow(
     onClick: () -> Unit,
     feedGraphicMode: Boolean = true,
     feedDisplayMode: String = "no_excerpt",
+    listCoverGuardMode: String = "smart",
     showTopicUnreadDot: Boolean = true,
     topicUnreadDotPosition: TopicUnreadDotPosition = TopicUnreadDotPosition.Avatar,
 ) {
@@ -2342,14 +2469,27 @@ fun TopicRow(
     val topic = item.topic
     // 首次组合查一次本地库；之后改读内存态，详情页或预取记下封面时这一行会随之刷新。
     val storedCoverUrl = remember(topic.id) { ExcerptCache.getCoverImage(topic.id) }
+    val storedVisibility = remember(topic.id) { ExcerptCache.getCoverVisibility(topic.id) }
     val coverImageUrl = ExcerptCache.peekCoverImage(topic.id) ?: storedCoverUrl
-    val largeThumbnailUrl = remember(topic.id, topic.imageUrl, topic.thumbnails, coverImageUrl) {
-        topic.thumbnailUrlForList(targetWidth = 960) ?: coverImageUrl
+    val coverVisibility = ExcerptCache.peekCoverVisibility(topic.id) ?: storedVisibility
+    val hideCover = listCoverGuardMode != "off" && coverVisibility == TopicOpStore.COVER_HIDDEN_DETAILS
+    val shouldBlur = !hideCover && when (listCoverGuardMode) {
+        "blur_all" -> true
+        "smart" -> coverVisibility == TopicOpStore.COVER_BLURRED_SPOILER ||
+            (coverVisibility == null && topic.hasSensitiveCoverKeyword())
+        else -> false
     }
-    val smallThumbnailUrl = remember(topic.id, topic.imageUrl, topic.thumbnails, coverImageUrl) {
-        topic.thumbnailUrlForList(targetWidth = 320) ?: coverImageUrl
+    var coverRevealed by rememberSaveable(topic.id) { mutableStateOf(false) }
+    val activeBlur = shouldBlur && !coverRevealed
+    val largeThumbnailUrl = remember(topic.id, topic.imageUrl, topic.thumbnails, coverImageUrl, hideCover) {
+        if (hideCover) null else (topic.thumbnailUrlForList(targetWidth = 960) ?: coverImageUrl)
     }
-    val originalImageUrl = remember(topic.id, topic.imageUrl) { topic.originalImageUrl() }
+    val smallThumbnailUrl = remember(topic.id, topic.imageUrl, topic.thumbnails, coverImageUrl, hideCover) {
+        if (hideCover) null else (topic.thumbnailUrlForList(targetWidth = 320) ?: coverImageUrl)
+    }
+    val originalImageUrl = remember(topic.id, topic.imageUrl, hideCover) {
+        if (hideCover) null else topic.originalImageUrl()
+    }
     val rowBackground = topicRowBackground(isHighlighted)
     val needle = query?.trim().orEmpty()
     val accent = IosTheme.colors.accent
@@ -2511,6 +2651,9 @@ fun TopicRow(
                             .clip(RoundedCornerShape(14.dp))
                             .border(0.5.dp, IosTheme.colors.separator.copy(alpha = 0.2f), RoundedCornerShape(14.dp))
                             .background(IosTheme.colors.fieldBackground),
+                        blurred = activeBlur,
+                        compact = false,
+                        onReveal = { coverRevealed = true },
                     )
                     Spacer(Modifier.height(12.dp))
                 } else {
@@ -2679,6 +2822,9 @@ fun TopicRow(
                             .clip(RoundedCornerShape(14.dp))
                             .border(0.5.dp, IosTheme.colors.separator.copy(alpha = 0.2f), RoundedCornerShape(14.dp))
                             .background(IosTheme.colors.fieldBackground),
+                        blurred = activeBlur,
+                        compact = false,
+                        onReveal = { coverRevealed = true },
                     )
                 }
 
@@ -2821,6 +2967,9 @@ fun TopicRow(
                                     .size(width = 74.dp, height = 52.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(IosTheme.colors.fieldBackground),
+                                blurred = activeBlur,
+                                compact = true,
+                                onReveal = { coverRevealed = true },
                             )
                         }
                     } else {
@@ -2853,6 +3002,9 @@ fun TopicRow(
                                 .size(width = 80.dp, height = 56.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(IosTheme.colors.fieldBackground),
+                            blurred = activeBlur,
+                            compact = true,
+                            onReveal = { coverRevealed = true },
                         )
                     }
                     NotificationLevelMenu(
@@ -3960,10 +4112,12 @@ private fun TopicFlagDialog(
     }
 }
 
-private const val FLOATING_BALL_IDLE_ALPHA = 0.18f
+private const val FLOATING_BALL_IDLE_ALPHA = UNIFIED_FLOATING_PILL_IDLE_ALPHA
+private const val INCOMING_BANNER_IDLE_ALPHA = 0.72f
 
 /**
- * 辅助悬浮按钮设计方案（单功能直达 / 多功能伞型自适应展开，支持自由拖拽与边缘吸附记忆）。
+ * 辅助悬浮胶囊（有暂存话题时与悬浮球合并为「叠层图标 数量 | +」双热区磨玻璃胶囊，
+ * 无暂存时收起为单个「+」圆球，关闭悬浮球仅留暂存时收起为「叠层图标 数量」；支持全屏自由拖放记忆）。
  */
 @Composable
 private fun FloatingAssistiveBall(
@@ -3974,10 +4128,38 @@ private fun FloatingAssistiveBall(
     initialYRatio: Float,
     onPositionChange: (Float, Float) -> Unit,
     onActionClick: (FloatingAction) -> Unit,
+    savedTopicCount: Int = 0,
+    onOpenSavedTopics: (() -> Unit)? = null,
+    idleAlphaTarget: Float = LocalFloatingBallIdleAlpha.current,
     modifier: Modifier = Modifier,
 ) {
+    val hazeState = LocalHazeState.current
+    val latestOnPositionChange by rememberUpdatedState(onPositionChange)
+    val latestOnActionClick by rememberUpdatedState(onActionClick)
+    val latestOnOpenSavedTopics by rememberUpdatedState(onOpenSavedTopics)
+    val hasSaved = savedTopicCount > 0 && onOpenSavedTopics != null
+    val hasAssistive = actions.isNotEmpty()
+    val isSingle = actions.size == 1
+
     var isExpanded by remember { mutableStateOf(false) }
-    var isDragging by remember { mutableStateOf(false) }
+    var isPressed by remember { mutableStateOf(false) }
+    var isMoving by remember { mutableStateOf(false) }
+    var highlightSavedAdded by remember { mutableStateOf(false) }
+    var previousSavedCount by remember { mutableIntStateOf(savedTopicCount) }
+
+    LaunchedEffect(hasAssistive) {
+        if (!hasAssistive) isExpanded = false
+    }
+    LaunchedEffect(savedTopicCount) {
+        if (savedTopicCount > previousSavedCount) {
+            previousSavedCount = savedTopicCount
+            highlightSavedAdded = true
+            delay(1_800L)
+            highlightSavedAdded = false
+        } else {
+            previousSavedCount = savedTopicCount
+        }
+    }
 
     val expandProgress by animateFloatAsState(
         targetValue = if (isExpanded) 1f else 0f,
@@ -3988,23 +4170,31 @@ private fun FloatingAssistiveBall(
         label = "expandProgress",
     )
 
-    val isSingle = actions.size == 1
-
     BoxWithConstraints(modifier = modifier) {
         val density = LocalDensity.current
         val screenWidthPx = with(density) { maxWidth.toPx() }
         val screenHeightPx = with(density) { maxHeight.toPx() }
 
-        val mainBallSize = 52.dp
-        val mainBallSizePx = with(density) { mainBallSize.toPx() }
+        val pillHeight = if (!hasSaved && hasAssistive) 48.dp else 46.dp
+        val pillHeightPx = with(density) { pillHeight.toPx() }
+        val rightZoneWidthDp = 44.dp
+        val rightZoneWidthPx = with(density) { rightZoneWidthDp.toPx() }
+        val estimatedWidthDp = when {
+            hasSaved && hasAssistive -> if (savedTopicCount > 99) 124.dp else if (savedTopicCount >= 10) 116.dp else 110.dp
+            hasSaved -> if (savedTopicCount > 99) 86.dp else if (savedTopicCount >= 10) 78.dp else 70.dp
+            else -> 48.dp
+        }
+        var measuredWidthPx by remember(hasSaved, hasAssistive) { mutableFloatStateOf(0f) }
+        var leftZoneWidthPx by remember(hasSaved) { mutableFloatStateOf(0f) }
+        val effectiveWidthPx = if (measuredWidthPx > 1f) measuredWidthPx else with(density) { estimatedWidthDp.toPx() }
 
-        // 自由拖拽安全边界：避开最顶部状态栏（32dp）与底栏（72dp），四周留 6dp 防切边
-        val minX = with(density) { 6.dp.toPx() }
-        val maxX = (screenWidthPx - mainBallSizePx - with(density) { 6.dp.toPx() }).coerceAtLeast(minX)
-        val minY = with(density) { 32.dp.toPx() }
-        val maxY = (screenHeightPx - mainBallSizePx - with(density) { 72.dp.toPx() }).coerceAtLeast(minY)
+        // 自由拖拽安全边界：避开最顶部状态栏（36dp）与底栏（74dp），四周留 10dp 防切边
+        val minX = with(density) { 10.dp.toPx() }
+        val maxX = (screenWidthPx - effectiveWidthPx - minX).coerceAtLeast(minX)
+        val minY = with(density) { 36.dp.toPx() }
+        val maxY = (screenHeightPx - pillHeightPx - with(density) { 74.dp.toPx() }).coerceAtLeast(minY)
 
-        // 采用真实绝对物理像素坐标：手指拖到哪停在哪，完全消除相对基准点重置与强行吸附造成的乱跳
+        // 采用真实绝对物理像素坐标：手指拖到哪停在哪，宽度变化时同比例贴边伸缩绝不切边
         var currentXPx by remember {
             mutableFloatStateOf(
                 (minX + initialXRatio.coerceIn(0f, 1f) * (maxX - minX)).coerceIn(minX, maxX)
@@ -4016,17 +4206,25 @@ private fun FloatingAssistiveBall(
             )
         }
 
-        val mainCenter = Offset(currentXPx + mainBallSizePx / 2f, currentYPx + mainBallSizePx / 2f)
+        LaunchedEffect(initialXRatio, initialYRatio, minX, maxX, minY, maxY) {
+            if (!isMoving) {
+                currentXPx = (minX + initialXRatio.coerceIn(0f, 1f) * (maxX - minX)).coerceIn(minX, maxX)
+                currentYPx = (minY + initialYRatio.coerceIn(0f, 1f) * (maxY - minY)).coerceIn(minY, maxY)
+            }
+        }
 
-        // 四象限智能空间判定：
-        // 1. 水平方向：右半区朝左展开，左半区朝右展开
-        val isRightSide = mainCenter.x >= screenWidthPx / 2f
-        // 2. 垂直方向：上半区（上方不足 142dp+56dp）朝下展开，下半区朝上展开
-        val needExpandDownward = mainCenter.y < (with(density) { 142.dp.toPx() } + with(density) { 56.dp.toPx() })
+        val anchorCenter = Offset(
+            x = if (hasSaved && hasAssistive) currentXPx + effectiveWidthPx - rightZoneWidthPx / 2f else currentXPx + effectiveWidthPx / 2f,
+            y = currentYPx + pillHeightPx / 2f,
+        )
 
-        // 静止淡出透明度：未交互时近乎透明（0.18f），触碰、拖拽或展开时平滑升为 1.0f，绝不遮挡阅读
+        // 四象限智能空间判定：以右侧「+」按钮中心为圆心判断展开象限
+        val isRightSide = anchorCenter.x >= screenWidthPx / 2f
+        val needExpandDownward = anchorCenter.y < (with(density) { 142.dp.toPx() } + with(density) { 56.dp.toPx() })
+
+        // 静止淡出透明度：默认 18%，可在设置中自行调节；触碰、拖拽、展开或新增暂存时平滑升为 100%
         val idleAlpha by animateFloatAsState(
-            targetValue = if (isExpanded || isDragging) 1f else FLOATING_BALL_IDLE_ALPHA,
+            targetValue = if (isExpanded || isPressed || isMoving || highlightSavedAdded) 1f else idleAlphaTarget.coerceIn(0.10f, 1.00f),
             animationSpec = tween(220),
             label = "fabIdleAlpha",
         )
@@ -4045,18 +4243,17 @@ private fun FloatingAssistiveBall(
             )
         }
 
-        // 2. 触控涟漪光环（展开时从主球周围扩散出的淡蓝水纹圆环，参照设计图右侧）
+        // 2. 触控涟漪光环（展开时围绕右侧 + 锚点扩散淡蓝水纹圆环）
         if (expandProgress > 0.01f) {
             val outerRadiusPx = with(density) { 38.dp.toPx() }
             val innerRadiusPx = with(density) { 32.dp.toPx() }
 
-            // 外层水纹圆环
             Box(
                 modifier = Modifier
                     .offset {
                         IntOffset(
-                            (mainCenter.x - outerRadiusPx).roundToInt(),
-                            (mainCenter.y - outerRadiusPx).roundToInt(),
+                            (anchorCenter.x - outerRadiusPx).roundToInt(),
+                            (anchorCenter.y - outerRadiusPx).roundToInt(),
                         )
                     }
                     .size(76.dp)
@@ -4066,13 +4263,12 @@ private fun FloatingAssistiveBall(
                         shape = CircleShape,
                     ),
             )
-            // 内层水纹圆环
             Box(
                 modifier = Modifier
                     .offset {
                         IntOffset(
-                            (mainCenter.x - innerRadiusPx).roundToInt(),
-                            (mainCenter.y - innerRadiusPx).roundToInt(),
+                            (anchorCenter.x - innerRadiusPx).roundToInt(),
+                            (anchorCenter.y - innerRadiusPx).roundToInt(),
                         )
                     }
                     .size(64.dp)
@@ -4084,25 +4280,8 @@ private fun FloatingAssistiveBall(
             )
         }
 
-        // 3. 静止底晕（静止时主球周围有极浅的微蓝晕圈，柔和贴边，不突兀）
-        if (expandProgress < 0.05f) {
-            val haloRadiusPx = with(density) { 29.dp.toPx() }
-            Box(
-                modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            (mainCenter.x - haloRadiusPx).roundToInt(),
-                            (mainCenter.y - haloRadiusPx).roundToInt(),
-                        )
-                    }
-                    .size(58.dp)
-                    .graphicsLayer { alpha = idleAlpha }
-                    .background(Color(0xFF2196F3).copy(alpha = 0.12f), CircleShape),
-            )
-        }
-
-        // 4. 展开的子按钮群（四象限智能朝向：右上向左下，右下向左上，左上向右下，左下向右上）
-        if (!isSingle && expandProgress > 0.01f) {
+        // 3. 展开的子按钮群（四象限智能朝向：右上向左下，右下向左上，左上向右下，左下向右上）
+        if (hasAssistive && !isSingle && expandProgress > 0.01f) {
             val count = actions.size
             val subRadiusDp = when {
                 count >= 8 -> 168.dp
@@ -4127,8 +4306,8 @@ private fun FloatingAssistiveBall(
             actions.forEachIndexed { i, action ->
                 val angle = if (count <= 1) 0.0 else startAngle + i.toDouble() * (endAngle - startAngle) / (count - 1).toDouble()
                 val rad = Math.toRadians(angle)
-                val subX = mainCenter.x + (subRadiusPx * cos(rad)).toFloat()
-                val subY = mainCenter.y - (subRadiusPx * sin(rad)).toFloat()
+                val subX = anchorCenter.x + (subRadiusPx * cos(rad)).toFloat()
+                val subY = anchorCenter.y - (subRadiusPx * sin(rad)).toFloat()
 
                 Box(
                     modifier = Modifier
@@ -4145,7 +4324,6 @@ private fun FloatingAssistiveBall(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    // 子按钮圆球
                     Box(
                         modifier = Modifier
                             .size(subBallSize)
@@ -4158,14 +4336,13 @@ private fun FloatingAssistiveBall(
                                 indication = null,
                             ) {
                                 isExpanded = false
-                                onActionClick(action)
+                                latestOnActionClick(action)
                             },
                         contentAlignment = Alignment.Center,
                     ) {
                         FloatingActionIcon(action = action, tint = Color.White, modifier = Modifier.size(19.dp))
                     }
 
-                    // 精致白底药丸标签（文字小巧上移，避免相互压盖与遮挡）
                     Box(
                         modifier = Modifier
                             .offset(y = 21.dp)
@@ -4186,114 +4363,178 @@ private fun FloatingAssistiveBall(
             }
         }
 
-        // 5. 主悬浮球（采用绝对像素平移，松手直接驻留目标坐标，支持全屏幕自由拖放）
+        // 4. 主一体式磨玻璃胶囊（支持双热区点击与整体全屏自由拖放）
         val ballRotation = expandProgress * 45f
-        val isDark = IosTheme.colors.isDark
-        val fabDarkBg = if (isDark) Color(0xFF383A3E) else Color(0xFF242629)
+        val pillShape = if (!hasSaved && hasAssistive) CircleShape else RoundedCornerShape(50)
+        val contentColor = if (IosTheme.colors.isDark) Color.White else Color(0xFF1C1C1E)
 
         Box(
             modifier = Modifier
                 .offset {
                     IntOffset(currentXPx.roundToInt(), currentYPx.roundToInt())
                 }
-                .size(mainBallSize)
+                .then(
+                    if (!hasSaved && hasAssistive) Modifier.size(pillHeight) else Modifier.height(pillHeight),
+                )
+                .onSizeChanged { if (it.width > 0) measuredWidthPx = it.width.toFloat() }
                 .graphicsLayer {
                     alpha = idleAlpha
                 }
-                .shadow(elevation = if (isExpanded) 5.dp else 2.5.dp, shape = CircleShape, clip = false)
-                .clip(CircleShape)
-                .then(
-                    if (isSingle) {
-                        Modifier
-                            .background(IosTheme.colors.card.copy(alpha = 0.92f))
-                            .border(1.dp, IosTheme.colors.separator, CircleShape)
-                    } else if (isExpanded) {
-                        Modifier
-                            .background(if (isDark) Color(0xFF222426) else Color(0xFF141517))
-                            .border(1.2.dp, Color.White.copy(alpha = 0.3f), CircleShape)
-                    } else {
-                        Modifier
-                            .background(fabDarkBg)
-                            .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape)
+                .shadow(elevation = ((if (isExpanded || isMoving) 6f else 3.5f) * idleAlpha).dp, shape = pillShape, clip = false)
+                .appFloatingGlassEffect(state = hazeState, shape = pillShape)
+                .semantics {
+                    contentDescription = when {
+                        hasSaved && hasAssistive -> "暂存话题 $savedTopicCount 篇与快捷悬浮菜单"
+                        hasSaved -> "打开暂存话题，共 $savedTopicCount 篇"
+                        else -> "快捷悬浮菜单"
                     }
-                )
-                .pointerInput(isSingle, actions) {
+                }
+                .pointerInput(hasSaved, hasAssistive, isSingle, actions, minX, maxX, minY, maxY) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        isDragging = true
+                        val downLocalX = down.position.x
+                        isPressed = true
                         var totalDragDistance = 0f
                         val pointerId = down.id
                         var hasMoved = false
 
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                            if (change.changedToUp()) {
-                                change.consume()
-                                isDragging = false
-                                if (!hasMoved) {
-                                    if (isSingle) {
-                                        onActionClick(actions.first())
-                                    } else {
-                                        isExpanded = !isExpanded
-                                    }
-                                } else {
-                                    val finalXRatio = if (maxX > minX) ((currentXPx - minX) / (maxX - minX)).coerceIn(0f, 1f) else 0.5f
-                                    val finalYRatio = if (maxY > minY) ((currentYPx - minY) / (maxY - minY)).coerceIn(0f, 1f) else 0.5f
-                                    onPositionChange(finalXRatio, finalYRatio)
-                                }
-                                break
-                            }
-
-                            val drag = change.positionChange()
-                            if (drag != Offset.Zero) {
-                                totalDragDistance += drag.getDistance()
-                                if (totalDragDistance > 8f) {
-                                    hasMoved = true
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (change.changedToUp()) {
                                     change.consume()
-                                    currentXPx = (currentXPx + drag.x).coerceIn(minX, maxX)
-                                    currentYPx = (currentYPx + drag.y).coerceIn(minY, maxY)
+                                    if (!hasMoved) {
+                                        when {
+                                            hasSaved && !hasAssistive -> {
+                                                isExpanded = false
+                                                latestOnOpenSavedTopics?.invoke()
+                                            }
+                                            !hasSaved && hasAssistive -> {
+                                                if (isSingle) {
+                                                    latestOnActionClick(actions.first())
+                                                } else {
+                                                    isExpanded = !isExpanded
+                                                }
+                                            }
+                                            hasSaved && hasAssistive -> {
+                                                val dividerX = if (leftZoneWidthPx > 1f) leftZoneWidthPx else (effectiveWidthPx - rightZoneWidthPx)
+                                                if (downLocalX <= dividerX) {
+                                                    isExpanded = false
+                                                    latestOnOpenSavedTopics?.invoke()
+                                                } else {
+                                                    if (isSingle) {
+                                                        latestOnActionClick(actions.first())
+                                                    } else {
+                                                        isExpanded = !isExpanded
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        val finalXRatio = if (maxX > minX) ((currentXPx - minX) / (maxX - minX)).coerceIn(0f, 1f) else 0.95f
+                                        val finalYRatio = if (maxY > minY) ((currentYPx - minY) / (maxY - minY)).coerceIn(0f, 1f) else 1.0f
+                                        latestOnPositionChange(finalXRatio, finalYRatio)
+                                    }
+                                    break
+                                }
+
+                                val drag = change.positionChange()
+                                if (drag != Offset.Zero) {
+                                    totalDragDistance += drag.getDistance()
+                                    if (totalDragDistance > 8f) {
+                                        hasMoved = true
+                                        isMoving = true
+                                        change.consume()
+                                        currentXPx = (currentXPx + drag.x).coerceIn(minX, maxX)
+                                        currentYPx = (currentYPx + drag.y).coerceIn(minY, maxY)
+                                    }
                                 }
                             }
+                        } finally {
+                            isPressed = false
+                            isMoving = false
                         }
                     }
                 },
             contentAlignment = Alignment.Center,
         ) {
-            if (isSingle) {
-                // 单功能展示：图标 + 下方小字
-                val singleAction = actions.first()
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
+            if (!hasSaved && hasAssistive) {
+                if (isSingle) {
                     FloatingActionIcon(
-                        action = singleAction,
-                        tint = if (isDark) Color.White else Color(0xFF181818),
-                        modifier = Modifier.size(19.dp),
+                        action = actions.first(),
+                        tint = contentColor,
+                        modifier = Modifier.size(20.dp),
                     )
-                    Spacer(Modifier.height(1.dp))
-                    Text(
-                        text = singleAction.shortLabel,
-                        style = IosTheme.type.caption.copy(fontWeight = FontWeight.Medium, fontSize = 9.sp),
-                        color = IosTheme.colors.label,
-                    )
+                } else {
+                    Box(
+                        modifier = Modifier.graphicsLayer { rotationZ = ballRotation },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(20.dp)) {
+                            scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+                                val stroke = 2.0f
+                                drawLine(contentColor, Offset(5.5f, 12f), Offset(18.5f, 12f), strokeWidth = stroke, cap = StrokeCap.Round)
+                                drawLine(contentColor, Offset(12f, 5.5f), Offset(12f, 18.5f), strokeWidth = stroke, cap = StrokeCap.Round)
+                            }
+                        }
+                    }
                 }
-            } else {
-                // 多功能主球：旋转动画，+ 号平滑过渡为 ×
-                Box(
-                    modifier = Modifier.graphicsLayer {
-                        rotationZ = ballRotation
-                    },
-                    contentAlignment = Alignment.Center,
+            } else if (hasSaved) {
+                Row(
+                    modifier = Modifier.fillMaxHeight(),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Canvas(Modifier.size(20.dp)) {
-                        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
-                            val stroke = 2.4f
-                            // 水平横线
-                            drawLine(Color.White, Offset(5.5f, 12f), Offset(18.5f, 12f), strokeWidth = stroke, cap = StrokeCap.Round)
-                            // 垂直竖线
-                            drawLine(Color.White, Offset(12f, 5.5f), Offset(12f, 18.5f), strokeWidth = stroke, cap = StrokeCap.Round)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .onSizeChanged { if (it.width > 0) leftZoneWidthPx = it.width.toFloat() }
+                            .padding(start = 15.dp, end = if (hasAssistive) 12.dp else 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SavedTopicsLayersIcon(tint = contentColor, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (savedTopicCount > 99) "99+" else "$savedTopicCount",
+                            color = contentColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                    if (hasAssistive) {
+                        Box(
+                            Modifier
+                                .width(0.8.dp)
+                                .height(16.dp)
+                                .background(IosTheme.colors.separator.copy(alpha = 0.65f)),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(rightZoneWidthDp)
+                                .fillMaxHeight(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isSingle) {
+                                FloatingActionIcon(
+                                    action = actions.first(),
+                                    tint = contentColor,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.graphicsLayer { rotationZ = ballRotation },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Canvas(Modifier.size(19.dp)) {
+                                        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+                                            val stroke = 2.0f
+                                            drawLine(contentColor, Offset(5.5f, 12f), Offset(18.5f, 12f), strokeWidth = stroke, cap = StrokeCap.Round)
+                                            drawLine(contentColor, Offset(12f, 5.5f), Offset(12f, 18.5f), strokeWidth = stroke, cap = StrokeCap.Round)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4323,7 +4564,7 @@ private fun floatingActionColor(action: FloatingAction): Color = when (action) {
 
 /** 辅助悬浮按钮各功能的纯矢量精致手绘图标。 */
 @Composable
-private fun FloatingActionIcon(
+internal fun FloatingActionIcon(
     action: FloatingAction,
     tint: Color,
     modifier: Modifier = Modifier.size(20.dp),

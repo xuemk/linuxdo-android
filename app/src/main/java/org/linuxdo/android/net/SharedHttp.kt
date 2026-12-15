@@ -21,6 +21,8 @@ import org.linuxdo.android.data.SessionStore
 import org.linuxdo.android.net.anycast.AnycastDns
 import org.linuxdo.android.net.anycast.AnycastPool
 
+private val ZONE_ORIGIN_SUSPECT_CODES = setOf(409, 521, 522, 523, 525, 526, 530)
+
 /**
  * 全应用共用的 HTTP 客户端。
  *
@@ -70,6 +72,18 @@ fun buildSharedHttpClient(
         val shouldUseDirect = !store.isDohEnabled() || routeMode == NetworkRouteMode.DIRECT
         if (anycastPool != null && shouldUseDirect) {
             builder.dns(AnycastDns(anycastPool, fallback = dohTransport.dns))
+            builder.addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val response = chain.proceed(request)
+                val host = request.url.host.lowercase()
+                if ((host == Config.HOST || host.endsWith(".${Config.HOST}") ||
+                        host == "ldstatic.com" || host.endsWith(".ldstatic.com")) &&
+                    response.code in ZONE_ORIGIN_SUSPECT_CODES
+                ) {
+                    anycastPool.checkWinnerOriginAsync()
+                }
+                response
+            }
         }
     } else if (dns != null) {
         builder.dns(dns)
@@ -159,19 +173,21 @@ fun resolveActiveHttpClient(
     val userAgent = org.linuxdo.android.AppContainer.resolveUserAgent(context, sessionStore)
     val isDohSwitchOn = sessionStore.isDohEnabled()
     val forceOverProxy = sessionStore.isDohForceOverProxyEnabled()
-    val yieldToSystem = NetworkStateMonitor(context).detect().shouldYieldToSystem(forceOverProxy)
+    val networkMonitor = NetworkStateMonitor(context)
+    val yieldToSystem = networkMonitor.detect().shouldYieldToSystem(forceOverProxy)
 
-    // 综合判断：设置开启且未让渡系统网络时才走 DoH + ECH；系统 HTTP 代理下总是让渡，保持三条链路同一出口
+    // 综合判断：设置开启且未让渡系统网络时才走 DoH + ECH；满足 VPN 绕过条件时绑定物理网络句柄
     val shouldUseDoh = isDohSwitchOn && !yieldToSystem
+    val bypassNetwork = if (shouldUseDoh) networkMonitor.activePhysicalNetwork(forceOverProxy) else null
 
     val transport = if (shouldUseDoh) {
-        buildActiveDohTransport(sessionStore)
+        buildActiveDohTransport(sessionStore, bypassNetwork)
     } else {
         null
     }
 
     val dns = if (shouldUseDoh && transport == null) {
-        buildDohDns(sessionStore)
+        buildDohDns(sessionStore, bypassNetwork)
     } else {
         null
     }
@@ -191,13 +207,28 @@ fun resolveActiveHttpClient(
  * - 不注入 DoH（避免递归依赖）
  * - 不注入 Cookie/UA（减少指纹）
  * - 超时参数与探测需求匹配（连接 5s，读 5s）
+ * - 当开启 VPN 物理网络绕过时，绑定到底层物理网卡并禁止系统代理
  *
  * 由 [AppContainer] 在初始化 DoH 时传入 [AdaptiveDohDns] 使用。
  */
-fun buildBootstrapClient(): OkHttpClient =
+internal fun networkBoundDns(network: android.net.Network): Dns = object : Dns {
+    override fun lookup(hostname: String): List<java.net.InetAddress> =
+        network.getAllByName(hostname).toList().ifEmpty {
+            throw java.net.UnknownHostException(hostname)
+        }
+}
+
+fun buildBootstrapClient(bypassNetwork: android.net.Network? = null): OkHttpClient =
     OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
+        .apply {
+            if (bypassNetwork != null) {
+                socketFactory(bypassNetwork.socketFactory)
+                proxy(java.net.Proxy.NO_PROXY)
+                dns(networkBoundDns(bypassNetwork))
+            }
+        }
         .build()
 
 /** 给站内请求统一注入固定 UA 与会话 Cookie。 */
@@ -247,15 +278,24 @@ private class SessionHeaderInterceptor(
             "cdk.linux.do" -> "https://cdk.linux.do/dashboard"
             else -> null
         }
+        val isGetOrHead = original.method.equals("GET", ignoreCase = true) ||
+            original.method.equals("HEAD", ignoreCase = true)
         if (siteReferer != null) {
-            if (original.header("Origin") == null) {
+            if (isGetOrHead) {
+                builder.removeHeader("Origin")
+            } else if (original.header("Origin") == null) {
                 builder.header("Origin", "https://$host")
             }
             if (original.header("Referer") == null) {
                 builder.header("Referer", siteReferer)
             }
-        } else if (isLinuxDoHost && original.header("Referer") == null) {
-            builder.header("Referer", "${Config.BASE_URL}/")
+        } else if (isLinuxDoHost) {
+            if (isGetOrHead) {
+                builder.removeHeader("Origin")
+            }
+            if (original.header("Referer") == null) {
+                builder.header("Referer", "${Config.BASE_URL}/")
+            }
         }
         val encodedPath = original.url.encodedPath
         val isCdnAsset = isCdnHost(host)
@@ -854,10 +894,10 @@ internal object SiteImageGateInterceptor {
         }
     }
 
-    /** 图片自身冷却与主站全局 429 冷却取较长者；[retryImageAfterDelay] 的自动重试也据此等待。 */
+    /** 图片自身冷却与主站真实 429 冷却取较长者（不受子站授权后台静默窗影响）；[retryImageAfterDelay] 的自动重试也据此等待。 */
     fun cooldownRemainingMs(): Long = maxOf(
         (cooldownUntil - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L),
-        org.linuxdo.android.data.TopicRepository.mainSiteGateWaitMs(),
+        org.linuxdo.android.data.TopicRepository.mainSiteImageHoldMs(),
     )
 
     private fun checkCooldown() {
@@ -919,13 +959,18 @@ internal object ZoneRequestLedger {
     private const val KEEP_MS = 60_000L
     private const val MAX_EVENTS = 3_000
     private const val SNAPSHOT_LOG_INTERVAL_MS = 5_000L
+    private const val WINDOW_10S_SPAN_MS = 10_600L
+    private const val WINDOW_30S_SPAN_MS = 31_200L
     private const val FG_WINDOW_10S_MAX = 4
-    private const val FG_WINDOW_30S_MAX = 8
-    private const val FG_POST_OAUTH_30S_MAX = 7
+    private const val FG_POST_OAUTH_10S_MAX = 3
+    private const val FG_WINDOW_30S_MAX = 6
+    private const val FG_POST_OAUTH_30S_MAX = 6
+    private const val FG_SUBSITE_30S_MAX = 5
+    private const val SUBSITE_OAUTH_START_MAX_EXISTING_30S = 2
     private const val FG_MIN_GAP_MS = 380L
     private const val FG_HIGH_WATER_GAP_MS = 1_400L
     private const val BG_WINDOW_10S_MAX = 2
-    private const val BG_WINDOW_30S_MAX = 4
+    private const val BG_WINDOW_30S_MAX = 3
     private const val BG_MIN_GAP_MS = 2_000L
     private val labels = arrayOf("主站接口", "子站接口", "头像/图片", "表情")
     private val imageExtensions = listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg", ".ico")
@@ -990,7 +1035,7 @@ internal object ZoneRequestLedger {
      * 基于 *.linux.do 业务接口（主站 + connect/credit/cdk）近 10s/30s 真实滑窗计数，
      * 返回建议继续等待的毫秒数（0 表示当前安全可立即发出）。静态头像/图片/表情不计入。
      */
-    fun nextZoneApiWaitMs(present: Boolean, postOAuthActive: Boolean): Long {
+    fun nextZoneApiWaitMs(present: Boolean, postOAuthActive: Boolean, isSubsite: Boolean = false): Long {
         val now = android.os.SystemClock.elapsedRealtime()
         return synchronized(events) {
             trimLocked(now)
@@ -1000,31 +1045,52 @@ internal object ZoneRequestLedger {
             }
             if (apiTimes.isEmpty()) return@synchronized 0L
             apiTimes.sort()
-            val count30s = apiTimes.count { now - it < 30_000L }
+            val count30s = apiTimes.count { now - it < WINDOW_30S_SPAN_MS }
             val minGapMs = if (present) {
-                if (postOAuthActive || count30s >= 5) FG_HIGH_WATER_GAP_MS else FG_MIN_GAP_MS
+                if (postOAuthActive || isSubsite || count30s >= 4) FG_HIGH_WATER_GAP_MS else FG_MIN_GAP_MS
             } else {
                 BG_MIN_GAP_MS
             }
             val gapWait = (apiTimes.last() + minGapMs - now).coerceAtLeast(0L)
 
-            val max10s = if (present) FG_WINDOW_10S_MAX else BG_WINDOW_10S_MAX
-            val window10s = apiTimes.filter { now - it < 10_000L }
+            val max10s = when {
+                !present -> BG_WINDOW_10S_MAX
+                postOAuthActive || isSubsite -> FG_POST_OAUTH_10S_MAX
+                else -> FG_WINDOW_10S_MAX
+            }
+            val window10s = apiTimes.filter { now - it < WINDOW_10S_SPAN_MS }
             val wait10s = if (window10s.size >= max10s) {
-                (window10s[window10s.size - max10s] + 10_150L - now).coerceAtLeast(0L)
+                (window10s[window10s.size - max10s] + WINDOW_10S_SPAN_MS - now).coerceAtLeast(0L)
             } else 0L
 
             val max30s = when {
                 !present -> BG_WINDOW_30S_MAX
+                isSubsite -> FG_SUBSITE_30S_MAX
                 postOAuthActive -> FG_POST_OAUTH_30S_MAX
                 else -> FG_WINDOW_30S_MAX
             }
-            val window30s = apiTimes.filter { now - it < 30_000L }
+            val window30s = apiTimes.filter { now - it < WINDOW_30S_SPAN_MS }
             val wait30s = if (window30s.size >= max30s) {
-                (window30s[window30s.size - max30s] + 30_250L - now).coerceAtLeast(0L)
+                (window30s[window30s.size - max30s] + WINDOW_30S_SPAN_MS - now).coerceAtLeast(0L)
             } else 0L
 
             maxOf(gapWait, wait10s, wait30s, 0L)
+        }
+    }
+
+    /** 连续发起子站 OAuth 前等待全局 *.linux.do 30s 业务请求回落到 2 次以内，避免新授权 4~5 跳叠加撞上 CF 红线。 */
+    fun subsiteOAuthQueueWaitMs(): Long {
+        val now = android.os.SystemClock.elapsedRealtime()
+        return synchronized(events) {
+            trimLocked(now)
+            val window30s = mutableListOf<Long>()
+            events.forEach { (time, category) ->
+                if (category <= 1 && now - time < WINDOW_30S_SPAN_MS) window30s.add(time)
+            }
+            if (window30s.size <= SUBSITE_OAUTH_START_MAX_EXISTING_30S) return@synchronized 0L
+            window30s.sort()
+            (window30s[window30s.size - SUBSITE_OAUTH_START_MAX_EXISTING_30S - 1] + WINDOW_30S_SPAN_MS - now)
+                .coerceAtLeast(0L)
         }
     }
 

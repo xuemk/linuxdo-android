@@ -409,6 +409,11 @@ private fun NativeCreditBalanceCard(
                 }
                 val todayIncome = userInfo.todayIncomeDisplay
                 val dailyGrowth = userInfo.dailyGrowthLdc
+                val dailyGrowthText = when {
+                    dailyGrowth == null -> "--"
+                    dailyGrowth > 0 -> "+$dailyGrowth"
+                    else -> dailyGrowth.toString()
+                }
                 if (todayIncome != null || dailyGrowth != null) {
                     Column(
                         modifier = Modifier
@@ -435,12 +440,14 @@ private fun NativeCreditBalanceCard(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = "待结: ${dailyGrowth?.toString() ?: "--"}LDC",
+                                text = "待结: ${dailyGrowthText}LDC",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White,
                             )
-                            CreditGrowthArrow()
+                            if (dailyGrowth == null || dailyGrowth >= 0) {
+                                CreditGrowthArrow()
+                            }
                         }
                     }
                 }

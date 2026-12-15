@@ -20,6 +20,7 @@ import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -3048,6 +3049,30 @@ class BrowserSession(
                 val desc = error?.description?.toString().orEmpty()
                 diagnostics.log("WebView 资源错误 [$code: $desc]: $url")
             }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                diagnostics.log("后台 WebView 渲染进程退出(didCrash=${detail?.didCrash()})，已释放实例等待按需重建")
+                if (webViewInstance === view) {
+                    webViewInstance = null
+                }
+                hasMainFrameError = true
+                if (view != null) {
+                    val mainHandler = android.os.Handler(Looper.getMainLooper())
+                    runCatching {
+                        view.stopLoading()
+                        view.onPause()
+                        view.removeJavascriptInterface(BRIDGE_NAME)
+                    }
+                    mainHandler.post {
+                        runCatching {
+                            (view.parent as? ViewGroup)?.removeView(view)
+                            view.removeAllViews()
+                            view.destroy()
+                        }
+                    }
+                }
+                return true
+            }
         }
         webView.webChromeClient = createLoggingChromeClient("登录")
         webView.addJavascriptInterface(Bridge(), BRIDGE_NAME)
@@ -3793,7 +3818,9 @@ class BrowserSession(
         prewarmJob = null
         // 重试时现场已无 clearance，保留首次进入时记下的那枚，供放弃验证时回填
         verifyStaleClearances = store.cfClearancesForVerification()
-        store.syncFromWebView()[Config.CF_CLEARANCE_COOKIE]?.takeIf { it.isNotBlank() }?.let {
+        val backupClearance = store.syncFromWebView()[Config.CF_CLEARANCE_COOKIE]?.takeIf { it.isNotBlank() }
+            ?: verifyStaleClearances.lastOrNull { it.isNotBlank() }
+        backupClearance?.let {
             verificationClearance = it
             verificationClearanceUserAgent = store.userAgentOrNull()
         }
@@ -3896,6 +3923,7 @@ class BrowserSession(
             )
             flush()
         }
+        store.clearChallengedClearances()
         diagnostics.log("验证已取消，回填进入验证前的 cf_clearance(指纹 ${NetDiagnostics.fingerprint(previous)})")
     }
 
@@ -4320,6 +4348,7 @@ class BrowserSession(
         failedClearanceFp: String = "-",
         requestHost: String = Config.HOST,
         targetUrl: String? = null,
+        invalidateBeforeAcquire: Boolean = true,
     ): Boolean = solveMutex.withLock {
         if (!requestHost.equals(Config.HOST, ignoreCase = true)) {
             diagnostics.log("子站挑战不触发主站凭据重签: $requestHost")
@@ -4358,7 +4387,7 @@ class BrowserSession(
             )
             return@withLock true
         }
-        if (effectiveFailedFp != "-") {
+        if (invalidateBeforeAcquire && effectiveFailedFp != "-") {
             store.noteClearanceChallenged(effectiveFailedFp, host = Config.HOST)
         }
         // 在免梯环境下，系统 WebView 无法走 ECH，统一委派给 GeckoSession 静默补签

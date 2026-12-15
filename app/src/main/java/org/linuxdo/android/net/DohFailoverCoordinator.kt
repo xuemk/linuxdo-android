@@ -98,6 +98,7 @@ class DohFailoverCoordinator(
 
     private val generationCounter = AtomicLong(1L)
     private val failoverMutex = Mutex()
+    private val jitterLock = Any()
 
     /** 节点故障熔断表：serverId -> 惩罚截止时间戳 */
     private val penalties = ConcurrentHashMap<String, Long>()
@@ -124,6 +125,7 @@ class DohFailoverCoordinator(
     private var smartRouteJob: kotlinx.coroutines.Job? = null
     private var foregroundProbeJob: Job? = null
     @Volatile private var foregroundProbeNotBeforeElapsed = 0L
+    @Volatile private var lastNetworkAnycastRefreshAtMs = 0L
     private val imageClients = SiteImageHttpClientFactory()
 
     val imageCallFactory: Call.Factory = object : Call.Factory {
@@ -151,9 +153,7 @@ class DohFailoverCoordinator(
         val base = if (request.tag(SiteImageGateInterceptor.PassiveImageRequest::class.java) != null) {
             imageClients.clientFor(epoch.client)
         } else epoch.client
-        return if (request.tag(NoRedirectRequest::class.java) != null) {
-            withoutSiteRedirects(base)
-        } else base
+        return clientForRequestTags(base, request)
     }
 
     val currentImageClient: OkHttpClient
@@ -164,6 +164,9 @@ class DohFailoverCoordinator(
 
     private fun shouldPauseDohForProxy(state: NetworkSecurityState = networkMonitor.detect()): Boolean =
         state.shouldYieldToSystem(store.isDohForceOverProxyEnabled())
+
+    private fun activeBypassNetwork(): android.net.Network? =
+        networkMonitor.activePhysicalNetwork(store.isDohForceOverProxyEnabled())
 
     /**
      * 判断异常是否符合故障转移触发资格。
@@ -179,18 +182,48 @@ class DohFailoverCoordinator(
     /**
      * 上报故障（由应用级拦截器触发）。
      *
-     * 保证单飞执行：同一代次内的并发失败仅轮转一次。
+     * 返回是否真正触发了可能推进代次的故障转移评估；首次弱网抖动未达切换阈值时
+     * 同步返回 false，让调用方立即轮换直连节点重试，免去无意义的跨代次等待。
      */
-    fun reportFailure(fromGeneration: Long, serverId: String, error: Throwable) {
+    fun reportFailure(fromGeneration: Long, serverId: String, error: Throwable): Boolean {
         val epoch = currentEpoch.get()
         // 忽略来自旧代次的滞后报错
         if (fromGeneration != epoch.generation) {
             Log.d(TAG, "忽略旧代次 (gen $fromGeneration < 当前 ${epoch.generation}) 的滞后异常")
-            return
+            return false
         }
 
         if (!isFailoverEligible(error)) {
-            return
+            return false
+        }
+
+        val isDefinitive = isDefinitiveDohEchError(error)
+        if (!isDefinitive) {
+            val now = System.currentTimeMillis()
+            val shouldEscalate = synchronized(jitterLock) {
+                if (now - jitterWindowStart > JITTER_WINDOW_MS) {
+                    jitterWindowStart = now
+                    jitterCount = 1
+                    Log.d(TAG, "节点 $serverId 发生首次弱网抖动，开启 8s 窗口防抖")
+                    false
+                } else {
+                    jitterCount++
+                    if (jitterCount < JITTER_THRESHOLD) {
+                        Log.d(TAG, "节点 $serverId 抖动计数 $jitterCount < $JITTER_THRESHOLD，暂不触发切换")
+                        false
+                    } else {
+                        jitterCount = 0
+                        jitterWindowStart = 0L
+                        true
+                    }
+                }
+            }
+            if (!shouldEscalate) return false
+        } else {
+            synchronized(jitterLock) {
+                jitterCount = 0
+                jitterWindowStart = 0L
+            }
         }
 
         scope.launch {
@@ -199,28 +232,6 @@ class DohFailoverCoordinator(
                 if (fromGeneration != latestEpoch.generation) {
                     return@withLock
                 }
-
-                val isDefinitive = isDefinitiveDohEchError(error)
-                if (!isDefinitive) {
-                    // 弱网普通抖动，检查是否达到短窗口阈值
-                    val now = System.currentTimeMillis()
-                    if (now - jitterWindowStart > JITTER_WINDOW_MS) {
-                        jitterWindowStart = now
-                        jitterCount = 1
-                        Log.d(TAG, "节点 $serverId 发生首次弱网抖动，开启 8s 窗口防抖")
-                        return@withLock
-                    } else {
-                        jitterCount++
-                        if (jitterCount < JITTER_THRESHOLD) {
-                            Log.d(TAG, "节点 $serverId 抖动计数 $jitterCount < $JITTER_THRESHOLD，暂不触发切换")
-                            return@withLock
-                        }
-                    }
-                }
-
-                // 重置抖动计数
-                jitterCount = 0
-                jitterWindowStart = 0L
 
                 // 确认为有效故障，执行代次轮换
                 val nextServer = selectNextHealthyServer(latestEpoch.server)
@@ -247,6 +258,7 @@ class DohFailoverCoordinator(
                 onEpochChanged(newEpoch)
             }
         }
+        return true
     }
 
     /**
@@ -275,7 +287,10 @@ class DohFailoverCoordinator(
         scope.launch {
             failoverMutex.withLock {
                 penalties.remove(server.id)
-                jitterCount = 0
+                synchronized(jitterLock) {
+                    jitterCount = 0
+                    jitterWindowStart = 0L
+                }
                 val newGen = generationCounter.incrementAndGet()
                 effectiveServer.set(server)
                 val newEpoch = buildEpoch(newGen, server)
@@ -345,10 +360,27 @@ class DohFailoverCoordinator(
         }
     }
 
+    /** 默认网络切换或久置回前台后，节流异步重测 Anycast 节点池（仅测 TLS 握手、不发业务请求）。 */
+    fun refreshAnycastOnNetworkChange() {
+        val pool = anycastPool ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastNetworkAnycastRefreshAtMs < 15_000L) return
+        lastNetworkAnycastRefreshAtMs = now
+        scope.launch {
+            delay(150L)
+            if (!shouldPauseBackgroundProbe() && !shouldPauseDohForProxy()) {
+                runCatching { pool.refresh() }
+            }
+        }
+    }
+
     /** 清除所有惩罚（供用户重置使用） */
     fun clearAllPenalties() {
         penalties.clear()
-        jitterCount = 0
+        synchronized(jitterLock) {
+            jitterCount = 0
+            jitterWindowStart = 0L
+        }
     }
 
     /** 设置是否开启自动优选切优 */
@@ -398,16 +430,18 @@ class DohFailoverCoordinator(
     private fun buildEpoch(gen: Long, server: DohServer): TransportEpoch {
         // VPN / 系统代理默认让渡系统网络；仅当用户显式开启「代理环境保持 DoH」时才继续维持 DoH + ECH 直连。
         val shouldYieldToSystem = shouldPauseDohForProxy()
-        // 「直连优先」：无 VPN 时**始终**建立原生传输层。它用内置 ECH 公钥握手，不依赖 DoH
+        val bypassNet = if (!shouldYieldToSystem) activeBypassNetwork() else null
+        val bypassHandle = bypassNet?.networkHandle ?: 0L
+        // 「直连优先」：无 VPN（或允许物理网卡绕过 VPN）时**始终**建立原生传输层。它用内置 ECH 公钥握手，不依赖 DoH
         // 可达性（见 native 的 ech.rs），因此设置里的 DoH 开关只决定 A 记录解析源，
         // 不再决定直连能力的存亡 —— 旧实现把 transport 绑在 isDohEnabled 上，用户一关开关
         // 就退回明文 SNI，与「直连优先」直接冲突。
         val transport = if (!shouldYieldToSystem) {
-            runCatching { DohTransport(server) }.getOrNull()
+            runCatching { DohTransport(server, networkHandle = bypassHandle) }.getOrNull()
         } else null
         // 原生层构建失败时的纯 DNS 退路，仅在用户确实开启了 DoH 时才有意义。
         val dns = if (!shouldYieldToSystem && transport == null && store.isDohEnabled()) {
-            buildDohDns(store)
+            buildDohDns(store, bypassNet)
         } else null
 
         val routeMode = if (!store.isDohEnabled()) {
@@ -515,18 +549,27 @@ class DohFailoverCoordinator(
         val probeUserAgent = probeUserAgentProvider()
 
         val currentServer = effectiveServer.get()
-        val directDns = anycastPool?.let { org.linuxdo.android.net.anycast.AnycastDns(it, fallback = okhttp3.Dns.SYSTEM) }
+        val bypassNet = activeBypassNetwork()
+        val bypassHandle = bypassNet?.networkHandle ?: 0L
+        val directFallbackDns = bypassNet?.let(::networkBoundDns) ?: Dns.SYSTEM
+        val directDns = anycastPool?.let { org.linuxdo.android.net.anycast.AnycastDns(it, fallback = directFallbackDns) }
 
         var directLatency: Long = -1L
         var dohLatency: Long = -1L
         kotlinx.coroutines.coroutineScope {
             val directJob = launch {
-                directLatency = DohProbeEngine.probeTlsHandshake(currentServer, directDns, timeoutSeconds = 6,
-                    canProbe = canProbe, userAgent = probeUserAgent).latencyMs ?: -1L
+                directLatency = DohProbeEngine.probeTlsHandshake(
+                    currentServer, directDns, timeoutSeconds = 6,
+                    canProbe = canProbe, userAgent = probeUserAgent,
+                    networkHandle = bypassHandle,
+                ).latencyMs ?: -1L
             }
             val dohJob = launch {
-                dohLatency = DohProbeEngine.probeTlsHandshake(currentServer, null, timeoutSeconds = 6,
-                    canProbe = canProbe, userAgent = probeUserAgent).latencyMs ?: -1L
+                dohLatency = DohProbeEngine.probeTlsHandshake(
+                    currentServer, null, timeoutSeconds = 6,
+                    canProbe = canProbe, userAgent = probeUserAgent,
+                    networkHandle = bypassHandle,
+                ).latencyMs ?: -1L
             }
             directJob.join()
             dohJob.join()

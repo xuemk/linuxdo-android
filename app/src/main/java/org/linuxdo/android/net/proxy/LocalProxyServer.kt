@@ -1,5 +1,8 @@
 package org.linuxdo.android.net.proxy
 
+import android.net.Network
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.util.Log
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
@@ -8,6 +11,16 @@ import org.linuxdo.android.net.NativeTunnelCore
 import org.linuxdo.android.net.TunnelConfig
 import org.linuxdo.android.net.anycast.AnycastPool
 import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 单笔 CONNECT 代理请求的诊断记录 */
 data class LocalProxyTrace(
@@ -58,7 +71,308 @@ class LocalProxyServer(
         Log.i(TAG, "LocalProxyServer (Native Engine) running on 127.0.0.1:$port (target: $targetSuffix)")
     }
 
+    private val bypassLock = Any()
+    private val bypassThreadCounter = AtomicInteger(1)
+    private val bypassExecutor = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "PhysicalBypass-${bypassThreadCounter.getAndIncrement()}").apply { isDaemon = true }
+    }
+    @Volatile private var bypassServerSocket: ServerSocket? = null
+    @Volatile private var bypassRunning: Boolean = false
+    @Volatile private var bypassPort: Int = 0
+    @Volatile private var activeBypassNetwork: Network? = null
+    @Volatile private var bypassDeniedCallback: (() -> Unit)? = null
+
+    /**
+     * 更新物理网卡绕过代理的绑网状态：
+     * - 传入非空 [network] 时确保本地绕过 CONNECT 转发端口就绪并返回端口号；
+     * - 传入 null 时停用转发目标并返回 0。
+     */
+    fun updateBypassNetwork(network: Network?, onBypassDenied: (() -> Unit)? = null): Int {
+        if (network == null) {
+            activeBypassNetwork = null
+            bypassDeniedCallback = null
+            return 0
+        }
+        activeBypassNetwork = network
+        bypassDeniedCallback = onBypassDenied
+        return ensureBypassRelayStarted()
+    }
+
+    private fun ensureBypassRelayStarted(): Int {
+        val currentPort = bypassPort
+        val currentSocket = bypassServerSocket
+        if (bypassRunning && currentPort > 0 && currentSocket != null && !currentSocket.isClosed) {
+            return currentPort
+        }
+        synchronized(bypassLock) {
+            val existingPort = bypassPort
+            val existingSocket = bypassServerSocket
+            if (bypassRunning && existingPort > 0 && existingSocket != null && !existingSocket.isClosed) {
+                return existingPort
+            }
+            val server = runCatching {
+                ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+            }.onFailure {
+                Log.w(TAG, "启动物理网卡绕过代理失败: ${it.message}")
+            }.getOrNull() ?: return 0
+            bypassServerSocket = server
+            bypassPort = server.localPort
+            bypassRunning = true
+            Thread({
+                Log.i(TAG, "PhysicalBypassProxy started on 127.0.0.1:${server.localPort}")
+                while (bypassRunning && !server.isClosed) {
+                    val client = try {
+                        server.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    runCatching { bypassExecutor.execute { handleBypassClient(client) } }
+                        .onFailure { runCatching { client.close() } }
+                }
+            }, "PhysicalBypassAccept").apply { isDaemon = true }.start()
+            return server.localPort
+        }
+    }
+
+    private fun handleBypassClient(client: Socket) {
+        client.use { sock ->
+            runCatching {
+                sock.tcpNoDelay = true
+                sock.soTimeout = 8_000
+                val rawIn = sock.getInputStream()
+                val rawOut = sock.getOutputStream()
+                val headBytes = java.io.ByteArrayOutputStream()
+                var tail = 0
+                while (headBytes.size() < 8192 && tail != 0x0d0a0d0a) {
+                    val b = rawIn.read()
+                    if (b < 0) return
+                    headBytes.write(b)
+                    tail = (tail shl 8) or (b and 0xFF)
+                }
+                if (tail != 0x0d0a0d0a) return
+                val firstLine = headBytes.toString(Charsets.US_ASCII.name())
+                    .lineSequence().firstOrNull().orEmpty().trim()
+                val parts = firstLine.split(' ', limit = 3)
+                if (parts.size < 2 || !parts[0].equals("CONNECT", ignoreCase = true)) {
+                    rawOut.write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    rawOut.flush()
+                    return
+                }
+                val authority = parts[1].trim()
+                val colonIdx = authority.lastIndexOf(':')
+                if (colonIdx <= 0 || colonIdx >= authority.length - 1) return
+                val rawHost = authority.substring(0, colonIdx).trim()
+                val host = if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
+                    rawHost.substring(1, rawHost.length - 1)
+                } else rawHost
+                val port = authority.substring(colonIdx + 1).toIntOrNull() ?: return
+                if (port !in 1..65535 || host.isBlank() || isLoopbackHost(host)) return
+
+                val net = activeBypassNetwork
+                if (net == null) {
+                    rawOut.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    rawOut.flush()
+                    return
+                }
+
+                val isTunnelTarget = (isTargetHost(host, targetSuffix) || isTargetHost(host, CHALLENGES_HOST)) && port == 443
+                val candidateAddresses = buildList {
+                    if (isTunnelTarget) {
+                        anycastPool.ordered().take(2).forEach { ip ->
+                            runCatching { InetAddress.getByAddress(host, InetAddress.getByName(ip).address) }
+                                .getOrNull()?.let(::add)
+                        }
+                    }
+                    runCatching {
+                        net.getAllByName(host).sortedBy { if (it is Inet4Address) 0 else 1 }.take(3)
+                    }.getOrDefault(emptyList()).forEach { addr ->
+                        if (none { it.hostAddress == addr.hostAddress }) add(addr)
+                    }
+                }.take(3)
+
+                var upstream: Socket? = null
+                var permissionDenied = false
+                for (addr in candidateAddresses) {
+                    val candidate = Socket()
+                    try {
+                        candidate.tcpNoDelay = true
+                        net.bindSocket(candidate)
+                        candidate.connect(InetSocketAddress(addr, port), 6_000)
+                        upstream = candidate
+                        break
+                    } catch (error: Exception) {
+                        runCatching { candidate.close() }
+                        if (isPermissionDenied(error)) {
+                            permissionDenied = true
+                            bypassDeniedCallback?.invoke()
+                            break
+                        }
+                    }
+                }
+                if (upstream == null) {
+                    val status = if (permissionDenied) "503 Service Unavailable" else "502 Bad Gateway"
+                    rawOut.write("HTTP/1.1 $status\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    rawOut.flush()
+                    return
+                }
+
+                upstream.use { remote ->
+                    rawOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    rawOut.flush()
+                    sock.soTimeout = 300_000
+                    remote.soTimeout = 300_000
+                    val remoteIn = remote.getInputStream()
+                    val remoteOut = remote.getOutputStream()
+                    if (isTunnelTarget && !relayInitialTlsRecordWithSplit(rawIn, remoteOut, host)) {
+                        return
+                    }
+                    val reversePump = bypassExecutor.submit {
+                        pumpHalfDuplex(remoteIn, rawOut, sock)
+                    }
+                    try {
+                        pumpHalfDuplex(rawIn, remoteOut, remote)
+                    } finally {
+                        runCatching { reversePump.get(2, TimeUnit.SECONDS) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun relayInitialTlsRecordWithSplit(
+        clientIn: InputStream,
+        remoteOut: OutputStream,
+        host: String,
+    ): Boolean {
+        val header = ByteArray(5)
+        val headerRead = readExactOrEof(clientIn, header, 0, 5)
+        if (headerRead <= 0) return false
+        if (headerRead < 5) {
+            remoteOut.write(header, 0, headerRead)
+            remoteOut.flush()
+            return true
+        }
+        val recordType = header[0].toInt() and 0xFF
+        val recordLen = ((header[3].toInt() and 0xFF) shl 8) or (header[4].toInt() and 0xFF)
+        if (recordType != 0x16 || recordLen <= 0 || recordLen > 16384) {
+            remoteOut.write(header, 0, 5)
+            remoteOut.flush()
+            return true
+        }
+        val payload = ByteArray(recordLen)
+        val payloadRead = readExactOrEof(clientIn, payload, 0, recordLen)
+        if (payloadRead < recordLen) {
+            remoteOut.write(header, 0, 5)
+            if (payloadRead > 0) remoteOut.write(payload, 0, payloadRead)
+            remoteOut.flush()
+            return payloadRead >= 0
+        }
+        val hostBytes = host.toByteArray(Charsets.US_ASCII)
+        val sniIdx = findAsciiIgnoreCase(payload, hostBytes)
+        if (sniIdx <= 4) {
+            remoteOut.write(header, 0, 5)
+            remoteOut.write(payload, 0, recordLen)
+            remoteOut.flush()
+            return true
+        }
+        val splitOffset = sniIdx + (hostBytes.size / 2)
+        val len1 = splitOffset
+        val len2 = recordLen - splitOffset
+        val h1 = byteArrayOf(header[0], header[1], header[2], ((len1 ushr 8) and 0xFF).toByte(), (len1 and 0xFF).toByte())
+        val h2 = byteArrayOf(header[0], header[1], header[2], ((len2 ushr 8) and 0xFF).toByte(), (len2 and 0xFF).toByte())
+        remoteOut.write(h1)
+        remoteOut.write(payload, 0, len1)
+        remoteOut.flush()
+        Thread.sleep(15L)
+        remoteOut.write(h2)
+        remoteOut.write(payload, splitOffset, len2)
+        remoteOut.flush()
+        return true
+    }
+
+    private fun readExactOrEof(input: InputStream, buffer: ByteArray, offset: Int, length: Int): Int {
+        var total = 0
+        while (total < length) {
+            val n = input.read(buffer, offset + total, length - total)
+            if (n < 0) break
+            total += n
+        }
+        return total
+    }
+
+    private fun findAsciiIgnoreCase(haystack: ByteArray, needle: ByteArray): Int {
+        if (needle.isEmpty() || haystack.size < needle.size) return -1
+        for (i in 0..(haystack.size - needle.size)) {
+            var match = true
+            for (j in needle.indices) {
+                val a = haystack[i + j].toInt() and 0xFF
+                val b = needle[j].toInt() and 0xFF
+                val la = if (a in 65..90) a + 32 else a
+                val lb = if (b in 65..90) b + 32 else b
+                if (la != lb) {
+                    match = false
+                    break
+                }
+            }
+            if (match) return i
+        }
+        return -1
+    }
+
+    private fun pumpHalfDuplex(input: InputStream, output: OutputStream, targetSocket: Socket) {
+        val buf = ByteArray(16384)
+        try {
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                output.write(buf, 0, n)
+                output.flush()
+            }
+            runCatching { targetSocket.shutdownOutput() }
+        } catch (_: Exception) {
+            runCatching { targetSocket.close() }
+        }
+    }
+
+    private fun isTargetHost(host: String, suffix: String): Boolean {
+        val h = host.trimEnd('.').lowercase()
+        val s = suffix.trimEnd('.').lowercase()
+        return h == s || h.endsWith(".$s")
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "127.0.0.1" || h == "::1" || h == "localhost"
+    }
+
+    private fun isPermissionDenied(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        repeat(4) {
+            if (cur == null) return false
+            if (cur is ErrnoException && (cur.errno == OsConstants.EPERM || cur.errno == OsConstants.EACCES)) {
+                return true
+            }
+            val msg = cur.message.orEmpty()
+            if (msg.contains("EPERM", ignoreCase = true) ||
+                msg.contains("Operation not permitted", ignoreCase = true) ||
+                msg.contains("Permission denied", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
     override fun close() {
+        bypassRunning = false
+        bypassPort = 0
+        activeBypassNetwork = null
+        bypassDeniedCallback = null
+        runCatching { bypassServerSocket?.close() }
+        bypassServerSocket = null
+        runCatching { bypassExecutor.shutdownNow() }
         runCatching { NativeTunnelCore.stopProxy() }
         Log.i(TAG, "LocalProxyServer stopped")
     }

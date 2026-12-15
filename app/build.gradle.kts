@@ -13,8 +13,8 @@ android {
         applicationId = "org.linuxdo.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "1.6.3"
+        versionCode = 23
+        versionName = "1.7.0"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -91,4 +91,11 @@ dependencies {
 
     // GeckoView: Firefox 内核网络栈与渲染引擎 (含 DoH/TRR + TLS 1.3 ECH + 官方 NSS 指纹)
     implementation("org.mozilla.geckoview:geckoview-arm64-v8a:135.0.20250130195129")
+
+    // 实时磨玻璃（Android 12+ RenderEffect）。1.2.2 正好基于 Compose 1.7.6 构建，不会连带升级 Compose / activity；1.6 起要求 Compose 1.8。
+    implementation("dev.chrisbanes.haze:haze:1.2.2")
+
+    // 跨设备扫码登录：core 负责生成二维码与相册图片解码，embedded 提供相机扫码页（仅用户点击扫码时申请相机权限）。
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }
