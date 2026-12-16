@@ -81,7 +81,7 @@
 
 - **当前版本**：`v1.7.0`
 - **APK 下载**：[前往 Releases 下载 `linuxdo-1.7.0-release.apk`](https://github.com/xuemk/linuxdo-android/releases/latest)
-- **SHA-256**：`4B0B61F4A0E670B16A7C21FC7FAE60EDC7585AEF06727CAA0B1710A1FE4DAB22`
+- **SHA-256**：`477FB8F4EFA51DBBDD4BC32185F5C2206909C6C25440A7D5F042B52FAF5745CB`
 
 ---
 

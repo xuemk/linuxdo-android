@@ -657,7 +657,20 @@ class TopicRepository(
     @Volatile private var cachedCsrfUserId: Long = 0L
     @Volatile private var csrfFailureCooldownUntil: Long = 0L
     @Volatile private var csrfFailureGeneration: Long = -1L
+    @Volatile private var csrfBootstrapDeferred: CompletableDeferred<String?>? = null
+    @Volatile private var csrfBootstrapKey: String = ""
+    private val csrfBootstrapLock = Any()
     @Volatile private var preloadedCustomEmojis: Map<String, String> = emptyMap()
+
+    private fun hasAvailableCsrfToken(): Boolean {
+        val generation = sessionStore?.sessionGeneration ?: 0L
+        val userId = sessionStore?.currentUserId() ?: 0L
+        cachedCsrfToken?.takeIf {
+            it.isNotBlank() && cachedCsrfGeneration == generation && cachedCsrfUserId == userId
+        }?.let { return true }
+        if (userId > 0L && !sessionStore?.savedCsrfToken(userId).isNullOrBlank()) return true
+        return false
+    }
 
     fun clearCachedCsrfToken() {
         cachedCsrfToken = null
@@ -736,7 +749,11 @@ class TopicRepository(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                diagnostics.log("表情索引加载失败: ${error.message}")
+                if (error is RateLimitException && !error.alreadyRecorded && !isRateLimitCoolingDown()) {
+                    diagnostics.logThrottled("emoji-defer", "表情索引延后加载: 后台窗口繁忙")
+                } else {
+                    diagnostics.log("表情索引加载失败: ${error.message}")
+                }
             }
             result.toMap().also { map ->
                 if (fetchedRemote) {
@@ -1130,7 +1147,6 @@ class TopicRepository(
     fun readTimingsCooldownRemainingMs(): Long = maxOf(
         rateLimitRemainingMs(),
         timingsCooldownUntil - SystemClock.elapsedRealtime(),
-        postOAuthQuietRemainingMs(),
         backgroundChallengeQuietRemainingMs(),
         0L,
     )
@@ -1153,10 +1169,8 @@ class TopicRepository(
     /** 主站任意接口同步到最新活跃度积分 (gamification_score) 时回调。 */
     var onGamificationScoreSynced: ((username: String, score: Int, updatedAt: Long) -> Unit)? = null
 
-    private fun mainSiteGateBusyReason(): String = when {
+    private fun timingsGateBusyReason(): String = when {
         rateLimitRemainingMs() > 0L -> "发送前进入 429 冷却"
-        isSubsiteAuthInProgress() -> "发送前正在进行子站授权"
-        postOAuthQuietRemainingMs() > 0L -> "发送前处于子站授权静默期"
         backgroundChallengeQuietRemainingMs() > 0L -> "发送前处于挑战后台静默期"
         else -> "发送前主站通道忙碌"
     }
@@ -1391,7 +1405,10 @@ class TopicRepository(
                 if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
                     return@launch
                 }
-                if (isRateLimitCoolingDown() || isMainSiteGateBusy()) return@launch
+                if (isRateLimitCoolingDown() || isMainSiteGateBusy() ||
+                    !hasAvailableCsrfToken() ||
+                    org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(31_200L) >= 4
+                ) return@launch
                 if (SystemClock.elapsedRealtime() < pvCooldownUntilElapsed) return@launch
                 if (isTopicPageviewReported(dedupKey)) return@launch
 
@@ -1410,13 +1427,19 @@ class TopicRepository(
                     if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
                         return@withLock null
                     }
-                    if (isRateLimitCoolingDown() || isMainSiteGateBusy()) return@withLock null
+                    if (isRateLimitCoolingDown() || isMainSiteGateBusy() ||
+                        !hasAvailableCsrfToken() ||
+                        org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(31_200L) >= 4
+                    ) return@withLock null
                     throttlePost(burst = true)
                     currentCoroutineContext().ensureActive()
                     if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
                         return@withLock null
                     }
-                    if (isRateLimitCoolingDown() || isMainSiteGateBusy()) return@withLock null
+                    if (isRateLimitCoolingDown() || isMainSiteGateBusy() ||
+                        !hasAvailableCsrfToken() ||
+                        org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(31_200L) >= 4
+                    ) return@withLock null
                     try {
                         transport.postBeacon(Transport.BEACON_PV_PATH, payload, topicUrl)
                     } finally {
@@ -1488,6 +1511,7 @@ class TopicRepository(
         topicId: Long,
         topicTimeMs: Long,
         postTimesMs: Map<Int, Long>,
+        allowLongZoneWait: () -> Boolean = { true },
         isReadingActive: () -> Boolean,
     ): Boolean {
         val generation = sessionStore?.sessionGeneration
@@ -1544,9 +1568,9 @@ class TopicRepository(
             suspend fun sendViaFallback(transport: Transport, csrfFallback: String?): TransportResult? = try {
                 postGate.withLock {
                     ensureReadingActive()
-                    if (isMainSiteGateBusy()) return@withLock null
+                    if (isTimingsGateBusy()) return@withLock null
                     throttlePost(burst = true)
-                    if (isMainSiteGateBusy()) return@withLock null
+                    if (isTimingsGateBusy()) return@withLock null
                     val fallbackCsrf = transport.obtainCsrfToken() ?: csrfFallback ?: return@withLock null
                     ensureReadingActive()
                     try {
@@ -1599,26 +1623,69 @@ class TopicRepository(
             }
 
             // ── 尝试路径 A (OkHttp) ──
-            if (isMainSiteGateBusy()) {
-                diagnostics.log("[诊断] 阅读进度跳过: ${mainSiteGateBusyReason()}")
+            if (isTimingsGateBusy()) {
+                diagnostics.log("[诊断] 阅读进度跳过: ${timingsGateBusyReason()}")
                 return false
             }
             val csrfStartedAt = SystemClock.elapsedRealtime()
-            val primaryCsrf = cachedCsrf()
+            val primaryCsrf = cachedCsrf(allowBootstrap = true)
             val csrfElapsedMs = SystemClock.elapsedRealtime() - csrfStartedAt
             if (primaryCsrf.isNullOrBlank()) {
                 diagnostics.log("阅读进度未上报: CSRF Token 缺失 (hasCsrf=false)")
                 return false
             }
 
+            while (true) {
+                ensureReadingActive()
+                if (isTimingsGateBusy()) {
+                    diagnostics.log("[诊断] 阅读进度跳过: ${timingsGateBusyReason()}")
+                    return false
+                }
+                val zoneWait = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
+                    present = true,
+                    postOAuthActive = postOAuthQuietRemainingMs() > 0L,
+                    isSubsite = true,
+                )
+                if (zoneWait <= 0L) break
+                if (!allowLongZoneWait() && zoneWait > 3_500L) {
+                    diagnostics.log("[诊断] 阅读进度离帖放弃: 区域窗口繁忙(${zoneWait}ms)")
+                    return false
+                }
+                delay(minOf(zoneWait, 1_000L))
+            }
+
             val queuedAt = SystemClock.elapsedRealtime()
             var requestStartedAt = 0L
+            var primarySkipReason: String? = null
             suspend fun sendViaPrimary(csrf: String, burst: Boolean = false): TransportResult? = postGate.withLock {
                 ensureReadingActive()
-                if (isMainSiteGateBusy()) return@withLock null
+                if (isTimingsGateBusy()) {
+                    primarySkipReason = timingsGateBusyReason()
+                    return@withLock null
+                }
                 throttlePost(burst = burst)
                 ensureReadingActive()
-                if (isMainSiteGateBusy()) return@withLock null
+                if (isTimingsGateBusy()) {
+                    primarySkipReason = timingsGateBusyReason()
+                    return@withLock null
+                }
+                val lockZoneWait = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
+                    present = true,
+                    postOAuthActive = postOAuthQuietRemainingMs() > 0L,
+                    isSubsite = true,
+                )
+                if (lockZoneWait > 1_500L) {
+                    primarySkipReason = "发送前区域 30s 窗口接近上限，礼让看帖请求"
+                    return@withLock null
+                }
+                if (lockZoneWait > 0L) {
+                    delay(lockZoneWait)
+                    ensureReadingActive()
+                    if (isTimingsGateBusy()) {
+                        primarySkipReason = timingsGateBusyReason()
+                        return@withLock null
+                    }
+                }
                 requestStartedAt = SystemClock.elapsedRealtime()
                 try {
                     primaryTransport.write("/topics/timings", "POST", form, csrf, Transport.FORM_CONTENT_TYPE, present = false)
@@ -1641,7 +1708,7 @@ class TopicRepository(
                     "排队 ${requestStartedAt - queuedAt}ms, POST ${SystemClock.elapsedRealtime() - requestStartedAt}ms",
             )
             if (primaryResult == null) {
-                diagnostics.log("[诊断] 阅读进度跳过: ${mainSiteGateBusyReason()}")
+                diagnostics.log("[诊断] 阅读进度跳过: ${primarySkipReason ?: timingsGateBusyReason()}")
                 return false
             }
 
@@ -1712,7 +1779,7 @@ class TopicRepository(
                 if (cleared) {
                     // 补签可能同时更新 _forum_session，必须在写闸门外重新获取与会话匹配的 CSRF。
                     clearCachedCsrfToken()
-                    val retryCsrf = cachedCsrf()
+                    val retryCsrf = cachedCsrf(allowBootstrap = true)
                     ensureReadingActive()
                     if (retryCsrf.isNullOrBlank()) return false
                     val retryResult = try {
@@ -1823,8 +1890,11 @@ class TopicRepository(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            csrfFailureGeneration = generation
-            csrfFailureCooldownUntil = SystemClock.elapsedRealtime() + CSRF_FAILURE_COOLDOWN_MS
+            val isLocalDeferral = error is RateLimitException && !error.alreadyRecorded && !isRateLimitCoolingDown()
+            if (!isLocalDeferral) {
+                csrfFailureGeneration = generation
+                csrfFailureCooldownUntil = SystemClock.elapsedRealtime() + CSRF_FAILURE_COOLDOWN_MS
+            }
             throw error
         }
         if (generation != (sessionStore?.sessionGeneration ?: 0L)) throw CancellationException("会话已切换")
@@ -1836,18 +1906,90 @@ class TopicRepository(
         token
     }
 
-    private suspend fun cachedCsrf(): String? = try { obtainCsrf(present = false) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: NeedsInteractiveVerification) {
-            timingsCooldownUntil = SystemClock.elapsedRealtime() + 180_000L
-            onTimingsVerificationRequired?.invoke(error.readProbePath)
-            null
+    /**
+     * 全新安装或切号首次缺 CSRF 时，通过单飞后台任务按第 5 槽位安全上限引导一次 `/session/csrf.json`；
+     * 即使当前帖子提前退出，任务仍会落盘，保证下一帖立即具备消点条件。
+     */
+    private suspend fun awaitBootstrapCsrf(): String? {
+        val generation = sessionStore?.sessionGeneration ?: 0L
+        val userId = sessionStore?.currentUserId() ?: 0L
+        val key = "$generation:$userId"
+        val deferred = synchronized(csrfBootstrapLock) {
+            val active = csrfBootstrapDeferred
+            if (active != null && !active.isCompleted && csrfBootstrapKey == key) {
+                active
+            } else {
+                val created = CompletableDeferred<String?>()
+                csrfBootstrapKey = key
+                csrfBootstrapDeferred = created
+                pageviewBeaconScope.launch {
+                    var completed: String? = null
+                    try {
+                        if (generation != (sessionStore?.sessionGeneration ?: 0L) ||
+                            userId != (sessionStore?.currentUserId() ?: 0L)
+                        ) {
+                            return@launch
+                        }
+                        if (hasAvailableCsrfToken()) {
+                            completed = obtainCsrf(present = false)
+                            return@launch
+                        }
+                        if (isTimingsGateBusy()) return@launch
+                        awaitZoneApiBudget(present = true, isSubsite = true)
+                        if (generation != (sessionStore?.sessionGeneration ?: 0L) ||
+                            userId != (sessionStore?.currentUserId() ?: 0L) ||
+                            isTimingsGateBusy()
+                        ) {
+                            return@launch
+                        }
+                        completed = if (hasAvailableCsrfToken()) {
+                            obtainCsrf(present = false)
+                        } else {
+                            obtainCsrf(present = true).also {
+                                diagnostics.log("已按安全配额引导并落盘首次 CSRF Token")
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        completed = null
+                    } catch (error: NeedsInteractiveVerification) {
+                        timingsCooldownUntil = SystemClock.elapsedRealtime() + 180_000L
+                        onTimingsVerificationRequired?.invoke(error.readProbePath)
+                        completed = null
+                    } catch (error: HttpStatusException) {
+                        if (error.status == 403) timingsCooldownUntil = SystemClock.elapsedRealtime() + 180_000L
+                        completed = null
+                    } catch (_: Exception) {
+                        completed = null
+                    } finally {
+                        created.complete(completed)
+                        synchronized(csrfBootstrapLock) {
+                            if (csrfBootstrapDeferred === created) csrfBootstrapDeferred = null
+                        }
+                    }
+                }
+                created
+            }
         }
-        catch (error: HttpStatusException) {
-            if (error.status == 403) timingsCooldownUntil = SystemClock.elapsedRealtime() + 180_000L
-            null
+        return deferred.await()
+    }
+
+    private suspend fun cachedCsrf(allowBootstrap: Boolean = false): String? {
+        if (!hasAvailableCsrfToken() && allowBootstrap) {
+            return awaitBootstrapCsrf()
         }
-        catch (_: Exception) { null }
+        return try { obtainCsrf(present = false) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: NeedsInteractiveVerification) {
+                timingsCooldownUntil = SystemClock.elapsedRealtime() + 180_000L
+                onTimingsVerificationRequired?.invoke(error.readProbePath)
+                null
+            }
+            catch (error: HttpStatusException) {
+                if (error.status == 403) timingsCooldownUntil = SystemClock.elapsedRealtime() + 180_000L
+                null
+            }
+            catch (_: Exception) { null }
+    }
 
     internal suspend fun getOrLoadMessageBusConfig(
         generation: Long = sessionStore?.sessionGeneration ?: 0L,
@@ -1953,18 +2095,36 @@ class TopicRepository(
         nextPollingConfigAttemptAt = now + 20_000L
         // 绝对地址让传输层请求 HTML；每个会话只取一次，同时聚合 CDN、CSRF、分类/标签预热与初始频道游标。
         val config = try {
-            val html = request(Config.BASE_URL + "/", present = false, retryAllowed = false)
+            val foregroundBootstrap = !hasAvailableCsrfToken() &&
+                sessionStore?.isAppInForeground() == true &&
+                !isTimingsGateBusy()
+            if (foregroundBootstrap) {
+                awaitZoneApiBudget(present = true, isSubsite = true)
+                if (generation != sessionStore?.sessionGeneration) throw CancellationException("会话已切换")
+            }
+            val usePresent = foregroundBootstrap && sessionStore?.isAppInForeground() == true && !isTimingsGateBusy()
+            val html = request(Config.BASE_URL + "/", present = usePresent, retryAllowed = false)
             withContext(Dispatchers.Default) { parseMessageBusConfiguration(html) }
         } catch (cancelled: CancellationException) {
             nextPollingConfigAttemptAt = SystemClock.elapsedRealtime() + 3_000L
             throw cancelled
         } catch (error: Exception) {
-            val isRateOrChallenge = error is RateLimitException ||
-                error is NeedsInteractiveVerification ||
-                (error is HttpStatusException && error.status in setOf(403, 429))
-            val backoffMs = if (isRateOrChallenge) 120_000L else 20_000L
-            nextPollingConfigAttemptAt = SystemClock.elapsedRealtime() + backoffMs
-            diagnostics.log("话题订阅配置未就绪，${backoffMs / 1_000L}秒后可重试(${error.javaClass.simpleName})")
+            val isLocalDeferral = error is RateLimitException && !error.alreadyRecorded && !isRateLimitCoolingDown()
+            if (isLocalDeferral) {
+                val deferMs = (error.retryAfterMs + 300L).coerceIn(4_000L, 20_000L)
+                nextPollingConfigAttemptAt = SystemClock.elapsedRealtime() + deferMs
+                diagnostics.logThrottled(
+                    "poll-config-defer",
+                    "话题订阅配置延后: 后台窗口繁忙，${(deferMs + 999L) / 1_000L}秒后重试",
+                )
+            } else {
+                val isRateOrChallenge = error is RateLimitException ||
+                    error is NeedsInteractiveVerification ||
+                    (error is HttpStatusException && error.status in setOf(403, 429))
+                val backoffMs = if (isRateOrChallenge) 120_000L else 20_000L
+                nextPollingConfigAttemptAt = SystemClock.elapsedRealtime() + backoffMs
+                diagnostics.log("话题订阅配置未就绪，${backoffMs / 1_000L}秒后可重试(${error.javaClass.simpleName})")
+            }
             throw error
         }
         ensureRequestAllowed()
@@ -7844,6 +8004,14 @@ class TopicRepository(
             now < rateLimitedUntil || rateLimitProbeRequired || now < rateLimitRecoveryUntil ||
                 postOAuthQuietRemainingLocked(now) > 0L || now < backgroundChallengeQuietUntil ||
                 subsiteAuthInProgress.get() > 0
+        }
+
+        /** 阅读同步专用闸门：子站授权及 30s 尾窗不再整窗锁死阅读消点，改由 5 槽位区域滑窗平滑控速。 */
+        fun isTimingsGateBusy(): Boolean = synchronized(rateLimitLock) {
+            val now = SystemClock.elapsedRealtime()
+            expireManualProbeLocked(now)
+            now < rateLimitedUntil || rateLimitProbeRequired || now < rateLimitRecoveryUntil ||
+                now < backgroundChallengeQuietUntil
         }
 
         /** 到期后允许必要业务读取确认恢复；后台不能抢走用户的手动复核许可。 */

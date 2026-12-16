@@ -2167,9 +2167,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (_: NeedsInteractiveVerification) {
                     globalMessageBusHealthy = false
                     return@launch
-                } catch (_: Exception) {
+                } catch (error: Exception) {
                     globalMessageBusHealthy = false
-                    delay(30_000L)
+                    val retryDelay = if (error is org.linuxdo.android.net.RateLimitException &&
+                        !error.alreadyRecorded &&
+                        !repository.isRateLimitCoolingDown()
+                    ) {
+                        (error.retryAfterMs + 350L).coerceIn(4_000L, 20_000L)
+                    } else {
+                        30_000L
+                    }
+                    delay(retryDelay)
                     continue
                 }
                 if (!isActive || !stillEligible()) return@launch
@@ -2342,8 +2350,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 topicLiveId = null
             }
             readReportJobs.remove(topicId)?.cancel()
-            readSendJobs.remove(topicId)?.cancel()
-            readTrackers.remove(topicId)?.setActive(false, SystemClock.elapsedRealtime())
+            val tracker = readTrackers.remove(topicId)
+            val now = SystemClock.elapsedRealtime()
+            val canFlushOnLeave = _syncReadProgress.value &&
+                _state.value.screen == Screen.List &&
+                !verifying &&
+                !store.sessionChanging &&
+                !_accounts.value.switching &&
+                store.isAppInForeground() &&
+                repository.readTimingsCooldownRemainingMs() == 0L
+            if (!canFlushOnLeave) {
+                readSendJobs.remove(topicId)?.cancel()
+            } else if (tracker != null && readSendJobs[topicId]?.isActive != true) {
+                tracker.tick(now)
+                val alreadyRead = alreadyReadPostsForTracker(topicId)
+                if (tracker.hasRush(alreadyRead)) {
+                    val finalBatch = tracker.takeBatch(now, READ_REPORT_POST_CAP)
+                    if (finalBatch != null) {
+                        val accountId = store.currentUserId()
+                        val accountGeneration = accountScopeGeneration
+                        val sessionGeneration = store.sessionGeneration
+                        readSendJobs[topicId] = viewModelScope.launch {
+                            var success = false
+                            var cancelled = false
+                            try {
+                                success = sendTimings(topicId, finalBatch, allowLongZoneWait = { false })
+                                if (success && accountGeneration == accountScopeGeneration &&
+                                    sessionGeneration == store.sessionGeneration &&
+                                    accountId == store.currentUserId()
+                                ) {
+                                    confirmTopicRead(accountId, topicId, finalBatch.postTimesMs.keys)
+                                }
+                            } catch (error: CancellationException) {
+                                cancelled = true
+                                throw error
+                            } catch (error: Exception) {
+                                diagnostics.log("离帖阅读结算暂未同步: ${error.javaClass.simpleName}")
+                            } finally {
+                                if (!cancelled) {
+                                    diagnostics.log(
+                                        "阅读上报${if (success) "确认" else "未确认"}: 话题 $topicId, " +
+                                            "${finalBatch.postTimesMs.size} 层, 离帖结算",
+                                    )
+                                }
+                                if (readSendJobs[topicId] === coroutineContext[Job]) readSendJobs.remove(topicId)
+                            }
+                        }
+                    }
+                }
+            }
+            tracker?.setActive(false, now)
         }
     }
 
@@ -4236,7 +4292,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var success = false
                     var cancelled = false
                     try {
-                        success = sendTimings(topicId, batch, tracker)
+                        success = sendTimings(topicId, batch)
                         if (success && accountGeneration == accountScopeGeneration && sessionGeneration == store.sessionGeneration &&
                             accountId == store.currentUserId()) {
                             confirmTopicRead(accountId, topicId, batch.postTimesMs.keys)
@@ -4247,13 +4303,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } catch (error: Exception) {
                         diagnostics.log("阅读进度暂未同步: ${error.javaClass.simpleName}")
                     } finally {
+                        val completedAt = SystemClock.elapsedRealtime()
                         if (readTrackers[topicId] === tracker && isTopicActive(topicId)) {
-                            val completedAt = SystemClock.elapsedRealtime()
                             val cooldown = repository.readTimingsCooldownRemainingMs()
                             schedule.completed(completedAt, success, cooldown)
                             if (!success) {
                                 if (cooldown > 0L || cancelled) tracker.discardPending(completedAt) else tracker.restoreBatch(batch)
                             }
+                        }
+                        if (!cancelled) {
                             diagnostics.log("阅读上报${if (success) "确认" else "未确认"}: 话题 $topicId, ${batch.postTimesMs.size} 层, " +
                                 "${if (rush) "新未读合批" else "心跳"}, 请求等待 ${completedAt - tickAt}ms")
                         }
@@ -4313,9 +4371,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun sendTimings(
         topicId: Long,
         batch: ReadTimingBatch,
-        tracker: TopicReadTracker,
-    ): Boolean = repository.recordTopicTimings(topicId, batch.topicTimeMs, batch.postTimesMs) {
-        _syncReadProgress.value && isTopicActive(topicId) && readTrackers[topicId] === tracker
+        allowLongZoneWait: () -> Boolean = { isTopicActive(topicId) },
+    ): Boolean = repository.recordTopicTimings(
+        topicId = topicId,
+        topicTimeMs = batch.topicTimeMs,
+        postTimesMs = batch.postTimesMs,
+        allowLongZoneWait = allowLongZoneWait,
+    ) {
+        _syncReadProgress.value && !verifying && !store.sessionChanging && !_accounts.value.switching
     }
 
     private fun recordHistory(
@@ -5897,6 +5960,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             filterUserId = restoredPosition?.filterUserId,
                             descending = restoredPosition?.descending ?: false))
                     }
+                    if (_syncReadProgress.value) {
+                        val serverRead = posts.asSequence().filter { it.read || it.yours }.map { it.postNumber }.toSet()
+                        if (serverRead.isNotEmpty()) {
+                            confirmTopicRead(store.currentUserId(), id, serverRead)
+                        }
+                    }
                     if (requestPostNumber != null && resolvedTarget != null && resolvedTarget.postNumber != requestPostNumber) {
                         setNoticeMessage(id, "第 $requestPostNumber 楼不可用，已定位到第 ${resolvedTarget.postNumber} 楼")
                     }
@@ -6192,7 +6261,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             catch (error: RateLimitException) {
                 // 冷却期内的本地拦截，并未发出请求；直接睡到冷却结束，日志限频避免刷屏
                 nextUnreadRefreshAt = SystemClock.elapsedRealtime() + error.retryAfterMs
-                diagnostics.logThrottled("unread-ratelimit", "未读刷新退让: 限流冷却还剩 ${error.retryAfterMs / 1_000L}s")
+                val msg = if (!error.alreadyRecorded && !repository.isRateLimitCoolingDown()) {
+                    "未读刷新延后: 后台窗口繁忙(${error.retryAfterMs / 1_000L}s)"
+                } else {
+                    "未读刷新退让: 限流冷却还剩 ${error.retryAfterMs / 1_000L}s"
+                }
+                diagnostics.logThrottled("unread-ratelimit", msg)
             }
             catch (error: Exception) {
                 unreadFailures = (unreadFailures + 1).coerceAtMost(2)

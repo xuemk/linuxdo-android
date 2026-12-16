@@ -11,6 +11,6 @@
     "4、列表动态进化：新增评论数与查看数三层静默动态同步、自动剔除已删除/404 话题、列表配图防剧透与折叠智能保护，修复回前台新话题横幅感知",
     "5、全场景直连与流畅度：升级代理环境保持 DoH（全面兼容 Clash、Tailscale 组网及本地跳广/DNS 类 VPN 直连免频繁弹盾），新增帖内音视频 256MB 磁盘缓存秒播，根治消息页偶发 HTTP 400 报错与跨天积分待结负分"
   ],
-  "apkUrl": "https://dl.mkx.cc.cd/releases/v1.7.0/linuxdo-1.7.0-release.apk?sha=4b0b61f4",
-  "apkSha256": "4b0b61f4a0e670b16a7c21fc7fae60edc7585aef06727caa0b1710a1fe4dab22"
+  "apkUrl": "https://dl.mkx.cc.cd/releases/v1.7.0/linuxdo-1.7.0-release.apk?sha=477fb8f4",
+  "apkSha256": "477fb8f4efa51dbbdd4bc32185f5c2206909c6c25440a7d5f042b52faf5745cb"
 }
