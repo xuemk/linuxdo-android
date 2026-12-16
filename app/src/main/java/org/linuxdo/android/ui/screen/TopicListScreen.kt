@@ -118,6 +118,7 @@ import org.linuxdo.android.ui.SavedTopicsLayersIcon
 import org.linuxdo.android.ui.UNIFIED_FLOATING_PILL_IDLE_ALPHA
 import org.linuxdo.android.ui.design.LocalFloatingBallIdleAlpha
 import org.linuxdo.android.ui.design.LocalHazeState
+import org.linuxdo.android.ui.design.detectHoldToDragGesture
 import org.linuxdo.android.ui.design.appFloatingGlassEffect
 import org.linuxdo.android.ui.design.appGlassEffect
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -4134,6 +4135,7 @@ private fun FloatingAssistiveBall(
     modifier: Modifier = Modifier,
 ) {
     val hazeState = LocalHazeState.current
+    val haptic = LocalHapticFeedback.current
     val latestOnPositionChange by rememberUpdatedState(onPositionChange)
     val latestOnActionClick by rememberUpdatedState(onActionClick)
     val latestOnOpenSavedTopics by rememberUpdatedState(onOpenSavedTopics)
@@ -4227,6 +4229,11 @@ private fun FloatingAssistiveBall(
             targetValue = if (isExpanded || isPressed || isMoving || highlightSavedAdded) 1f else idleAlphaTarget.coerceIn(0.10f, 1.00f),
             animationSpec = tween(220),
             label = "fabIdleAlpha",
+        )
+        val movingScale by animateFloatAsState(
+            targetValue = if (isMoving) 1.06f else 1f,
+            animationSpec = tween(150),
+            label = "fabMovingScale",
         )
 
         // 1. 全屏轻柔半透明蒙层（展开时淡出）
@@ -4379,6 +4386,8 @@ private fun FloatingAssistiveBall(
                 .onSizeChanged { if (it.width > 0) measuredWidthPx = it.width.toFloat() }
                 .graphicsLayer {
                     alpha = idleAlpha
+                    scaleX = movingScale
+                    scaleY = movingScale
                 }
                 .shadow(elevation = ((if (isExpanded || isMoving) 6f else 3.5f) * idleAlpha).dp, shape = pillShape, clip = false)
                 .appFloatingGlassEffect(state = hazeState, shape = pillShape)
@@ -4390,72 +4399,50 @@ private fun FloatingAssistiveBall(
                     }
                 }
                 .pointerInput(hasSaved, hasAssistive, isSingle, actions, minX, maxX, minY, maxY) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val downLocalX = down.position.x
-                        isPressed = true
-                        var totalDragDistance = 0f
-                        val pointerId = down.id
-                        var hasMoved = false
-
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                                if (change.changedToUp()) {
-                                    change.consume()
-                                    if (!hasMoved) {
-                                        when {
-                                            hasSaved && !hasAssistive -> {
-                                                isExpanded = false
-                                                latestOnOpenSavedTopics?.invoke()
-                                            }
-                                            !hasSaved && hasAssistive -> {
-                                                if (isSingle) {
-                                                    latestOnActionClick(actions.first())
-                                                } else {
-                                                    isExpanded = !isExpanded
-                                                }
-                                            }
-                                            hasSaved && hasAssistive -> {
-                                                val dividerX = if (leftZoneWidthPx > 1f) leftZoneWidthPx else (effectiveWidthPx - rightZoneWidthPx)
-                                                if (downLocalX <= dividerX) {
-                                                    isExpanded = false
-                                                    latestOnOpenSavedTopics?.invoke()
-                                                } else {
-                                                    if (isSingle) {
-                                                        latestOnActionClick(actions.first())
-                                                    } else {
-                                                        isExpanded = !isExpanded
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        val finalXRatio = if (maxX > minX) ((currentXPx - minX) / (maxX - minX)).coerceIn(0f, 1f) else 0.95f
-                                        val finalYRatio = if (maxY > minY) ((currentYPx - minY) / (maxY - minY)).coerceIn(0f, 1f) else 1.0f
-                                        latestOnPositionChange(finalXRatio, finalYRatio)
-                                    }
-                                    break
+                    detectHoldToDragGesture(
+                        onPressChange = { isPressed = it },
+                        onClick = { downLocalX ->
+                            when {
+                                hasSaved && !hasAssistive -> {
+                                    isExpanded = false
+                                    latestOnOpenSavedTopics?.invoke()
                                 }
-
-                                val drag = change.positionChange()
-                                if (drag != Offset.Zero) {
-                                    totalDragDistance += drag.getDistance()
-                                    if (totalDragDistance > 8f) {
-                                        hasMoved = true
-                                        isMoving = true
-                                        change.consume()
-                                        currentXPx = (currentXPx + drag.x).coerceIn(minX, maxX)
-                                        currentYPx = (currentYPx + drag.y).coerceIn(minY, maxY)
+                                !hasSaved && hasAssistive -> {
+                                    if (isSingle) {
+                                        latestOnActionClick(actions.first())
+                                    } else {
+                                        isExpanded = !isExpanded
+                                    }
+                                }
+                                hasSaved && hasAssistive -> {
+                                    val dividerX = if (leftZoneWidthPx > 1f) leftZoneWidthPx else (effectiveWidthPx - rightZoneWidthPx)
+                                    if (downLocalX <= dividerX) {
+                                        isExpanded = false
+                                        latestOnOpenSavedTopics?.invoke()
+                                    } else if (isSingle) {
+                                        latestOnActionClick(actions.first())
+                                    } else {
+                                        isExpanded = !isExpanded
                                     }
                                 }
                             }
-                        } finally {
-                            isPressed = false
-                            isMoving = false
-                        }
-                    }
+                        },
+                        onDragStart = {
+                            isExpanded = false
+                            isMoving = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        },
+                        onDrag = { drag ->
+                            currentXPx = (currentXPx + drag.x).coerceIn(minX, maxX)
+                            currentYPx = (currentYPx + drag.y).coerceIn(minY, maxY)
+                        },
+                        onDragEnd = {
+                            val finalXRatio = if (maxX > minX) ((currentXPx - minX) / (maxX - minX)).coerceIn(0f, 1f) else 0.95f
+                            val finalYRatio = if (maxY > minY) ((currentYPx - minY) / (maxY - minY)).coerceIn(0f, 1f) else 1.0f
+                            latestOnPositionChange(finalXRatio, finalYRatio)
+                        },
+                        onEndGesture = { isMoving = false },
+                    )
                 },
             contentAlignment = Alignment.Center,
         ) {

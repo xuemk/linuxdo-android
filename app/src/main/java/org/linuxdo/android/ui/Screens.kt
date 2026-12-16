@@ -125,6 +125,7 @@ import org.linuxdo.android.net.DohPresets
 import org.linuxdo.android.ui.design.IosDivider
 import org.linuxdo.android.ui.design.IosGroupCard
 import org.linuxdo.android.ui.design.avatarShape
+import org.linuxdo.android.ui.design.detectHoldToDragGesture
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.verticalScroll
@@ -11881,6 +11882,7 @@ internal fun SavedTopicChip(
     hazeState: HazeState? = null,
     idleAlphaTarget: Float = LocalFloatingBallIdleAlpha.current,
 ) {
+    val haptic = LocalHapticFeedback.current
     val latestOnClick by rememberUpdatedState(onClick)
     val latestOnPositionChange by rememberUpdatedState(onPositionChange)
     var isPressed by remember { mutableStateOf(false) }
@@ -11933,6 +11935,11 @@ internal fun SavedTopicChip(
             animationSpec = tween(220),
             label = "savedPillAlpha",
         )
+        val movingScale by animateFloatAsState(
+            targetValue = if (isMoving) 1.06f else 1f,
+            animationSpec = tween(150),
+            label = "savedMovingScale",
+        )
         val pillShape = RoundedCornerShape(50)
         val contentColor = if (IosTheme.colors.isDark) Color.White else Color(0xFF1C1C1E)
 
@@ -11941,49 +11948,33 @@ internal fun SavedTopicChip(
                 .offset { IntOffset(currentXPx.roundToInt(), currentYPx.roundToInt()) }
                 .height(pillHeight)
                 .onSizeChanged { if (it.width > 0) measuredWidthPx = it.width.toFloat() }
-                .graphicsLayer { alpha = pillAlpha }
+                .graphicsLayer {
+                    alpha = pillAlpha
+                    scaleX = movingScale
+                    scaleY = movingScale
+                }
                 .shadow(elevation = ((if (isMoving) 6f else 3.5f) * pillAlpha).dp, shape = pillShape, clip = false)
                 .appFloatingGlassEffect(state = hazeState, shape = pillShape)
                 .semantics { contentDescription = "打开暂存话题，共 $count 篇" }
                 .pointerInput(minX, maxX, minY, maxY) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        isPressed = true
-                        var totalDragDistance = 0f
-                        val pointerId = down.id
-                        var hasMoved = false
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                                if (change.changedToUp()) {
-                                    change.consume()
-                                    if (!hasMoved) {
-                                        latestOnClick()
-                                    } else {
-                                        val finalXRatio = if (maxX > minX) ((currentXPx - minX) / (maxX - minX)).coerceIn(0f, 1f) else 0.95f
-                                        val finalYRatio = if (maxY > minY) ((currentYPx - minY) / (maxY - minY)).coerceIn(0f, 1f) else 1.0f
-                                        latestOnPositionChange(finalXRatio, finalYRatio)
-                                    }
-                                    break
-                                }
-                                val drag = change.positionChange()
-                                if (drag != Offset.Zero) {
-                                    totalDragDistance += drag.getDistance()
-                                    if (totalDragDistance > 8f) {
-                                        hasMoved = true
-                                        isMoving = true
-                                        change.consume()
-                                        currentXPx = (currentXPx + drag.x).coerceIn(minX, maxX)
-                                        currentYPx = (currentYPx + drag.y).coerceIn(minY, maxY)
-                                    }
-                                }
-                            }
-                        } finally {
-                            isPressed = false
-                            isMoving = false
-                        }
-                    }
+                    detectHoldToDragGesture(
+                        onPressChange = { isPressed = it },
+                        onClick = { latestOnClick() },
+                        onDragStart = {
+                            isMoving = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        },
+                        onDrag = { drag ->
+                            currentXPx = (currentXPx + drag.x).coerceIn(minX, maxX)
+                            currentYPx = (currentYPx + drag.y).coerceIn(minY, maxY)
+                        },
+                        onDragEnd = {
+                            val finalXRatio = if (maxX > minX) ((currentXPx - minX) / (maxX - minX)).coerceIn(0f, 1f) else 0.95f
+                            val finalYRatio = if (maxY > minY) ((currentYPx - minY) / (maxY - minY)).coerceIn(0f, 1f) else 1.0f
+                            latestOnPositionChange(finalXRatio, finalYRatio)
+                        },
+                        onEndGesture = { isMoving = false },
+                    )
                 }
                 .padding(horizontal = 15.dp),
             verticalAlignment = Alignment.CenterVertically,

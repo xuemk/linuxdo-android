@@ -12,6 +12,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -51,6 +53,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.Dialog
@@ -109,14 +114,91 @@ fun FullscreenDialog(
     }
 }
 
+private val NEO_AVATAR_PATH_REGEX = Regex("(?i)/user_avatar/linux\\.do/neo(?:/|$|\\?)")
+internal const val FLOATING_BALL_DRAG_HOLD_MS = 500L
+
+/**
+ * 悬浮控件手势识别：短按（在 [holdMillis] 内抬手且位移未超过 touchSlop）触发点击；
+ * 持续按住满 [holdMillis]（0.5 秒）后进入拖拽，避免轻点抖动或列表边缘滑动误移动。
+ */
+internal suspend fun PointerInputScope.detectHoldToDragGesture(
+    holdMillis: Long = FLOATING_BALL_DRAG_HOLD_MS,
+    onPressChange: (Boolean) -> Unit = {},
+    onClick: (downLocalX: Float) -> Unit,
+    onDragStart: () -> Unit = {},
+    onDrag: (Offset) -> Unit,
+    onDragEnd: () -> Unit,
+    onEndGesture: () -> Unit = {},
+) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        val downLocalX = down.position.x
+        val downPos = down.position
+        val pointerId = down.id
+        val touchSlop = viewConfiguration.touchSlop
+        onPressChange(true)
+        var hasMoved = false
+        try {
+            val outcome = withTimeoutOrNull(holdMillis) {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == pointerId } ?: return@withTimeoutOrNull false
+                    if (change.isConsumed || !change.pressed) {
+                        if (change.changedToUp() && !change.isConsumed &&
+                            (change.position - downPos).getDistance() <= touchSlop
+                        ) {
+                            change.consume()
+                            return@withTimeoutOrNull true
+                        }
+                        return@withTimeoutOrNull false
+                    }
+                    if ((change.position - downPos).getDistance() > touchSlop) {
+                        return@withTimeoutOrNull false
+                    }
+                }
+                @Suppress("UNREACHABLE_CODE")
+                false
+            }
+            when (outcome) {
+                true -> onClick(downLocalX)
+                false -> Unit
+                null -> {
+                    onDragStart()
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed || change.changedToUp()) {
+                            change.consume()
+                            break
+                        }
+                        val drag = change.positionChange()
+                        if (drag != Offset.Zero) {
+                            hasMoved = true
+                            change.consume()
+                            onDrag(drag)
+                        }
+                    }
+                    if (hasMoved) onDragEnd()
+                }
+            }
+        } finally {
+            onEndGesture()
+            onPressChange(false)
+        }
+    }
+}
+
 /**
  * LINUX DO 社区特色定制头像形状：
  * 论坛创始人/站长 neo 的头像是微圆角方形，其他用户统一为圆形。
  */
 fun avatarShape(username: String?, avatarUrl: String? = null, cornerRadius: Dp = 4.dp): Shape {
-    val isNeo = username?.equals("neo", ignoreCase = true) == true ||
-        avatarUrl?.contains("/neo/", ignoreCase = true) == true ||
-        avatarUrl?.contains("user_avatar/linux.do/neo", ignoreCase = true) == true
+    val normalizedUsername = username?.trim()?.removePrefix("@")?.takeIf { it.isNotEmpty() }
+    val isNeo = if (normalizedUsername != null) {
+        normalizedUsername.equals("neo", ignoreCase = true)
+    } else {
+        avatarUrl != null && NEO_AVATAR_PATH_REGEX.containsMatchIn(avatarUrl)
+    }
     return if (isNeo) RoundedCornerShape(cornerRadius) else CircleShape
 }
 
