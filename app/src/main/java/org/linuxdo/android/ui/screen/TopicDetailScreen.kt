@@ -1949,8 +1949,11 @@ fun TopicDetailScreen(
                 )
             }
             if (composer.open) {
+                val isPrivateMessage = state.topic?.isPrivateMessage == true
                 ComposerSheet(
                     composer = composer,
+                    categoryId = if (isPrivateMessage) null else state.topic?.categoryId,
+                    isPrivateMessage = isPrivateMessage,
                     onDraftChange = onDraftChange,
                     onSubmit = onSubmitComposer,
                     onClose = onCloseComposer,
@@ -3752,6 +3755,8 @@ fun AttachmentPreviewRow(
 @Composable
 private fun ComposerSheet(
     composer: ComposerUiState,
+    categoryId: Int? = null,
+    isPrivateMessage: Boolean = false,
     onDraftChange: (String) -> Unit,
     onSubmit: () -> Unit,
     onClose: () -> Unit,
@@ -3916,7 +3921,12 @@ private fun ComposerSheet(
                         factory = { ctx ->
                             RichMarkdownEditorView(ctx).apply {
                                 updateThemeColors(textColorInt, hintColorInt)
-                                setCompletionSource(completionSource, topicId = target.topicId)
+                                setCompletionSource(
+                                    completionSource,
+                                    topicId = target.topicId,
+                                    categoryId = if (isPrivateMessage) null else categoryId,
+                                    includeGroups = !isPrivateMessage,
+                                )
                                 setInitialMarkdown(composer.draft, composer.attachments)
                                 setOnMarkdownChangeListener { newRaw -> onDraftChange(newRaw) }
                                 setOnRemoveAttachmentListener { mediaId -> onRemoveAttachment(mediaId) }
@@ -3932,7 +3942,12 @@ private fun ComposerSheet(
                         update = { view ->
                             view.updateThemeColors(textColorInt, hintColorInt)
                             view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, editorTextSizePx)
-                            view.setCompletionSource(completionSource, topicId = target.topicId)
+                            view.setCompletionSource(
+                                completionSource,
+                                topicId = target.topicId,
+                                categoryId = if (isPrivateMessage) null else categoryId,
+                                includeGroups = !isPrivateMessage,
+                            )
                             view.setOnEditPollListener { span, spec ->
                                 editingPollTarget = Pair(span, spec)
                                 showPollDialog = true

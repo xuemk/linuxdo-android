@@ -3619,17 +3619,60 @@ class TopicRepository(
 
     suspend fun searchEditorSuggestions(query: EditorCompletionRequest): List<EditorSuggestion> {
         require(query.marker == '@' || query.marker == '#')
+        // 逐字输入补全绝不阻塞主链路或强闯冷却：遇冷却、正在静默过盾或区域等待 > 2.5s 时立刻退让回本地结果。
+        if (isRateLimitCoolingDown() || isSilentRevalidating()) {
+            throw RateLimitException(rateLimitRemainingMs().coerceAtLeast(1_000L))
+        }
+        val zoneWait = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
+            present = true,
+            postOAuthActive = postOAuthQuietRemainingMs() > 0L,
+            isSubsite = false,
+        )
+        if (zoneWait > 2_500L) {
+            throw RateLimitException(zoneWait)
+        }
         val path = if (query.marker == '@') buildString {
             append("/u/search/users.json?term=").append(encode(query.term))
-            append("&include_groups=false&limit=8")
+            append("&include_groups=").append(query.includeGroups)
+            append("&limit=8")
             query.topicId?.takeIf { it > 0 }?.let { append("&topic_id=").append(it) }
             query.categoryId?.takeIf { it > 0 }?.let { append("&category_id=").append(it) }
         } else "/hashtags/search.json?term=${encode(query.term)}&order%5B%5D=category&order%5B%5D=tag"
-        val result = json.parseToJsonElement(request(path, present = false, retryAllowed = false)).jsonObject
-        return if (query.marker == '@') result.objects("users").mapNotNull { user ->
-            val username = user.text("username").takeIf { it.matches(Regex("[A-Za-z0-9_.-]+")) } ?: return@mapNotNull null
-            EditorSuggestion("@$username", user.text("name").ifBlank { username }, "@$username",
-                user.text("avatar_template").takeIf { it.isNotBlank() }?.let { avatarUrlOf(it) })
+        // 对齐 fluxdo (`isSilent: true, priority: 'normal'`)：走正常前景读窗口避免被后台低优配额误杀，同时禁用重验绝不弹盾。
+        val result = json.parseToJsonElement(request(path, present = true, retryAllowed = false)).jsonObject
+        val identifierRegex = Regex("[A-Za-z0-9_.-]+")
+        return if (query.marker == '@') {
+            val users = result.objects("users").mapNotNull { user ->
+                val username = user.text("username").takeIf { it.matches(identifierRegex) } ?: return@mapNotNull null
+                val displayName = user.text("name").trim()
+                    .takeIf { it.isNotEmpty() && !it.equals(username, ignoreCase = true) }
+                    .orEmpty()
+                EditorSuggestion(
+                    insertion = "@$username",
+                    label = "@$username",
+                    description = displayName,
+                    avatarUrl = user.text("avatar_template").takeIf { it.isNotBlank() }?.let { avatarUrlOf(it) },
+                    isGroup = false,
+                )
+            }
+            val groups = if (query.includeGroups) {
+                result.objects("groups").mapNotNull { group ->
+                    val name = group.text("name").takeIf { it.matches(identifierRegex) } ?: return@mapNotNull null
+                    val fullName = group.text("full_name").trim()
+                        .takeIf { it.isNotEmpty() && !it.equals(name, ignoreCase = true) }
+                        .orEmpty()
+                    EditorSuggestion(
+                        insertion = "@$name",
+                        label = "@$name",
+                        description = fullName,
+                        avatarUrl = null,
+                        isGroup = true,
+                    )
+                }
+            } else {
+                emptyList()
+            }
+            users + groups
         } else result.objects("results").mapNotNull { item ->
             val ref = item.text("ref").takeIf { it.isNotBlank() && it.none(Char::isWhitespace) } ?: return@mapNotNull null
             EditorSuggestion("#$ref", item.text("text").ifBlank { ref },

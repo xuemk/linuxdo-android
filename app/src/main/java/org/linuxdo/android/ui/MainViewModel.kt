@@ -5013,24 +5013,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return detail
     }
 
+    private data class EditorSuggestionCacheEntry(val items: List<EditorSuggestion>, val cachedAtMs: Long)
+    private val editorSuggestionCache = LinkedHashMap<String, EditorSuggestionCacheEntry>(48, 0.75f, true)
+
     suspend fun searchEditorSuggestions(query: EditorCompletionRequest): List<EditorSuggestion> {
         if (!store.hasSession()) return emptyList()
         val generation = store.sessionGeneration
-        val local = if (query.marker == '@') _details.value[query.topicId]?.posts.orEmpty()
-            .filter { it.username.matches(Regex("[A-Za-z0-9_.-]+")) }
-            .filter { it.username.contains(query.term, ignoreCase = true) || it.displayName.contains(query.term, ignoreCase = true) }
-            .distinctBy { it.username.lowercase() }.take(8)
-            .map { EditorSuggestion("@${it.username}", it.displayName, "本帖参与者 · @${it.username}", avatarUrlOf(it.avatarTemplate)) }
-            else emptyList()
-        val remote = try {
-            repository.searchEditorSuggestions(query)
+        val cleanTerm = query.term.trim()
+        val identifierRegex = Regex("[A-Za-z0-9_.-]+")
+        val localParticipants = if (query.marker == '@') {
+            _details.value[query.topicId]?.posts.orEmpty()
+                .filter { it.username.matches(identifierRegex) }
+                .distinctBy { it.username.lowercase() }
+        } else {
+            emptyList()
+        }
+        val localUsernameSet = localParticipants.mapTo(mutableSetOf()) { it.username.lowercase() }
+        val localMatched = localParticipants
+            .filter {
+                cleanTerm.isEmpty() ||
+                    it.username.contains(cleanTerm, ignoreCase = true) ||
+                    it.displayName.contains(cleanTerm, ignoreCase = true)
+            }
+            .sortedWith(
+                compareByDescending<Post> { cleanTerm.isNotEmpty() && it.username.equals(cleanTerm, ignoreCase = true) }
+                    .thenByDescending { cleanTerm.isNotEmpty() && it.username.startsWith(cleanTerm, ignoreCase = true) },
+            )
+            .map { post ->
+                val displayName = post.displayName.takeUnless { it.equals(post.username, ignoreCase = true) }.orEmpty()
+                EditorSuggestion(
+                    insertion = "@${post.username}",
+                    label = "@${post.username}",
+                    description = displayName,
+                    avatarUrl = avatarUrlOf(post.avatarTemplate),
+                    isGroup = false,
+                    isLocalParticipant = true,
+                )
+            }
+
+        // 话题内刚输入 '@' 且本地已有参与者时直接秒出，不发远端请求以节省风控额度。
+        if (query.marker == '@' && cleanTerm.isEmpty() && localMatched.isNotEmpty()) {
+            return localMatched.take(8)
+        }
+
+        val normalizedQuery = query.copy(term = cleanTerm)
+        val cacheKey = "$generation|${normalizedQuery.marker}|${cleanTerm.lowercase()}|" +
+            "${normalizedQuery.topicId ?: 0L}|${normalizedQuery.categoryId ?: 0}|${normalizedQuery.includeGroups}"
+        val now = SystemClock.elapsedRealtime()
+        val cachedRemote = synchronized(editorSuggestionCache) {
+            editorSuggestionCache[cacheKey]?.takeIf { now - it.cachedAtMs < 30_000L }?.items
+        }
+        val remote = cachedRemote ?: try {
+            repository.searchEditorSuggestions(normalizedQuery).also { fetched ->
+                synchronized(editorSuggestionCache) {
+                    editorSuggestionCache[cacheKey] = EditorSuggestionCacheEntry(fetched, SystemClock.elapsedRealtime())
+                    while (editorSuggestionCache.size > 48) {
+                        val oldestKey = editorSuggestionCache.entries.firstOrNull()?.key ?: break
+                        editorSuggestionCache.remove(oldestKey)
+                    }
+                }
+            }
         } catch (error: CancellationException) {
             throw error
-        } catch (error: Exception) {
-            if (local.isEmpty()) throw error else emptyList()
+        } catch (_: Exception) {
+            emptyList()
         }
         if (generation != store.sessionGeneration) throw CancellationException("会话已切换")
-        return (local + remote).distinctBy { it.insertion.lowercase() }.take(8)
+
+        if (query.marker != '@') {
+            return remote.take(10)
+        }
+
+        val taggedRemote = remote.map { item ->
+            if (!item.isGroup && item.insertion.removePrefix("@").lowercase() in localUsernameSet) {
+                item.copy(isLocalParticipant = true)
+            } else {
+                item
+            }
+        }
+        val exactMatches = if (cleanTerm.isNotEmpty()) {
+            taggedRemote.filter { !it.isGroup && it.insertion.removePrefix("@").equals(cleanTerm, ignoreCase = true) }
+        } else {
+            emptyList()
+        }
+        val remainingRemote = taggedRemote.filterNot { it in exactMatches }
+        return (exactMatches + remainingRemote + localMatched)
+            .distinctBy { it.insertion.lowercase() }
+            .take(10)
     }
 
     fun loadTrustReport(refresh: Boolean = false, fromWarmup: Boolean = false) {

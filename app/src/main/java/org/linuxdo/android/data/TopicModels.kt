@@ -1215,9 +1215,17 @@ data class EditorSuggestion(
     val label: String,
     val description: String = "",
     val avatarUrl: String? = null,
+    val isGroup: Boolean = false,
+    val isLocalParticipant: Boolean = false,
 )
 
-data class EditorCompletionRequest(val marker: Char, val term: String, val topicId: Long? = null, val categoryId: Int? = null)
+data class EditorCompletionRequest(
+    val marker: Char,
+    val term: String,
+    val topicId: Long? = null,
+    val categoryId: Int? = null,
+    val includeGroups: Boolean = true,
+)
 
 @Serializable
 data class PostRevision(

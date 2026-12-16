@@ -7922,10 +7922,14 @@ internal class RichMarkdownEditorView(context: Context) : EditText(context) {
     private var completionSource: (suspend (EditorCompletionRequest) -> List<EditorSuggestion>)? = null
     private var completionTopicId: Long? = null
     private var completionCategoryId: Int? = null
+    private var completionIncludeGroups: Boolean = true
     private var completionScope: kotlinx.coroutines.CoroutineScope? = null
     private var completionJob: kotlinx.coroutines.Job? = null
     private var requestedCompletion: EditorCompletionToken? = null
+    private var currentSuggestions: List<EditorSuggestion> = emptyList()
     private var completionPopup: android.widget.PopupWindow? = null
+    private var completionLoadingBar: android.widget.ProgressBar? = null
+    private var completionListContainer: android.widget.LinearLayout? = null
     private val completionImages = mutableListOf<coil.request.Disposable>()
     private val completionRunnable = Runnable { searchCompletion() }
 
@@ -7987,11 +7991,18 @@ internal class RichMarkdownEditorView(context: Context) : EditText(context) {
         source: suspend (EditorCompletionRequest) -> List<EditorSuggestion>,
         topicId: Long? = null,
         categoryId: Int? = null,
+        includeGroups: Boolean = true,
     ) {
-        if (completionTopicId != topicId || completionCategoryId != categoryId) dismissCompletion()
+        if (completionTopicId != topicId ||
+            completionCategoryId != categoryId ||
+            completionIncludeGroups != includeGroups
+        ) {
+            dismissCompletion()
+        }
         completionSource = source
         completionTopicId = topicId
         completionCategoryId = categoryId
+        completionIncludeGroups = includeGroups
     }
 
     override fun onAttachedToWindow() {
@@ -8031,8 +8042,7 @@ internal class RichMarkdownEditorView(context: Context) : EditText(context) {
 
     private fun currentCompletion(): EditorCompletionToken? {
         val editable = text ?: return null
-        if (!hasFocus() || !isEnabled || isInternalUpdating ||
-            android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editable) >= 0) return null
+        if (!hasFocus() || !isEnabled || isInternalUpdating) return null
         return editorCompletionToken(editable.toString(), selectionStart, selectionEnd)
     }
 
@@ -8040,8 +8050,11 @@ internal class RichMarkdownEditorView(context: Context) : EditText(context) {
         completionJob?.cancel()
         completionJob = null
         requestedCompletion = null
+        currentSuggestions = emptyList()
         completionPopup?.dismiss()
         completionPopup = null
+        completionLoadingBar = null
+        completionListContainer = null
         completionImages.forEach { it.dispose() }
         completionImages.clear()
     }
@@ -8049,13 +8062,38 @@ internal class RichMarkdownEditorView(context: Context) : EditText(context) {
     private fun searchCompletion() {
         val source = completionSource ?: return
         val token = currentCompletion()
-        if (token == null) { dismissCompletion(); return }
+        if (token == null) {
+            dismissCompletion()
+            return
+        }
         if (token == requestedCompletion && (completionJob?.isActive == true || completionPopup?.isShowing == true)) return
-        dismissCompletion()
+        completionJob?.cancel()
+        if (requestedCompletion != null && requestedCompletion?.marker != token.marker) {
+            currentSuggestions = emptyList()
+            completionPopup?.dismiss()
+            completionPopup = null
+            completionLoadingBar = null
+            completionListContainer = null
+        }
         requestedCompletion = token
-        val query = EditorCompletionRequest(token.marker, token.term, completionTopicId, completionCategoryId)
+        val query = EditorCompletionRequest(
+            marker = token.marker,
+            term = token.term,
+            topicId = completionTopicId,
+            categoryId = completionCategoryId,
+            includeGroups = completionIncludeGroups,
+        )
         completionJob = completionScope?.launch {
-            kotlinx.coroutines.delay(300)
+            val debounceMs = if (token.marker == '@' && token.term.isEmpty() && completionTopicId != null) 120L else 350L
+            kotlinx.coroutines.delay(debounceMs)
+            if (!isAttachedToWindow || currentCompletion() != token || requestedCompletion != token) return@launch
+            if (token.marker == '@') {
+                val keepVisible = currentSuggestions.isNotEmpty() && completionPopup?.isShowing == true
+                val showLoadingNow = keepVisible || !(token.term.isEmpty() && completionTopicId != null)
+                if (showLoadingNow) {
+                    renderCompletionPopup(token, currentSuggestions, loading = true)
+                }
+            }
             val suggestions = try {
                 source(query)
             } catch (error: kotlinx.coroutines.CancellationException) {
@@ -8063,87 +8101,256 @@ internal class RichMarkdownEditorView(context: Context) : EditText(context) {
             } catch (_: Exception) {
                 emptyList()
             }
-            if (isAttachedToWindow && currentCompletion() == token && requestedCompletion == token && suggestions.isNotEmpty()) {
-                showCompletion(token, suggestions)
+            if (!isAttachedToWindow || currentCompletion() != token || requestedCompletion != token) return@launch
+            currentSuggestions = suggestions
+            if (suggestions.isNotEmpty()) {
+                renderCompletionPopup(token, suggestions, loading = false)
+            } else if (token.marker == '@') {
+                renderCompletionPopup(token, emptyList(), loading = false)
+            } else {
+                dismissCompletion()
             }
         }
     }
 
-    private fun showCompletion(token: EditorCompletionToken, suggestions: List<EditorSuggestion>) {
+    private fun buildBadgeTextView(label: String, textColor: Int, bgColor: Int): android.widget.TextView {
+        return android.widget.TextView(context).apply {
+            text = label
+            setTextColor(textColor)
+            textSize = 10.5f
+            setPadding((6 * density).toInt(), (1.5f * density).toInt(), (6 * density).toInt(), (1.5f * density).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(bgColor)
+                cornerRadius = 4 * density
+            }
+        }
+    }
+
+    private fun renderCompletionPopup(
+        token: EditorCompletionToken,
+        suggestions: List<EditorSuggestion>,
+        loading: Boolean,
+    ) {
         val textLayout = layout ?: return
         val frame = android.graphics.Rect().also { getWindowVisibleDisplayFrame(it) }
         val location = IntArray(2).also { getLocationOnScreen(it) }
-        val line = textLayout.getLineForOffset(token.cursor)
-        val caretX = location[0] + totalPaddingLeft + textLayout.getPrimaryHorizontal(token.cursor).toInt() - scrollX
+        val safeCursor = token.cursor.coerceIn(0, textLayout.text.length)
+        val line = textLayout.getLineForOffset(safeCursor)
+        val caretX = location[0] + totalPaddingLeft + textLayout.getPrimaryHorizontal(safeCursor).toInt() - scrollX
         val caretTop = location[1] + totalPaddingTop + textLayout.getLineTop(line) - scrollY
         val caretBottom = location[1] + totalPaddingTop + textLayout.getLineBottom(line) - scrollY
-        val popupWidth = minOf((300 * density).toInt(), frame.width()).coerceAtLeast(1)
-        val popupHeight = minOf((suggestions.size * 56 * density).toInt(), (240 * density).toInt(), frame.height() / 2).coerceAtLeast(1)
+        val popupWidth = minOf((300 * density).toInt(), (frame.width() - (16 * density).toInt()).coerceAtLeast(1))
         val dark = android.graphics.Color.luminance(currentTextColor) > 0.5f
         val backgroundColor = if (dark) android.graphics.Color.rgb(38, 38, 40) else android.graphics.Color.WHITE
-        val rows = android.widget.LinearLayout(context).apply { orientation = android.widget.LinearLayout.VERTICAL }
-        suggestions.forEach { suggestion ->
-            val row = android.widget.LinearLayout(context).apply {
-                orientation = android.widget.LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
-                layoutParams = android.widget.LinearLayout.LayoutParams(-1, (56 * density).toInt())
-                setOnClickListener {
-                    if (currentCompletion() == token) {
-                        val ed = text
-                        val needLeadingSpace = ed != null && token.start > 0 && !ed[token.start - 1].isWhitespace()
-                        val value = (if (needLeadingSpace) " " else "") + suggestion.insertion + " "
-                        ed?.replace(token.start, token.end, value)
-                        setSelection(token.start + value.length)
+        val borderColor = if (dark) android.graphics.Color.argb(42, 255, 255, 255) else android.graphics.Color.argb(24, 0, 0, 0)
+        val secondaryColor = if (dark) android.graphics.Color.rgb(164, 164, 172) else android.graphics.Color.rgb(110, 110, 118)
+        val accentColor = if (dark) android.graphics.Color.rgb(10, 132, 255) else android.graphics.Color.rgb(0, 122, 255)
+
+        val rowsContainer = completionListContainer ?: run {
+            val loadingBar = android.widget.ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                isIndeterminate = true
+                minimumHeight = 0
+                indeterminateTintList = android.content.res.ColorStateList.valueOf(accentColor)
+                layoutParams = android.widget.LinearLayout.LayoutParams(-1, (3 * density).toInt())
+                visibility = android.view.View.GONE
+            }
+            val listContainer = android.widget.LinearLayout(context).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+            }
+            val scroll = android.widget.ScrollView(context).apply {
+                addView(listContainer)
+            }
+            val root = android.widget.LinearLayout(context).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                addView(loadingBar)
+                addView(scroll, android.widget.LinearLayout.LayoutParams(-1, -2))
+            }
+            val popup = android.widget.PopupWindow(root, popupWidth, (56 * density).toInt(), false).apply {
+                isOutsideTouchable = true
+                inputMethodMode = android.widget.PopupWindow.INPUT_METHOD_NEEDED
+                elevation = 8 * density
+                setBackgroundDrawable(android.graphics.drawable.GradientDrawable().apply {
+                    setColor(backgroundColor)
+                    cornerRadius = 10 * density
+                    setStroke((0.5f * density).toInt().coerceAtLeast(1), borderColor)
+                })
+                setOnDismissListener {
+                    if (completionPopup === this) {
+                        completionImages.forEach { it.dispose() }
+                        completionImages.clear()
+                        completionPopup = null
+                        completionLoadingBar = null
+                        completionListContainer = null
+                        requestedCompletion = null
+                        currentSuggestions = emptyList()
                     }
-                    dismissCompletion()
                 }
             }
-            suggestion.avatarUrl?.let { avatar ->
-                val image = android.widget.ImageView(context).apply {
-                    layoutParams = android.widget.LinearLayout.LayoutParams((32 * density).toInt(), (32 * density).toInt()).apply {
-                        marginEnd = (8 * density).toInt()
-                    }
-                    scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                    background = android.graphics.drawable.GradientDrawable().apply {
-                        shape = android.graphics.drawable.GradientDrawable.OVAL
-                        setColor(backgroundColor)
-                    }
-                    clipToOutline = true
-                }
-                row.addView(image)
-                completionImages += coil.Coil.imageLoader(context).enqueue(ImageRequest.Builder(context).data(avatar).target(image).build())
+            completionLoadingBar = loadingBar
+            completionListContainer = listContainer
+            completionPopup = popup
+            listContainer
+        }
+
+        completionLoadingBar?.visibility = if (loading) android.view.View.VISIBLE else android.view.View.GONE
+        completionImages.forEach { it.dispose() }
+        completionImages.clear()
+        rowsContainer.removeAllViews()
+
+        if (suggestions.isEmpty()) {
+            val emptyText = when {
+                loading -> "正在搜索全站用户…"
+                token.term.isEmpty() -> "输入用户名搜索全站成员"
+                else -> "未找到匹配用户"
             }
-            row.addView(android.widget.TextView(context).apply {
-                text = "${suggestion.label}\n${suggestion.description}"
-                setTextColor(this@RichMarkdownEditorView.currentTextColor)
+            rowsContainer.addView(android.widget.TextView(context).apply {
+                text = emptyText
+                setTextColor(secondaryColor)
                 textSize = 13f
-                maxLines = 2
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
-            rows.addView(row)
-        }
-        val scroll = android.widget.ScrollView(context).apply { addView(rows) }
-        val popup = android.widget.PopupWindow(scroll, popupWidth, popupHeight, false).apply {
-            isOutsideTouchable = true
-            inputMethodMode = android.widget.PopupWindow.INPUT_METHOD_NEEDED
-            elevation = 8 * density
-            setBackgroundDrawable(android.graphics.drawable.GradientDrawable().apply {
-                setColor(backgroundColor)
-                cornerRadius = 10 * density
+                setPadding((14 * density).toInt(), (13 * density).toInt(), (14 * density).toInt(), (13 * density).toInt())
             })
-            setOnDismissListener {
-                completionImages.forEach { it.dispose() }
-                completionImages.clear()
-                completionPopup = null
-                requestedCompletion = null
+        } else {
+            suggestions.forEach { suggestion ->
+                val hasDesc = suggestion.description.isNotBlank()
+                val row = android.widget.LinearLayout(context).apply {
+                    orientation = android.widget.LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((12 * density).toInt(), (7 * density).toInt(), (12 * density).toInt(), (7 * density).toInt())
+                    layoutParams = android.widget.LinearLayout.LayoutParams(-1, (50 * density).toInt())
+                    setOnClickListener {
+                        if (currentCompletion() == token) {
+                            val ed = text
+                            if (ed != null) {
+                                val hadComposing = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(ed) >= 0
+                                if (hadComposing) {
+                                    android.view.inputmethod.BaseInputConnection.removeComposingSpans(ed)
+                                }
+                                val needLeadingSpace = token.start > 0 && !ed[token.start - 1].isWhitespace()
+                                val value = (if (needLeadingSpace) " " else "") + suggestion.insertion + " "
+                                val safeStart = token.start.coerceIn(0, ed.length)
+                                val safeEnd = token.end.coerceIn(safeStart, ed.length)
+                                ed.replace(safeStart, safeEnd, value)
+                                setSelection((safeStart + value.length).coerceIn(0, ed.length))
+                                if (hadComposing) {
+                                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                                    imm?.restartInput(this@RichMarkdownEditorView)
+                                }
+                            }
+                        }
+                        dismissCompletion()
+                    }
+                }
+                val avatarSizePx = (28 * density).toInt()
+                val avatarUrl = suggestion.avatarUrl
+                if (avatarUrl != null) {
+                    val isNeo = suggestion.insertion.equals("@neo", ignoreCase = true)
+                    val image = android.widget.ImageView(context).apply {
+                        layoutParams = android.widget.LinearLayout.LayoutParams(avatarSizePx, avatarSizePx).apply {
+                            marginEnd = (9 * density).toInt()
+                        }
+                        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = if (isNeo) android.graphics.drawable.GradientDrawable.RECTANGLE else android.graphics.drawable.GradientDrawable.OVAL
+                            if (isNeo) cornerRadius = 4 * density
+                            setColor(backgroundColor)
+                        }
+                        clipToOutline = true
+                    }
+                    row.addView(image)
+                    completionImages += coil.Coil.imageLoader(context).enqueue(ImageRequest.Builder(context).data(avatarUrl).target(image).build())
+                } else if (token.marker == '@') {
+                    val initial = suggestion.insertion.removePrefix("@").firstOrNull()?.uppercase() ?: "?"
+                    val badgeBg = if (suggestion.isGroup) {
+                        if (dark) android.graphics.Color.rgb(48, 56, 74) else android.graphics.Color.rgb(225, 236, 255)
+                    } else {
+                        if (dark) android.graphics.Color.rgb(54, 54, 58) else android.graphics.Color.rgb(236, 236, 240)
+                    }
+                    val badgeFg = if (suggestion.isGroup) accentColor else this@RichMarkdownEditorView.currentTextColor
+                    row.addView(android.widget.TextView(context).apply {
+                        text = initial
+                        gravity = Gravity.CENTER
+                        setTextColor(badgeFg)
+                        textSize = 12f
+                        typeface = android.graphics.Typeface.DEFAULT_BOLD
+                        layoutParams = android.widget.LinearLayout.LayoutParams(avatarSizePx, avatarSizePx).apply {
+                            marginEnd = (9 * density).toInt()
+                        }
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = android.graphics.drawable.GradientDrawable.OVAL
+                            setColor(badgeBg)
+                        }
+                    })
+                }
+                val textCol = android.widget.LinearLayout(context).apply {
+                    orientation = android.widget.LinearLayout.VERTICAL
+                }
+                val titleRow = android.widget.LinearLayout(context).apply {
+                    orientation = android.widget.LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                titleRow.addView(android.widget.TextView(context).apply {
+                    text = suggestion.label
+                    setTextColor(this@RichMarkdownEditorView.currentTextColor)
+                    textSize = 13.5f
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
+                if (suggestion.isGroup) {
+                    titleRow.addView(
+                        buildBadgeTextView(
+                            label = "群组",
+                            textColor = accentColor,
+                            bgColor = android.graphics.Color.argb(36, 0, 122, 255),
+                        ),
+                        android.widget.LinearLayout.LayoutParams(-2, -2).apply { marginStart = (6 * density).toInt() },
+                    )
+                } else if (suggestion.isLocalParticipant) {
+                    titleRow.addView(
+                        buildBadgeTextView(
+                            label = "本帖",
+                            textColor = if (dark) android.graphics.Color.rgb(48, 209, 88) else android.graphics.Color.rgb(36, 138, 61),
+                            bgColor = android.graphics.Color.argb(34, 52, 199, 89),
+                        ),
+                        android.widget.LinearLayout.LayoutParams(-2, -2).apply { marginStart = (6 * density).toInt() },
+                    )
+                }
+                textCol.addView(titleRow)
+                if (hasDesc) {
+                    textCol.addView(android.widget.TextView(context).apply {
+                        text = suggestion.description
+                        setTextColor(secondaryColor)
+                        textSize = 11.5f
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                }
+                row.addView(textCol, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
+                rowsContainer.addView(row)
             }
         }
-        completionPopup = popup
+
+        val desiredHeight = if (suggestions.isEmpty()) {
+            (48 * density).toInt()
+        } else {
+            (suggestions.size * 50 * density).toInt() + if (loading) (4 * density).toInt() else 0
+        }
+        val popupHeight = minOf(
+            desiredHeight,
+            (250 * density).toInt(),
+            (frame.height() / 2).coerceAtLeast((56 * density).toInt()),
+        ).coerceAtLeast(1)
         val left = caretX.coerceIn(frame.left, (frame.right - popupWidth).coerceAtLeast(frame.left))
         val top = (if (frame.bottom - caretBottom >= popupHeight) caretBottom else caretTop - popupHeight)
             .coerceIn(frame.top, (frame.bottom - popupHeight).coerceAtLeast(frame.top))
-        popup.showAtLocation(rootView, Gravity.TOP or Gravity.LEFT, left, top)
+        val popup = completionPopup ?: return
+        if (popup.isShowing) {
+            popup.update(left, top, popupWidth, popupHeight)
+        } else {
+            popup.width = popupWidth
+            popup.height = popupHeight
+            popup.showAtLocation(rootView, Gravity.TOP or Gravity.LEFT, left, top)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -9119,7 +9326,7 @@ fun TopicCreatorSheet(
                 factory = { ctx ->
                     RichMarkdownEditorView(ctx).apply {
                         updateThemeColors(textColorInt, hintColorInt)
-                        setCompletionSource(completionSource, categoryId = state.categoryId)
+                        setCompletionSource(completionSource, categoryId = state.categoryId, includeGroups = true)
                         setInitialMarkdown(state.raw, state.attachments)
                         setOnMarkdownChangeListener { newRaw -> onRawChange(newRaw) }
                         setOnRemoveAttachmentListener { mediaId -> onRemoveAttachment(mediaId) }
@@ -9134,7 +9341,7 @@ fun TopicCreatorSheet(
                 update = { view ->
                     view.updateThemeColors(textColorInt, hintColorInt)
                     view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, editorTextSizePx)
-                    view.setCompletionSource(completionSource, categoryId = state.categoryId)
+                    view.setCompletionSource(completionSource, categoryId = state.categoryId, includeGroups = true)
                     view.setOnEditPollListener { span, spec ->
                         editingPollTarget = Pair(span, spec)
                         showPollDialog = true

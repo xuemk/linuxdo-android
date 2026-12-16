@@ -293,7 +293,7 @@ fun PrivateMessageComposeSheet(
                     factory = { context ->
                         RichMarkdownEditorView(context).apply {
                             updateThemeColors(textColor, hintColor)
-                            setCompletionSource(completionSource)
+                            setCompletionSource(completionSource, includeGroups = false)
                             setInitialMarkdown(raw, emptyList())
                             setOnMarkdownChangeListener { raw = it }
                             hint = "在此撰写私信正文，支持 Markdown"
@@ -303,7 +303,7 @@ fun PrivateMessageComposeSheet(
                     update = {
                         it.updateThemeColors(textColor, hintColor)
                         it.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, editorTextSizePx)
-                        it.setCompletionSource(completionSource)
+                        it.setCompletionSource(completionSource, includeGroups = false)
                         it.isEnabled = !sending
                     },
                 )
