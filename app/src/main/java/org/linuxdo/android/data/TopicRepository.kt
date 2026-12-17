@@ -2759,10 +2759,12 @@ class TopicRepository(
     private val gamificationScoreMemoryCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Long>>()
     private val ldcTodayIncomeMemoryCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
 
-    internal fun currentCreditDateStr(): String =
+    internal fun creditDateStrOf(epochMs: Long): String =
         java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
             timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
-        }.format(java.util.Date())
+        }.format(java.util.Date(epochMs))
+
+    internal fun currentCreditDateStr(): String = creditDateStrOf(System.currentTimeMillis())
 
     private fun normalizeCreditStatsDate(raw: String?, todayStr: String): String? {
         val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -5091,17 +5093,59 @@ class TopicRepository(
         if (duration > 0L) delay(duration)
     }
 
-    suspend fun fetchTrustReport(present: Boolean = false, allowAuthorization: Boolean = false): TrustReport? {
+    suspend fun fetchTrustReport(
+        present: Boolean = false,
+        allowAuthorization: Boolean = false,
+        expectSso: Boolean = false,
+    ): TrustReport? {
         val userId = sessionStore?.currentUserId()
         val generation = sessionStore?.sessionGeneration
         val checkSession = { checkSiteSession(userId, generation) }
         checkSession()
-        if (!allowAuthorization && !SessionStore.hasSubsiteAuthCookie("connect.linux.do")) {
+        val hadConnectCookie = SessionStore.hasSubsiteAuthCookie("connect.linux.do")
+        if (!allowAuthorization && !hadConnectCookie) {
             throw org.linuxdo.android.net.SiteAuthorizationRequiredException()
         }
-        awaitZoneApiBudget(present = present)
-        var html = request("https://connect.linux.do/", present = present, beforeDispatch = checkSession,
-            followRedirects = allowAuthorization)
+        suspend fun runConnectSsoFlow(): String {
+            diagnostics.log("开始 Connect SSO 授权握手...")
+            return globalSubsiteOAuthMutex.withLock {
+                awaitSubsiteOAuthTurn(Config.HOST, "Connect SSO", checkSession)
+                subsiteAuthInProgress.incrementAndGet()
+                var started = false
+                try {
+                    checkSession()
+                    if (isRateLimitCoolingDown()) throw RateLimitException(rateLimitRemainingMs())
+                    awaitZoneApiBudget(present = true, isSubsite = false)
+                    started = true
+                    request(
+                        "https://connect.linux.do/",
+                        present = true,
+                        retryAllowed = false,
+                        beforeDispatch = checkSession,
+                        followRedirects = true,
+                    )
+                } finally {
+                    subsiteAuthInProgress.decrementAndGet()
+                    if (started) enterPostOAuthQuietWindow("Connect SSO")
+                }
+            }
+        }
+        var html = if (allowAuthorization && (!hadConnectCookie || expectSso)) {
+            runConnectSsoFlow()
+        } else {
+            awaitZoneApiBudget(present = present)
+            try {
+                request(
+                    "https://connect.linux.do/",
+                    present = present,
+                    beforeDispatch = checkSession,
+                    followRedirects = false,
+                )
+            } catch (required: org.linuxdo.android.net.SiteAuthorizationRequiredException) {
+                if (!allowAuthorization) throw required
+                runConnectSsoFlow()
+            }
+        }
         checkSession()
 
         // 检查是否触发 Discourse Connect SSO 回调跳转

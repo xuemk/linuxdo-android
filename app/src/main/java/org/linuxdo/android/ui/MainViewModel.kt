@@ -1138,26 +1138,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             error !is org.linuxdo.android.net.SiteAuthorizationDeferredException) ||
             (error is HttpStatusException && error.status == 401)
 
+    private val knownExpiredSubsites = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    private fun hasValidSubsiteSession(host: String): Boolean =
+        SessionStore.hasSubsiteAuthCookie(host) && host !in knownExpiredSubsites
+
+    private fun isSubsiteCacheStale(cachedAt: Long, ttlMs: Long, crossDaySensitive: Boolean): Boolean {
+        if (cachedAt <= 0L) return true
+        if (System.currentTimeMillis() - cachedAt >= ttlMs) return true
+        return crossDaySensitive && repository.creditDateStrOf(cachedAt) != repository.currentCreditDateStr()
+    }
+
     /**
-     * 子站读取：仅用户点击（[allowAuthorization]）时才在 401 后授权并补读；自动读取遇 401 直接抛出需授权，
-     * 由界面提示点击。对齐 fluxdo：OAuth 不作为后台续期手段，每次授权完成后主站数秒内容易被 CF 挑战。
+     * 子站读取：用户点击（[allowAuthorization]）立即授权；后台自动读取在低峰期由 [autoHost] 控制串行自动续期，
+     * 严守 30 秒滑窗配额并每站 6 小时至多自动续期 1 次。
      */
     private suspend fun <T> readSiteWithAuthorization(
         checkSession: () -> Unit,
         read: suspend () -> T,
         authorize: suspend () -> Boolean,
         allowAuthorization: Boolean = false,
+        autoHost: String? = null,
         hasSessionCookie: (() -> Boolean)? = null,
     ): T = org.linuxdo.android.net.readWithExplicitAuthorization(
         checkSession,
-        read = { repository.readAfterShortCooldown { checkSession(); read() } },
+        read = {
+            repository.readAfterShortCooldown { checkSession(); read() }.also {
+                if (autoHost != null) knownExpiredSubsites.remove(autoHost)
+            }
+        },
         authorize = {
             val authorized = authorize()
             checkSession()
-            if (authorized) lastSiteAuthorizationAtElapsed = SystemClock.elapsedRealtime()
+            if (authorized) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                lastSiteAuthorizationAtElapsed = nowElapsed
+                lastAnyAutoSiteAuthAtElapsed = nowElapsed
+                if (autoHost != null) {
+                    knownExpiredSubsites.remove(autoHost)
+                    if (!allowAuthorization) recordAutoSiteAuthorizationSuccess(autoHost)
+                }
+            }
             authorized
         },
         allowAuthorization = allowAuthorization,
+        autoAuthorization = autoHost?.let { host -> { afterProbe -> tryConsumeAutoSiteAuthorization(host, afterProbe) } },
         hasSessionCookie = hasSessionCookie,
     )
 
@@ -1166,6 +1191,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val deferredSiteAuthJobs = mutableMapOf<String, Job>()
     private val pendingSiteAuthorization = mutableSetOf<String>()
     private var ldcGamificationScheduleJob: Job? = null
+
+    private fun autoSiteAuthKey(host: String) = "auto_site_auth_success_at_${store.currentUserId()}_$host"
+
+    private fun recordAutoSiteAuthorizationSuccess(host: String) {
+        knownExpiredSubsites.remove(host)
+        container.preferences.edit { putLong(autoSiteAuthKey(host), System.currentTimeMillis()) }
+    }
+
+    /**
+     * 仅限制实际 SSO/OAuth 自动续期；[afterFailedProbe] 为 true 时扣除刚发出的 401/302 探测本身，
+     * 并用只统计业务接口的 recentApiCount，彻底消除旧版自锁及图片阻塞。
+     */
+    private fun autoSiteAuthorizationBlock(host: String, afterFailedProbe: Boolean = false): Pair<String, Boolean>? {
+        val nowWall = System.currentTimeMillis()
+        val last = container.preferences.getLong(autoSiteAuthKey(host), 0L)
+        if (last > 0L && nowWall - last in 0L until AUTO_SITE_AUTH_INTERVAL_MS) return "6 小时内已成功自动授权过" to true
+        if (TopicRepository.challengeCircuitRemainingMs() > 0L || repository.isRateLimitCoolingDown() ||
+            TopicRepository.hasUnresolvedMainSiteChallengeWithin(AUTO_SITE_AUTH_AFTER_CHALLENGE_MS)
+        ) return "主站限流或挑战尚未恢复" to false
+        if (TopicRepository.postOAuthQuietRemainingMs() > 0L ||
+            TopicRepository.backgroundChallengeQuietRemainingMs() > 0L ||
+            TopicRepository.isSubsiteAuthInProgress()
+        ) return "静默期或另一子站授权进行中" to false
+        if (ApiQuotaPool.inAppBrowserPauseRemainingMs() > 0L) return "内置浏览器正在使用或刚关闭" to false
+        if (!store.isAppInForeground() || ApiQuotaPool.sinceAppForegroundMs() < AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS) {
+            return "等待前台请求稳定" to false
+        }
+        if (sinceSessionStartMs() < AUTO_SITE_AUTH_START_DELAY_MS) return "进入首页不足 ${AUTO_SITE_AUTH_START_DELAY_MS / 1_000L} 秒" to false
+        if (store.sessionChanging || store.isClearanceRecoveryInProgress() || TopicRepository.isMainSiteGateBusy() ||
+            TopicRepository.isSilentRevalidating() || ApiQuotaPool.foregroundQuietRemainingMs() > 0L || scrollBusySignal.isBusy
+        ) return "正在操作或站点闸门忙" to false
+        if (ApiQuotaPool.sinceLastForegroundActivityMs() < AUTO_SITE_AUTH_LOW_PEAK_FG_IDLE_MS) {
+            return "前台刚有请求，等待低峰" to false
+        }
+        if (host != CONNECT_SITE_HOST && !hasValidSubsiteSession(CONNECT_SITE_HOST)) {
+            return "等待 Connect 会话先行就绪" to false
+        }
+        val max10s = if (afterFailedProbe) 1 else 0
+        val max30s = if (afterFailedProbe) 1 else 0
+        if (org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(10_000L) > max10s ||
+            org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(31_200L) > max30s
+        ) {
+            return "站点业务请求未进入低峰" to false
+        }
+        val sinceLastAny = SystemClock.elapsedRealtime() - lastAnyAutoSiteAuthAtElapsed
+        if (lastAnyAutoSiteAuthAtElapsed > 0L && sinceLastAny < AUTO_SITE_AUTH_SPACING_MS) {
+            return "与上一子站自动授权间隔不足 ${AUTO_SITE_AUTH_SPACING_MS / 1_000L} 秒" to false
+        }
+        return null
+    }
+
+    private fun tryConsumeAutoSiteAuthorization(host: String, afterFailedProbe: Boolean = false): Boolean {
+        if (afterFailedProbe) knownExpiredSubsites.add(host)
+        val block = autoSiteAuthorizationBlock(host, afterFailedProbe)
+        if (block == null) {
+            lastAnyAutoSiteAuthAtElapsed = SystemClock.elapsedRealtime()
+            diagnostics.log("子站低峰自动续期: $host（成功后结算 6h 额度）")
+            return true
+        }
+        if (block.second) {
+            diagnostics.logThrottled("auto-site-auth-$host", "子站自动续期跳过: $host，${block.first}，需点击授权")
+            return false
+        }
+        diagnostics.logThrottled("auto-site-auth-defer-$host", "子站自动续期暂缓: $host，${block.first}，等待低峰串行触发")
+        scheduleIdleConnectWarmup()
+        throw org.linuxdo.android.net.SiteAuthorizationDeferredException()
+    }
 
     /** 非侵入式检查主站闸门与近期未恢复挑战状态，禁止后台子站回补任务抢占 429 到期探针。 */
     private suspend fun awaitDeferredMainSiteRecovery(username: String, checkSession: () -> Unit): Boolean {
@@ -1182,12 +1274,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun scheduleDeferredConnectReads() = scheduleIdleConnectWarmup()
 
-    /** Connect 确需 SSO 时：仅 manual=true 直接握手；自动读取遇未登录抛出需授权，不在后台 SSO。 */
-    private suspend fun readTrustReport(checkSession: () -> Unit, manual: Boolean): TrustReport? =
-        repository.readAfterShortCooldown {
+    /** Connect 读取：manual=true 直接允许 SSO；仅 [allowAutoOAuth]=true 时才在低峰自动 SSO 续期。 */
+    private suspend fun fetchTrustReportWithAutoAuthorization(
+        checkSession: () -> Unit,
+        manual: Boolean,
+        allowAutoOAuth: Boolean = false,
+    ): TrustReport? {
+        if (manual) {
+            return repository.readAfterShortCooldown {
+                checkSession()
+                repository.fetchTrustReport(present = true, allowAuthorization = true)
+            }.also { report ->
+                checkSession()
+                if (report != null) {
+                    knownExpiredSubsites.remove(CONNECT_SITE_HOST)
+                    if (TopicRepository.postOAuthQuietRemainingMs() > 0L) {
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        lastSiteAuthorizationAtElapsed = nowElapsed
+                        lastAnyAutoSiteAuthAtElapsed = nowElapsed
+                        recordAutoSiteAuthorizationSuccess(CONNECT_SITE_HOST)
+                    }
+                }
+            }
+        }
+        if (!hasValidSubsiteSession(CONNECT_SITE_HOST)) {
+            if (!allowAutoOAuth) {
+                throw org.linuxdo.android.net.SiteAuthorizationDeferredException()
+            }
+            if (!tryConsumeAutoSiteAuthorization(CONNECT_SITE_HOST, afterFailedProbe = false)) {
+                throw org.linuxdo.android.net.SiteAuthorizationRequiredException()
+            }
+            return repository.readAfterShortCooldown {
+                checkSession()
+                repository.fetchTrustReport(present = false, allowAuthorization = true, expectSso = true)
+            }.also { report ->
+                checkSession()
+                if (report != null) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    lastSiteAuthorizationAtElapsed = nowElapsed
+                    lastAnyAutoSiteAuthAtElapsed = nowElapsed
+                    recordAutoSiteAuthorizationSuccess(CONNECT_SITE_HOST)
+                }
+            }
+        }
+        return try {
+            repository.readAfterShortCooldown {
+                checkSession()
+                repository.fetchTrustReport(present = false, allowAuthorization = false)
+            }.also { report ->
+                checkSession()
+                if (report != null) knownExpiredSubsites.remove(CONNECT_SITE_HOST)
+            }
+        } catch (e: org.linuxdo.android.net.SiteAuthorizationRequiredException) {
+            if (e is org.linuxdo.android.net.SiteAuthorizationDeferredException) throw e
+            knownExpiredSubsites.add(CONNECT_SITE_HOST)
+            if (!allowAutoOAuth) throw e
+            if (!tryConsumeAutoSiteAuthorization(CONNECT_SITE_HOST, afterFailedProbe = true)) throw e
             checkSession()
-            repository.fetchTrustReport(present = manual, allowAuthorization = manual)
-        }.also { checkSession() }
+            repository.readAfterShortCooldown {
+                checkSession()
+                repository.fetchTrustReport(present = false, allowAuthorization = true, expectSso = true)
+            }.also { report ->
+                checkSession()
+                if (report != null) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    lastSiteAuthorizationAtElapsed = nowElapsed
+                    lastAnyAutoSiteAuthAtElapsed = nowElapsed
+                    recordAutoSiteAuthorizationSuccess(CONNECT_SITE_HOST)
+                }
+            }
+        }
+    }
 
     /** 仅实际 OAuth 后等待；优先消费登录/首页预加载缓存，绝不抢占 429 到期探针。 */
     private fun scheduleLdcGamificationRefreshAfterSiteRead(
@@ -1261,18 +1418,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var ldcLastAttemptAllowAutoOAuth = false
+
     private suspend fun fetchAuthorizedLdc(
         username: String,
         checkSession: () -> Unit,
         includeRemoteGamification: Boolean = false,
         allowAuthorization: Boolean = false,
+        allowAutoOAuth: Boolean = false,
     ): LdcUserInfo {
         val queuedAt = SystemClock.elapsedRealtime()
         return ldcFetchGate.withLock {
             checkSession()
             // 自动读取与用户授权分别结算，用户点击不能复用先前后台读取的 401 失败。
-            ldcLastAttempt?.takeIf { it.first >= queuedAt && ldcLastAttemptAllowedAuthorization == allowAuthorization }
-                ?.let { return@withLock it.second.getOrThrow() }
+            ldcLastAttempt?.takeIf {
+                it.first >= queuedAt &&
+                    ldcLastAttemptAllowedAuthorization == allowAuthorization &&
+                    ldcLastAttemptAllowAutoOAuth == allowAutoOAuth
+            }?.let { return@withLock it.second.getOrThrow() }
             var usedAuthorization = false
             try {
                 val info = readSiteWithAuthorization(
@@ -1290,25 +1453,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                     },
-                    { usedAuthorization = true; repository.authorizeLdc() },
+                    authorize = { usedAuthorization = true; repository.authorizeLdc() },
                     allowAuthorization = allowAuthorization,
-                    hasSessionCookie = { SessionStore.hasSubsiteAuthCookie(CREDIT_SITE_HOST) },
+                    autoHost = if (!allowAuthorization && allowAutoOAuth) CREDIT_SITE_HOST else null,
+                    hasSessionCookie = { hasValidSubsiteSession(CREDIT_SITE_HOST) },
                 )
+                knownExpiredSubsites.remove(CREDIT_SITE_HOST)
                 if (allowAuthorization && usedAuthorization) {
                     val nowElapsed = SystemClock.elapsedRealtime()
                     lastSiteAuthorizationAtElapsed = nowElapsed
                     lastAnyAutoSiteAuthAtElapsed = nowElapsed
+                    recordAutoSiteAuthorizationSuccess(CREDIT_SITE_HOST)
                 }
                 ldcLastAttempt = SystemClock.elapsedRealtime() to Result.success(info)
                 ldcLastAttemptAllowedAuthorization = allowAuthorization
+                ldcLastAttemptAllowAutoOAuth = allowAutoOAuth
                 ldcLastAttemptUsedAuthorization = usedAuthorization
                 info
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 checkSession()
+                if (needsSiteAuthorization(error)) knownExpiredSubsites.add(CREDIT_SITE_HOST)
                 ldcLastAttempt = SystemClock.elapsedRealtime() to Result.failure(error)
                 ldcLastAttemptAllowedAuthorization = allowAuthorization
+                ldcLastAttemptAllowAutoOAuth = allowAutoOAuth
                 ldcLastAttemptUsedAuthorization = usedAuthorization
                 throw error
             }
@@ -1360,187 +1529,249 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var idleWarmupJob: Job? = null
 
+    private fun subsiteNeedsSync(username: String, host: String): Boolean {
+        val now = System.currentTimeMillis()
+        return when (host) {
+            CONNECT_SITE_HOST -> {
+                val cached = repository.getCachedTrustReport(username)
+                val stale = cached == null ||
+                    isSubsiteCacheStale(cached.second, Config.TRUST_REPORT_CACHE_TTL_MS, crossDaySensitive = true) ||
+                    _trustReport.value.needsAuthorization
+                stale && now >= connectSilentBackoffUntil
+            }
+            CREDIT_SITE_HOST -> {
+                val cached = repository.getCachedLdcUserInfo(username)
+                val stale = cached == null ||
+                    isSubsiteCacheStale(cached.second, Config.LDC_USER_INFO_CACHE_TTL_MS, crossDaySensitive = true) ||
+                    _ldcState.value.isExpired
+                stale && now >= ldcBackoffUntil
+            }
+            CDK_SITE_HOST -> {
+                val cached = repository.getCachedCdkScore(username)
+                val stale = cached == null ||
+                    isSubsiteCacheStale(cached.second, Config.CDK_SCORE_CACHE_TTL_MS, crossDaySensitive = false) ||
+                    _cdkScore.value.needsAuthorization
+                stale && now >= cdkScoreBackoffUntil
+            }
+            else -> false
+        }
+    }
+
     /**
-     * 低峰期全局唯一子站串行读取调度器（connect → credit → cdk 严格串行，绝不并发）：
-     * - 只读取已持有子站会话的站点；未持有或已知失效的站点只标记需授权，不发 401/302 探测，也不在后台 SSO/OAuth
-     *   （对齐 fluxdo：授权只由用户点击触发，避免授权后主站数秒内被 CF 挑战）；
-     * - 每次读取前等待 *.linux.do 区域进入低峰（无冷却/挑战/滚动 + 前台静默 ≥ 6s + 近10s ≤ 1次），遇 429 立即中止本轮。
+     * 低峰期全局唯一子站串行同步与自动续期调度器（connect → credit → cdk 严格串行，绝不并发）：
+     * - 仅在缓存过期（>= 6h）或跨过自然日 0 点，且主站无近期挑战/冷却时进入；
+     * - 已有有效会话时走低峰轻量读取（近 10s 0 业务 API、间隔 25s）；需续期时严守近 30s 0 其他业务请求后才启动，
+     *   任意两次自动续期强制间隔 90s，单站每 6 小时至多自动续期 1 次。
      */
-    private fun scheduleIdleConnectWarmup() {
+    private fun scheduleIdleConnectWarmup(initialDelayFloorMs: Long = 15_000L) {
         if (idleWarmupJob?.isActive == true) return
         val username = _state.value.username ?: return
+        val hasAnySync = listOf(CONNECT_SITE_HOST, CREDIT_SITE_HOST, CDK_SITE_HOST).any { subsiteNeedsSync(username, it) }
+        if (!hasAnySync) return
         val checkSession = connectSessionCheck(username)
         idleWarmupJob = viewModelScope.launch {
-            delay(maxOf(10_000L, AUTO_SITE_AUTH_START_DELAY_MS - sinceSessionStartMs()))
+            delay(maxOf(initialDelayFloorMs, AUTO_SITE_AUTH_START_DELAY_MS - sinceSessionStartMs()))
 
-            suspend fun awaitLowPeakForSubsiteRead(): Boolean {
+            suspend fun awaitLowPeakForSubsite(host: String, needsOAuth: Boolean): Boolean {
                 while (isActive) {
                     checkSession()
                     scrollBusySignal.awaitIdle()
                     checkSession()
-                    val lowPeakReadReady = store.isAppInForeground() &&
-                        !store.sessionChanging &&
-                        !store.isClearanceRecoveryInProgress() &&
-                        !TopicRepository.isSilentRevalidating() &&
-                        !TopicRepository.isSubsiteAuthInProgress() &&
-                        ApiQuotaPool.inAppBrowserPauseRemainingMs() == 0L &&
-                        !scrollBusySignal.isBusy &&
-                        ApiQuotaPool.sinceLastForegroundActivityMs() >= 6_000L &&
-                        org.linuxdo.android.net.ZoneRequestLedger.recentCount(10_000L) <= 1 &&
-                        !repository.isRateLimitCoolingDown() &&
-                        !TopicRepository.hasUnresolvedMainSiteChallengeWithin(AUTO_SITE_AUTH_AFTER_CHALLENGE_MS) &&
-                        TopicRepository.backgroundChallengeQuietRemainingMs() == 0L &&
-                        awaitDeferredMainSiteRecovery(username, checkSession)
-                    if (lowPeakReadReady) return true
-                    delay(maxOf(5_000L, TopicRepository.mainSiteGateWaitMs(), if (store.isAppInForeground()) 0L else 30_000L))
+                    if (needsOAuth) {
+                        val block = autoSiteAuthorizationBlock(host, afterFailedProbe = false)
+                        if (block == null) return true
+                        if (block.second) return false
+                        delay(if (store.isAppInForeground()) 5_000L else 30_000L)
+                    } else {
+                        val lowPeakReadReady = store.isAppInForeground() &&
+                            !store.sessionChanging &&
+                            !store.isClearanceRecoveryInProgress() &&
+                            !TopicRepository.isSilentRevalidating() &&
+                            !TopicRepository.isSubsiteAuthInProgress() &&
+                            ApiQuotaPool.inAppBrowserPauseRemainingMs() == 0L &&
+                            !scrollBusySignal.isBusy &&
+                            ApiQuotaPool.sinceLastForegroundActivityMs() >= AUTO_SITE_READ_LOW_PEAK_FG_IDLE_MS &&
+                            org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(10_000L) == 0 &&
+                            org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(30_000L) <= 2 &&
+                            !repository.isRateLimitCoolingDown() &&
+                            !TopicRepository.hasUnresolvedMainSiteChallengeWithin(AUTO_SITE_AUTH_AFTER_CHALLENGE_MS) &&
+                            TopicRepository.backgroundChallengeQuietRemainingMs() == 0L &&
+                            awaitDeferredMainSiteRecovery(username, checkSession)
+                        if (lowPeakReadReady) return true
+                        delay(maxOf(5_000L, TopicRepository.mainSiteGateWaitMs(), if (store.isAppInForeground()) 0L else 30_000L))
+                    }
                 }
                 return false
             }
 
-            fun needsSync(host: String): Boolean {
-                val now = System.currentTimeMillis()
-                return when (host) {
-                    CONNECT_SITE_HOST -> {
-                        val cached = repository.getCachedTrustReport(username)
-                        val stale = cached == null || now - cached.second >= Config.TRUST_REPORT_CACHE_TTL_MS || _trustReport.value.needsAuthorization
-                        stale && now >= connectSilentBackoffUntil
-                    }
-                    CREDIT_SITE_HOST -> {
-                        val cached = repository.getCachedLdcUserInfo(username)
-                        val stale = cached == null || now - cached.second >= Config.LDC_USER_INFO_CACHE_TTL_MS || _ldcState.value.isExpired
-                        stale && now >= ldcBackoffUntil
-                    }
-                    CDK_SITE_HOST -> {
-                        val cached = repository.getCachedCdkScore(username)
-                        val stale = cached == null || now - cached.second >= Config.CDK_SCORE_CACHE_TTL_MS || _cdkScore.value.needsAuthorization
-                        stale && now >= cdkScoreBackoffUntil
-                    }
-                    else -> false
+            fun markHostRequiresManualAuth(host: String) {
+                when (host) {
+                    CONNECT_SITE_HOST -> _trustReport.update { it.copy(error = "升级进度需要授权，请点击授权后继续", needsAuthorization = true) }
+                    CREDIT_SITE_HOST -> _ldcState.update { it.copy(error = "积分需要授权，请点击授权后继续", isExpired = true) }
+                    CDK_SITE_HOST -> _cdkScore.update { it.copy(needsAuthorization = true) }
                 }
             }
 
-            fun knownNeedsAuthorization(host: String): Boolean = when (host) {
-                CONNECT_SITE_HOST -> _trustReport.value.needsAuthorization
-                CREDIT_SITE_HOST -> _ldcState.value.isExpired
-                CDK_SITE_HOST -> _cdkScore.value.needsAuthorization
-                else -> false
-            }
-
-            for (host in listOf(CONNECT_SITE_HOST, CREDIT_SITE_HOST, CDK_SITE_HOST)) {
-                checkSession()
-                if (!needsSync(host)) continue
-                if (!SessionStore.hasSubsiteAuthCookie(host) || knownNeedsAuthorization(host)) {
-                    when (host) {
-                        CONNECT_SITE_HOST -> _trustReport.update { it.copy(error = "升级进度需要授权，请点击授权后继续", needsAuthorization = true) }
-                        CREDIT_SITE_HOST -> _ldcState.update { it.copy(error = "积分需要授权，请点击授权后继续", isExpired = true) }
-                        CDK_SITE_HOST -> _cdkScore.update { it.copy(needsAuthorization = true) }
-                    }
-                    continue
-                }
-                if (!awaitLowPeakForSubsiteRead()) continue
-                if (repository.isRateLimitCoolingDown() ||
-                    TopicRepository.hasUnresolvedMainSiteChallengeWithin(AUTO_SITE_AUTH_AFTER_CHALLENGE_MS)
-                ) {
-                    diagnostics.log("检测到主站限流或未恢复挑战，中止本轮低峰子站串行同步")
-                    return@launch
-                }
-
-                var rateLimited = false
-
-                subsiteOperationMutex.withLock {
+            for (round in 0 until 2) {
+                var hasDeferredWork = false
+                for (host in listOf(CONNECT_SITE_HOST, CREDIT_SITE_HOST, CDK_SITE_HOST)) {
                     checkSession()
-                    when (host) {
-                        CONNECT_SITE_HOST -> {
-                            try {
-                                val fresh = readTrustReport(checkSession, manual = false)
-                                    ?: throw IllegalStateException("无法解析升级进度数据")
-                                checkSession()
-                                val updateTime = System.currentTimeMillis()
-                                repository.saveCachedTrustReport(username, fresh)
-                                connectSilentBackoffUntil = 0L
-                                _trustReport.update { it.copy(report = fresh, cachedAt = updateTime, error = null, needsAuthorization = false) }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: org.linuxdo.android.net.RateLimitException) {
-                                checkSession()
-                                rateLimited = true
-                                connectSilentBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
-                                diagnostics.log("Connect 低峰同步遇限流，中止本轮剩余子站")
-                            } catch (e: Exception) {
-                                checkSession()
-                                connectSilentBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
-                                if (needsSiteAuthorization(e)) {
-                                    _trustReport.update { it.copy(error = "升级进度需要授权，请点击授权后继续", needsAuthorization = true) }
+                    val shouldPrewarmConnectForChildren = host == CONNECT_SITE_HOST &&
+                        !hasValidSubsiteSession(CONNECT_SITE_HOST) &&
+                        System.currentTimeMillis() >= connectSilentBackoffUntil &&
+                        autoSiteAuthorizationBlock(CONNECT_SITE_HOST)?.second != true &&
+                        ((subsiteNeedsSync(username, CREDIT_SITE_HOST) && !hasValidSubsiteSession(CREDIT_SITE_HOST)) ||
+                            (subsiteNeedsSync(username, CDK_SITE_HOST) && !hasValidSubsiteSession(CDK_SITE_HOST)))
+                    if (!subsiteNeedsSync(username, host) && !shouldPrewarmConnectForChildren) continue
+                    val hasSession = hasValidSubsiteSession(host)
+                    if (!hasSession && autoSiteAuthorizationBlock(host)?.second == true) {
+                        markHostRequiresManualAuth(host)
+                        continue
+                    }
+                    if (!awaitLowPeakForSubsite(host, needsOAuth = !hasSession)) {
+                        if (autoSiteAuthorizationBlock(host)?.second == true) markHostRequiresManualAuth(host)
+                        continue
+                    }
+                    if (repository.isRateLimitCoolingDown() ||
+                        TopicRepository.hasUnresolvedMainSiteChallengeWithin(AUTO_SITE_AUTH_AFTER_CHALLENGE_MS)
+                    ) {
+                        diagnostics.log("检测到主站限流或未恢复挑战，中止本轮低峰子站串行同步")
+                        return@launch
+                    }
+
+                    val authBefore = lastAnyAutoSiteAuthAtElapsed
+                    var rateLimited = false
+                    var deferred = false
+
+                    subsiteOperationMutex.withLock {
+                        checkSession()
+                        when (host) {
+                            CONNECT_SITE_HOST -> {
+                                try {
+                                    val fresh = fetchTrustReportWithAutoAuthorization(checkSession, manual = false, allowAutoOAuth = true)
+                                        ?: throw IllegalStateException("无法解析升级进度数据")
+                                    checkSession()
+                                    val updateTime = System.currentTimeMillis()
+                                    repository.saveCachedTrustReport(username, fresh)
+                                    connectSilentBackoffUntil = 0L
+                                    _trustReport.update { it.copy(report = fresh, cachedAt = updateTime, error = null, needsAuthorization = false) }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: org.linuxdo.android.net.RateLimitException) {
+                                    checkSession()
+                                    rateLimited = true
+                                    connectSilentBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
+                                    diagnostics.log("Connect 低峰同步遇限流，中止本轮剩余子站")
+                                } catch (e: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
+                                    deferred = true
+                                    hasDeferredWork = true
+                                    connectSilentBackoffUntil = 0L
+                                } catch (e: Exception) {
+                                    checkSession()
+                                    connectSilentBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
+                                    if (needsSiteAuthorization(e)) {
+                                        knownExpiredSubsites.add(CONNECT_SITE_HOST)
+                                        markHostRequiresManualAuth(CONNECT_SITE_HOST)
+                                    }
+                                    diagnostics.log("Connect 低峰同步暂缓: ${e.message}")
                                 }
-                                diagnostics.log("Connect 低峰同步暂缓: ${e.message}")
                             }
-                        }
-                        CREDIT_SITE_HOST -> {
-                            try {
-                                val fresh = fetchAuthorizedLdc(username, checkSession, allowAuthorization = false)
-                                checkSession()
-                                val updateTime = System.currentTimeMillis()
-                                ldcBackoffUntil = 0L
-                                repository.saveCachedLdcUserInfo(username, fresh)
-                                _ldcState.update { it.copy(userInfo = fresh, cachedAt = updateTime, error = null, isExpired = false) }
-                                if (fresh.isGamificationScoreStale) {
-                                    scheduleLdcGamificationRefreshAfterSiteRead(username, checkSession)
-                                }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: org.linuxdo.android.net.RateLimitException) {
-                                checkSession()
-                                rateLimited = true
-                                val pause = siteFailureDelayMs(e)
-                                ldcBackoffUntil = System.currentTimeMillis() + pause
-                                _ldcState.update { it.copy(error = "积分预热暂缓: ${e.message}") }
-                                diagnostics.log("LDC 低峰同步遇限流，中止本轮后续子站")
-                            } catch (e: Exception) {
-                                checkSession()
-                                ldcBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
-                                val isExpired = needsSiteAuthorization(e)
-                                _ldcState.update {
-                                    it.copy(
-                                        error = if (isExpired) "积分需要授权，请点击授权后继续" else "积分预热暂缓: ${e.message}",
-                                        isExpired = it.isExpired || isExpired,
+                            CREDIT_SITE_HOST -> {
+                                try {
+                                    val fresh = fetchAuthorizedLdc(
+                                        username, checkSession, allowAuthorization = false, allowAutoOAuth = true,
                                     )
+                                    checkSession()
+                                    val updateTime = System.currentTimeMillis()
+                                    ldcBackoffUntil = 0L
+                                    repository.saveCachedLdcUserInfo(username, fresh)
+                                    _ldcState.update { it.copy(userInfo = fresh, cachedAt = updateTime, error = null, isExpired = false) }
+                                    if (fresh.isGamificationScoreStale || fresh.todayIncome == null) {
+                                        scheduleLdcGamificationRefreshAfterSiteRead(username, checkSession)
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: org.linuxdo.android.net.RateLimitException) {
+                                    checkSession()
+                                    rateLimited = true
+                                    val pause = siteFailureDelayMs(e)
+                                    ldcBackoffUntil = System.currentTimeMillis() + pause
+                                    _ldcState.update { it.copy(error = "积分预热暂缓: ${e.message}") }
+                                    diagnostics.log("LDC 低峰同步遇限流，中止本轮后续子站")
+                                } catch (e: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
+                                    deferred = true
+                                    hasDeferredWork = true
+                                    ldcBackoffUntil = 0L
+                                } catch (e: Exception) {
+                                    checkSession()
+                                    ldcBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
+                                    val isExpired = needsSiteAuthorization(e)
+                                    if (isExpired) knownExpiredSubsites.add(CREDIT_SITE_HOST)
+                                    _ldcState.update {
+                                        it.copy(
+                                            error = if (isExpired) "积分需要授权，请点击授权后继续" else "积分预热暂缓: ${e.message}",
+                                            isExpired = it.isExpired || isExpired,
+                                        )
+                                    }
+                                    diagnostics.log("LDC 低峰同步暂缓: ${e.message}")
                                 }
-                                diagnostics.log("LDC 低峰同步暂缓: ${e.message}")
                             }
-                        }
-                        CDK_SITE_HOST -> {
-                            try {
-                                val score = readSiteWithAuthorization(
-                                    checkSession,
-                                    { repository.fetchCdkScore() },
-                                    { repository.authorizeCdk() },
-                                    hasSessionCookie = { SessionStore.hasSubsiteAuthCookie(CDK_SITE_HOST) },
-                                )
-                                checkSession()
-                                cdkScoreBackoffUntil = 0L
-                                repository.saveCachedCdkScore(username, score)
-                                _cdkScore.value = CdkScoreUiState(username, score, System.currentTimeMillis())
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: org.linuxdo.android.net.RateLimitException) {
-                                checkSession()
-                                rateLimited = true
-                                cdkScoreBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
-                                diagnostics.log("CDK 低峰同步遇限流，中止本轮")
-                            } catch (e: Exception) {
-                                checkSession()
-                                cdkScoreBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
-                                if (needsSiteAuthorization(e)) {
-                                    _cdkScore.update { it.copy(needsAuthorization = true) }
+                            CDK_SITE_HOST -> {
+                                var cdkAuthorized = false
+                                try {
+                                    val score = readSiteWithAuthorization(
+                                        checkSession,
+                                        { repository.fetchCdkScore() },
+                                        { cdkAuthorized = true; repository.authorizeCdk() },
+                                        allowAuthorization = false,
+                                        autoHost = CDK_SITE_HOST,
+                                        hasSessionCookie = { hasValidSubsiteSession(CDK_SITE_HOST) },
+                                    )
+                                    checkSession()
+                                    knownExpiredSubsites.remove(CDK_SITE_HOST)
+                                    if (cdkAuthorized) {
+                                        val nowElapsed = SystemClock.elapsedRealtime()
+                                        lastSiteAuthorizationAtElapsed = nowElapsed
+                                        lastAnyAutoSiteAuthAtElapsed = nowElapsed
+                                        recordAutoSiteAuthorizationSuccess(CDK_SITE_HOST)
+                                    }
+                                    cdkScoreBackoffUntil = 0L
+                                    repository.saveCachedCdkScore(username, score)
+                                    _cdkScore.value = CdkScoreUiState(username, score, System.currentTimeMillis())
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: org.linuxdo.android.net.RateLimitException) {
+                                    checkSession()
+                                    rateLimited = true
+                                    cdkScoreBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
+                                    diagnostics.log("CDK 低峰同步遇限流，中止本轮")
+                                } catch (e: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
+                                    deferred = true
+                                    hasDeferredWork = true
+                                    cdkScoreBackoffUntil = 0L
+                                } catch (e: Exception) {
+                                    checkSession()
+                                    cdkScoreBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
+                                    if (needsSiteAuthorization(e)) {
+                                        knownExpiredSubsites.add(CDK_SITE_HOST)
+                                        _cdkScore.update { it.copy(needsAuthorization = true) }
+                                    }
+                                    diagnostics.log("CDK 低峰同步暂缓: ${e.message}")
                                 }
-                                diagnostics.log("CDK 低峰同步暂缓: ${e.message}")
                             }
                         }
                     }
-                }
 
-                if (rateLimited) return@launch
-                delay(AUTO_SITE_READ_SPACING_MS)
+                    if (rateLimited) return@launch
+                    val didAuth = lastAnyAutoSiteAuthAtElapsed != authBefore
+                    when {
+                        didAuth -> delay(AUTO_SITE_AUTH_SPACING_MS)
+                        deferred -> delay(AUTO_SITE_AUTH_DEFER_POLL_MS)
+                        else -> delay(AUTO_SITE_READ_SPACING_MS)
+                    }
+                }
+                if (!hasDeferredWork) break
+                if (round == 0) delay(AUTO_SITE_AUTH_DEFER_POLL_MS)
             }
         }
     }
@@ -2043,6 +2274,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 错开 onResume 立即触发的 refreshUnread 及其 3 秒前台让行窗口。
             restartAutoProbeLoop(initialDelayMs = 3_600L)
         }
+        if (bgAt > 0L && idleMs >= 60_000L && _state.value.screen == Screen.List && !store.sessionChanging) {
+            scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+        }
+    }
+
+    fun onProfileTabVisible() {
+        loadCdkScore()
+        scheduleIdleConnectWarmup(initialDelayFloorMs = 15_000L)
     }
 
     private fun wakeAutoProbeForPendingBus() {
@@ -5118,11 +5357,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // 未持有 connect 子站会话（或已知失效）：不发 302 探测、不在后台 SSO；缓存仍有效时照常展示，无缓存或已过期才提示点击授权。
-        if (!refresh && (!SessionStore.hasSubsiteAuthCookie(CONNECT_SITE_HOST) || current.needsAuthorization)) {
-            val cacheFresh = cached != null && now - cached.second < Config.TRUST_REPORT_CACHE_TTL_MS
-            if (!cacheFresh && !current.loading) {
-                _trustReport.update { it.copy(error = "升级进度需要授权，请点击授权后继续", needsAuthorization = true) }
+        val cacheFresh = cached != null &&
+            !isSubsiteCacheStale(cached.second, Config.TRUST_REPORT_CACHE_TTL_MS, crossDaySensitive = true)
+
+        // 未持有有效 connect 会话（或已知失效）：不发 302 探测、不在切页内联跑 SSO；过期且尚有 6h 自动额度时交由低峰串行调度器。
+        if (!refresh && (!hasValidSubsiteSession(CONNECT_SITE_HOST) || current.needsAuthorization)) {
+            if (!cacheFresh) {
+                val quotaExhausted = autoSiteAuthorizationBlock(CONNECT_SITE_HOST)?.second == true
+                if (!quotaExhausted) {
+                    scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                }
+                if (!current.loading) {
+                    when {
+                        quotaExhausted -> _trustReport.update {
+                            it.copy(error = "升级进度需要授权，请点击授权后继续", needsAuthorization = true)
+                        }
+                        cached == null -> _trustReport.update {
+                            it.copy(error = "等待网络低峰自动授权（也可点击右上角刷新）", needsAuthorization = true)
+                        }
+                    }
+                }
             }
             return
         }
@@ -5134,13 +5388,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 scheduleDeferredSiteAuthorization(CONNECT_SITE_HOST)
                 return
             }
-            if (cached != null) {
-                val age = now - cached.second
-                // 若仍在 6 小时缓存有效期内，完全不发网络请求
-                if (age < Config.TRUST_REPORT_CACHE_TTL_MS && !current.needsAuthorization) return
-                // 若处于风控熔断退避期，静默跳过
-                if (now < connectSilentBackoffUntil) return
-            }
+            // 若未满 6 小时且未跨过自然日，完全不发网络请求
+            if (cacheFresh && !current.needsAuthorization) return
         } else {
             // 3. 手动刷新：严格检查 30 分钟内刷新频率（最多 5 次）
             if (current.loading) return
@@ -5153,7 +5402,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             subsiteOperationMutex.withLock {
                 checkSession()
                 try {
-                    val report = readTrustReport(checkSession, manual = refresh)
+                    val report = fetchTrustReportWithAutoAuthorization(checkSession, manual = refresh, allowAutoOAuth = false)
                         ?: throw IllegalStateException("无法解析升级进度数据")
                     checkSession()
                     val updateTime = System.currentTimeMillis()
@@ -5162,17 +5411,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _trustReport.update { it.copy(loading = false, report = report, error = null, cachedAt = updateTime, needsAuthorization = false) }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
+                    checkSession()
+                    connectSilentBackoffUntil = 0L
+                    scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                    _trustReport.update {
+                        it.copy(
+                            loading = false,
+                            error = if (cached == null) "等待网络低峰自动授权（也可点击右上角刷新）" else null,
+                            needsAuthorization = cached == null,
+                        )
+                    }
                 } catch (e: Exception) {
                     checkSession()
-                    connectSilentBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
-                    val needsAuthorization = needsSiteAuthorization(e)
-                    if (!needsAuthorization) scheduleDeferredSiteAuthorization(CONNECT_SITE_HOST)
-                    _trustReport.update { it.copy(
-                        loading = false,
-                        error = if (needsAuthorization) "升级进度需要授权，请点击授权后继续"
-                            else if (!isSilent) e.message ?: "加载升级进度失败" else null,
-                        needsAuthorization = needsAuthorization,
-                    ) }
+                    val isExpired = needsSiteAuthorization(e)
+                    if (isExpired) knownExpiredSubsites.add(CONNECT_SITE_HOST)
+                    val deferToLowPeak = !refresh && isExpired && autoSiteAuthorizationBlock(CONNECT_SITE_HOST)?.second != true
+                    if (deferToLowPeak) {
+                        connectSilentBackoffUntil = 0L
+                        scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                        _trustReport.update {
+                            it.copy(
+                                loading = false,
+                                error = if (cached == null) "等待网络低峰自动授权（也可点击右上角刷新）" else null,
+                                needsAuthorization = cached == null,
+                            )
+                        }
+                    } else {
+                        connectSilentBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
+                        if (!isExpired) scheduleDeferredSiteAuthorization(CONNECT_SITE_HOST)
+                        _trustReport.update {
+                            it.copy(
+                                loading = false,
+                                error = if (isExpired) "升级进度需要授权，请点击授权后继续"
+                                else if (!isSilent) e.message ?: "加载升级进度失败" else null,
+                                needsAuthorization = isExpired,
+                            )
+                        }
+                    }
                 } finally {
                     if (runCatching { checkSession() }.isSuccess) {
                         _trustReport.update { it.copy(loading = false) }
@@ -5203,12 +5479,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _cdkScore.value = current
             }
         }
-        if (!allowAuthorization && current.score != null && !current.needsAuthorization &&
-            now - current.cachedAt < Config.CDK_SCORE_CACHE_TTL_MS) return
-        // 缓存已过期但没有可用 CDK 会话：不发 401 探测，胶囊显示刷新图标等用户点击（有分数时照常展示旧值）。
-        if (!allowAuthorization && (!SessionStore.hasSubsiteAuthCookie(CDK_SITE_HOST) || current.needsAuthorization)) {
+        val cacheFresh = current.score != null &&
+            !isSubsiteCacheStale(current.cachedAt, Config.CDK_SCORE_CACHE_TTL_MS, crossDaySensitive = false)
+        if (!allowAuthorization && !current.needsAuthorization && cacheFresh) return
+        // 缓存已过期且无可用 CDK 会话：不发 401 探测，保持胶囊可点，尚有 6h 自动额度时同步排入低峰自动续期。
+        if (!allowAuthorization && (!hasValidSubsiteSession(CDK_SITE_HOST) || current.needsAuthorization)) {
             if (!current.needsAuthorization) {
                 _cdkScore.value = current.copy(loading = false, needsAuthorization = true)
+            }
+            if (autoSiteAuthorizationBlock(CDK_SITE_HOST)?.second != true) {
+                scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
             }
             return
         }
@@ -5228,27 +5508,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         { repository.fetchCdkScore(present = allowAuthorization) },
                         { authorized = true; repository.authorizeCdk() },
                         allowAuthorization,
-                        hasSessionCookie = { SessionStore.hasSubsiteAuthCookie(CDK_SITE_HOST) },
+                        hasSessionCookie = { hasValidSubsiteSession(CDK_SITE_HOST) },
                     )
                     checkSession()
+                    knownExpiredSubsites.remove(CDK_SITE_HOST)
                     if (allowAuthorization && authorized) {
                         val nowElapsed = SystemClock.elapsedRealtime()
                         lastSiteAuthorizationAtElapsed = nowElapsed
                         lastAnyAutoSiteAuthAtElapsed = nowElapsed
+                        recordAutoSiteAuthorizationSuccess(CDK_SITE_HOST)
                     }
                     cdkScoreBackoffUntil = 0L
                     repository.saveCachedCdkScore(username, score)
                     _cdkScore.value = CdkScoreUiState(username, score, System.currentTimeMillis())
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
+                    checkSession()
+                    cdkScoreBackoffUntil = 0L
+                    _cdkScore.update { it.copy(needsAuthorization = true) }
+                    scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
                 } catch (e: Exception) {
                     checkSession()
-                    val pause = siteFailureDelayMs(e)
-                    cdkScoreBackoffUntil = System.currentTimeMillis() + pause
-                    // 授权中途失败（限流等）时仍没有 CDK 会话，保持可点击，否则有旧分数的胶囊会锁死。
-                    val needsAuthorization = needsSiteAuthorization(e) || !SessionStore.hasSubsiteAuthCookie(CDK_SITE_HOST)
+                    val isExpired = needsSiteAuthorization(e)
+                    if (isExpired) knownExpiredSubsites.add(CDK_SITE_HOST)
+                    val deferToLowPeak = !allowAuthorization && isExpired &&
+                        autoSiteAuthorizationBlock(CDK_SITE_HOST)?.second != true
+                    val pause = if (deferToLowPeak) 0L else siteFailureDelayMs(e)
+                    cdkScoreBackoffUntil = if (deferToLowPeak) 0L else System.currentTimeMillis() + pause
+                    val needsAuthorization = isExpired || !hasValidSubsiteSession(CDK_SITE_HOST)
                     _cdkScore.update { it.copy(needsAuthorization = needsAuthorization) }
-                    if (!needsAuthorization) scheduleDeferredSiteAuthorization(CDK_SITE_HOST)
+                    if (!needsAuthorization || deferToLowPeak) {
+                        scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                    }
                     diagnostics.log("获取 CDK 社区分暂缓(${(pause + 999L) / 1_000L}s): ${e.message}")
                 } finally {
                     if (runCatching { checkSession() }.isSuccess) _cdkScore.update { it.copy(loading = false) }
@@ -5297,14 +5589,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             checkSession,
                             { repository.fetchLdcTodayIncome(username, throwOnUnauthorized = true) },
                             { repository.authorizeLdc() },
-                            hasSessionCookie = { SessionStore.hasSubsiteAuthCookie(CREDIT_SITE_HOST) },
+                            hasSessionCookie = { hasValidSubsiteSession(CREDIT_SITE_HOST) },
                         )
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (error: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
+                        checkSession()
+                        if (autoSiteAuthorizationBlock(CREDIT_SITE_HOST)?.second != true) {
+                            scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                        }
+                        repository.getCachedLdcTodayIncome(username)
                     } catch (error: Exception) {
                         checkSession()
                         if (needsSiteAuthorization(error)) {
-                            _ldcState.update { it.copy(error = "今日入账暂未更新，可授权后刷新；已有积分继续显示") }
+                            knownExpiredSubsites.add(CREDIT_SITE_HOST)
+                            if (autoSiteAuthorizationBlock(CREDIT_SITE_HOST)?.second != true) {
+                                scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                            } else {
+                                _ldcState.update { it.copy(error = "今日入账暂未更新，可授权后刷新；已有积分继续显示") }
+                            }
                         }
                         repository.getCachedLdcTodayIncome(username)
                     }
@@ -5401,11 +5704,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // 未持有 credit 子站会话（或已知失效）：不发 401 探测、不在后台 OAuth；缓存仍有效时照常展示，无缓存或已过期才提示点击授权。
-        if (!refresh && (!SessionStore.hasSubsiteAuthCookie(CREDIT_SITE_HOST) || current.isExpired)) {
-            val cacheFresh = cached != null && now - cached.second < Config.LDC_USER_INFO_CACHE_TTL_MS
-            if (!cacheFresh && !current.loading) {
-                _ldcState.update { it.copy(error = "积分需要授权，请点击授权后继续", isExpired = true) }
+        val cacheFresh = cached != null &&
+            !isSubsiteCacheStale(cached.second, Config.LDC_USER_INFO_CACHE_TTL_MS, crossDaySensitive = true)
+
+        // 未持有有效 credit 会话（或已知失效）：不发 401 探测、不在切页内联跑 OAuth；过期且尚有 6h 自动额度时交由低峰串行调度器。
+        if (!refresh && (!hasValidSubsiteSession(CREDIT_SITE_HOST) || current.isExpired)) {
+            if (!cacheFresh) {
+                val quotaExhausted = autoSiteAuthorizationBlock(CREDIT_SITE_HOST)?.second == true
+                if (!quotaExhausted) {
+                    scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                }
+                if (!current.loading) {
+                    when {
+                        quotaExhausted -> _ldcState.update {
+                            it.copy(error = "积分需要授权，请点击授权后继续", isExpired = true)
+                        }
+                        cached == null -> _ldcState.update {
+                            it.copy(error = "等待网络低峰自动授权（也可点击右上角刷新）", isExpired = true)
+                        }
+                    }
+                }
             }
             return
         }
@@ -5418,10 +5736,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
             if (cached != null) {
-                val age = now - cached.second
-                // 若仍在 6 小时缓存有效期内，完全不发网络请求；仅在持有有效子站会话且未过期时顺便补缺主站活跃度
-                if (age < Config.LDC_USER_INFO_CACHE_TTL_MS && !current.isExpired) {
-                    if (SessionStore.hasSubsiteAuthCookie(CREDIT_SITE_HOST)) {
+                // 若仍在 6 小时缓存有效期内且未跨过自然日，完全不发完整拉取请求；仅在持有有效子站会话时顺便补缺今日收益与活跃度
+                if (cacheFresh && !current.isExpired) {
+                    if (hasValidSubsiteSession(CREDIT_SITE_HOST)) {
                         val missingIncome = cached.first.todayIncome == null || cached.first.todayIncomeDate != today
                         val staleScore = cached.first.isGamificationScoreStale
                         refreshLdcGamificationScoreIfNeeded(
@@ -5453,7 +5770,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     checkSession()
                 }
                 try {
-                    val info = fetchAuthorizedLdc(username, checkSession, includeRemoteGamification = refresh, allowAuthorization = refresh)
+                    val info = fetchAuthorizedLdc(
+                        username, checkSession, includeRemoteGamification = refresh,
+                        allowAuthorization = refresh, allowAutoOAuth = false,
+                    )
                     checkSession()
                     ldcBackoffUntil = 0L
                     val updateTime = System.currentTimeMillis()
@@ -5469,14 +5789,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
+                    checkSession()
+                    ldcBackoffUntil = 0L
+                    scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                    _ldcState.update {
+                        it.copy(
+                            loading = false,
+                            error = if (cached == null) "等待网络低峰自动授权（也可点击右上角刷新）" else null,
+                            isExpired = cached == null,
+                        )
+                    }
                 } catch (e: Exception) {
                     checkSession()
                     val isExpired = needsSiteAuthorization(e)
-                    ldcBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
-                    if (!isExpired) scheduleDeferredSiteAuthorization(CREDIT_SITE_HOST)
-                    val msg = if (isExpired) "积分需要授权，请点击授权后继续"
+                    if (isExpired) knownExpiredSubsites.add(CREDIT_SITE_HOST)
+                    val deferToLowPeak = !refresh && isExpired && autoSiteAuthorizationBlock(CREDIT_SITE_HOST)?.second != true
+                    if (deferToLowPeak) {
+                        ldcBackoffUntil = 0L
+                        scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+                        _ldcState.update {
+                            it.copy(
+                                loading = false,
+                                error = if (cached == null) "等待网络低峰自动授权（也可点击右上角刷新）" else null,
+                                isExpired = cached == null,
+                            )
+                        }
+                    } else {
+                        ldcBackoffUntil = System.currentTimeMillis() + siteFailureDelayMs(e)
+                        if (!isExpired) scheduleDeferredSiteAuthorization(CREDIT_SITE_HOST)
+                        val msg = if (isExpired) "积分需要授权，请点击授权后继续"
                         else if (!isSilent) e.message ?: "加载积分数据失败" else null
-                    _ldcState.update { it.copy(loading = false, error = msg, isExpired = isExpired) }
+                        _ldcState.update { it.copy(loading = false, error = msg, isExpired = isExpired) }
+                    }
                 } finally {
                     if (runCatching { checkSession() }.isSuccess) {
                         _ldcState.update { it.copy(loading = false) }
@@ -10913,7 +11258,9 @@ fun openTopicSearch(topicId: Long, title: String) {
         connectSilentBackoffUntil = 0L
         ldcBackoffUntil = 0L
         ldcLastAttempt = null
+        ldcLastAttemptAllowAutoOAuth = false
         ldcLastAttemptUsedAuthorization = false
+        knownExpiredSubsites.clear()
         lastLdcGamificationFetchAt = 0L
         lastSiteAuthorizationAtElapsed = 0L
         lastAnyAutoSiteAuthAtElapsed = 0L
@@ -12192,10 +12539,15 @@ fun openTopicSearch(topicId: Long, title: String) {
         private const val CREDIT_SITE_HOST = "credit.linux.do"
         private const val KEY_QR_LOGIN_CLIENT_ID = "qr_login_client_id"
         private const val CDK_SITE_HOST = "cdk.linux.do"
-        /** 未恢复挑战的短避让、进入首页后的子站读取延迟与读取间隔。 */
-        private const val AUTO_SITE_AUTH_AFTER_CHALLENGE_MS = 3 * 60_000L
-        private const val AUTO_SITE_AUTH_START_DELAY_MS = 45_000L
-        private const val AUTO_SITE_READ_SPACING_MS = 20_000L
+        /** 未恢复挑战的避让、进首页/回前台稳定期、低峰静默门槛与子站串行间隔。 */
+        private const val AUTO_SITE_AUTH_INTERVAL_MS = 6 * 60 * 60 * 1_000L
+        private const val AUTO_SITE_AUTH_AFTER_CHALLENGE_MS = 5 * 60_000L
+        private const val AUTO_SITE_AUTH_START_DELAY_MS = 60_000L
+        private const val AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS = 20_000L
+        private const val AUTO_SITE_AUTH_LOW_PEAK_FG_IDLE_MS = 15_000L
+        private const val AUTO_SITE_READ_LOW_PEAK_FG_IDLE_MS = 10_000L
+        private const val AUTO_SITE_READ_SPACING_MS = 25_000L
+        private const val AUTO_SITE_AUTH_SPACING_MS = 90_000L
         private const val AUTO_SITE_AUTH_DEFER_POLL_MS = 15_000L
         /** 子站读取完成后再读主站等级分的最短间隔。 */
         private const val LDC_GAMIFICATION_AFTER_SITE_DELAY_MS = 45_000L

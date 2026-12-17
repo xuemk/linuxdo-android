@@ -2488,7 +2488,7 @@ private fun ProfileRoute(
         cdkScore = cdkScoreState.score.takeIf {
             cdkScoreState.username.equals(state.username, ignoreCase = true)
         },
-        onLoadCdkScore = { viewModel.loadCdkScore() },
+        onLoadCdkScore = { viewModel.onProfileTabVisible() },
         cdkNeedsAuthorization = cdkScoreState.needsAuthorization &&
             cdkScoreState.username.equals(state.username, ignoreCase = true),
         cdkLoading = cdkScoreState.loading &&

@@ -194,19 +194,20 @@ private fun derivedTaggedClient(client: OkHttpClient, noRedirect: Boolean, bgSil
 
 /**
  * 用户操作（[allowAuthorization]）直接允许 OAuth；自动读取由 [autoAuthorization] 判定是否允许本次自动授权
- * （返回 false 表示不允许，可抛出 [SiteAuthorizationDeferredException] 表示稍后重试）。授权后最多补读一次。
+ * （接收 afterFailedProbe：true 表示刚发出一次 401/302 探测；返回 false 表示不允许，
+ * 可抛出 [SiteAuthorizationDeferredException] 表示稍后重试）。授权后最多补读一次。
  */
 internal suspend fun <T> readWithExplicitAuthorization(
     checkSession: () -> Unit,
     read: suspend () -> T,
     authorize: suspend () -> Boolean,
     allowAuthorization: Boolean = false,
-    autoAuthorization: (() -> Boolean)? = null,
+    autoAuthorization: ((afterFailedProbe: Boolean) -> Boolean)? = null,
     hasSessionCookie: (() -> Boolean)? = null,
 ): T {
     checkSession()
     if (hasSessionCookie != null && !hasSessionCookie()) {
-        if (!allowAuthorization && autoAuthorization?.invoke() != true) {
+        if (!allowAuthorization && autoAuthorization?.invoke(false) != true) {
             throw SiteAuthorizationRequiredException()
         }
         if (!authorize()) throw SiteAuthorizationRequiredException()
@@ -220,7 +221,7 @@ internal suspend fun <T> readWithExplicitAuthorization(
     } catch (error: Exception) {
         checkSession()
         if (error !is SiteAuthorizationRequiredException && !(error is HttpStatusException && error.status == 401)) throw error
-        if (!allowAuthorization && autoAuthorization?.invoke() != true) throw SiteAuthorizationRequiredException()
+        if (!allowAuthorization && autoAuthorization?.invoke(true) != true) throw SiteAuthorizationRequiredException()
         if (!authorize()) throw error
         checkSession()
         read()
