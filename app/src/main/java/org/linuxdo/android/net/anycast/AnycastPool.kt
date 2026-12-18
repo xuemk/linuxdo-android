@@ -84,6 +84,17 @@ class AnycastPool(
     @Volatile
     private var stickyWinner: String? = null
 
+    /** 当前活跃 DoH 节点解析并经回源校验的优选边缘 IPv4，优先于默认种子以便与 GeckoView 落点一致。 */
+    @Volatile
+    private var dohAlignedServerId: String? = null
+
+    @Volatile
+    private var dohAlignedIps: List<String> = emptyList()
+
+    /** CDN（cdn.ldstatic.com / cdn3.ldstatic.com）专用 DoH 对齐 IP，避免与主站节点不通用时污染图片。 */
+    @Volatile
+    private var dohCdnAlignedIps: List<String> = emptyList()
+
     /** 已确认非 linux.do Zone 的不良 IP，进程期内不再入选与合并。 */
     private val invalidZoneIps: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
 
@@ -109,23 +120,143 @@ class AnycastPool(
     /**
      * 按优先级排序的可用 IP 列表（对齐 cfluxdo 1.1.0 的单一赢家与出口 IP 粘性策略）。
      *
-     * 只要当前粘性赢家 [winner] 保持健康，所有请求均首选赢家节点（置于索引 0），
-     * 避免多线程/图片并发拉取时出口 POP 在不同 Anycast IP 之间高频漂移引发 CF 风控跳盾。
+     * 当 DoH 对齐优选层非空时，优先排列经回源验证的 DoH 优选 IP，再排列内置常青种子兜底，
+     * 使 OkHttp、Coil 图片与 GeckoView 尽量收敛到同一 CF 边缘 POP；否则退回纯常青池顺序。
      */
     fun ordered(): List<String> {
         val all = snapshot().map { it.ip }
-        val currentWinner = winner() ?: return all
-        return listOf(currentWinner) + (all - currentWinner)
+        val alignedSet = dohAlignedIps.toSet()
+        val prioritized = if (alignedSet.isNotEmpty()) {
+            val (aligned, fallback) = all.partition { it in alignedSet }
+            aligned + fallback
+        } else {
+            all
+        }
+        val currentWinner = winner() ?: return prioritized
+        return listOf(currentWinner) + prioritized.filterNot { it == currentWinner }
+    }
+
+    /** 针对具体域名给出有序候选 IP：静态 CDN 域优先走其 DoH 对齐列表，且同域复用当前主赢家。 */
+    fun orderedForHost(hostname: String): List<String> {
+        val host = hostname.trimEnd('.').lowercase()
+        val isCdn = host == "ldstatic.com" || host.endsWith(".ldstatic.com")
+        val mainOrdered = ordered()
+        if (!isCdn) return mainOrdered
+        val cdnAligned = dohCdnAlignedIps
+        if (cdnAligned.isEmpty()) return mainOrdered
+        val currentWinner = winner()
+        val prioritizedCdn = if (currentWinner != null && currentWinner in cdnAligned) {
+            listOf(currentWinner) + cdnAligned.filterNot { it == currentWinner }
+        } else {
+            cdnAligned
+        }
+        return (prioritizedCdn + mainOrdered).distinct()
+    }
+
+    /** 同步当前活跃 DoH 节点的已校验边缘 IP，使直连/代理/图片统一到一致边缘。 */
+    fun updateDohAlignedIps(serverId: String, mainIps: List<String>, cdnIps: List<String>) {
+        val cleanMain = mainIps.asSequence()
+            .map { it.trim() }
+            .filter { isUsablePublicIpv4(it) && it !in invalidZoneIps }
+            .distinct()
+            .toList()
+        val cleanCdn = cdnIps.asSequence()
+            .map { it.trim() }
+            .filter { isUsablePublicIpv4(it) && it !in invalidZoneIps }
+            .distinct()
+            .toList()
+        synchronized(lock) {
+            val additions = cleanMain.filter { it !in nodes }
+            if (additions.isNotEmpty()) {
+                nodes = nodes + additions.associateWith { AnycastNode(ip = it) }
+            }
+            val serverChanged = dohAlignedServerId != serverId
+            dohAlignedServerId = serverId
+            dohAlignedIps = cleanMain
+            dohCdnAlignedIps = cleanCdn
+            val current = stickyWinner
+            if (serverChanged || (current != null && cleanMain.isNotEmpty() && current !in cleanMain)) {
+                stickyWinner = null
+            }
+        }
+        winner()?.let { elected ->
+            runCatching { NativeTunnelCore.setProxyUpstreamIp(elected) }
+        }
+    }
+
+    /** 清空 DoH 边缘对齐层（例如关闭 DoH 或让渡系统代理时），恢复默认内置常青种子池。 */
+    fun clearDohAlignedIps() {
+        clearDohAlignedLocked(onlyIfServerDiffersFrom = null)
+    }
+
+    /** 仅当之前绑定的是另一 DoH 节点时立即清掉旧对齐 IP，防止切节点瞬间跨洲错位，同时保留同节点网络切换的平滑复用。 */
+    fun clearDohAlignedIpsIfServerDiffers(serverId: String): Boolean =
+        clearDohAlignedLocked(onlyIfServerDiffersFrom = serverId)
+
+    private fun clearDohAlignedLocked(onlyIfServerDiffersFrom: String?): Boolean {
+        val evergreenIps = (DEFAULT_SEEDS + FALLBACK_SEEDS).toSet()
+        val cleared = synchronized(lock) {
+            if (onlyIfServerDiffersFrom != null &&
+                (dohAlignedServerId == null || dohAlignedServerId == onlyIfServerDiffersFrom)
+            ) {
+                return false
+            }
+            val alignedSet = dohAlignedIps.toSet()
+            dohAlignedServerId = null
+            dohAlignedIps = emptyList()
+            dohCdnAlignedIps = emptyList()
+            nodes = nodes.filterKeys { it in evergreenIps || it !in alignedSet }
+            val current = stickyWinner
+            if (current != null && current !in evergreenIps) {
+                stickyWinner = null
+            }
+            true
+        }
+        if (cleared) {
+            winner()?.let { elected ->
+                runCatching { NativeTunnelCore.setProxyUpstreamIp(elected) }
+            }
+        }
+        return cleared
+    }
+
+    /** 查询指定候选集合中已测速且健康的最快 IP 与延迟（未测速或不可达返回 null）。 */
+    fun bestLatencyAmong(ips: Collection<String>): Pair<String, Long>? = synchronized(lock) {
+        ips.asSequence()
+            .distinct()
+            .mapNotNull { ip ->
+                val node = nodes[ip] ?: return@mapNotNull null
+                if (node.isHealthy && node.latencyMs >= 0L) ip to node.latencyMs else null
+            }
+            .minByOrNull { it.second }
+    }
+
+    fun isUsingDohAlignedWinner(): Boolean {
+        val aligned = dohAlignedIps
+        if (aligned.isEmpty()) return false
+        val current = winner() ?: return false
+        return current in aligned
+    }
+
+    fun currentWinnerLatencyMs(): Long? {
+        val current = winner() ?: return null
+        return nodes[current]?.latencyMs?.takeIf { it >= 0L }
     }
 
     /**
      * 获取当前粘性赢家节点（Sticky Winner）。
-     * 若已绑定的赢家仍然健康，保持不变；若未绑定或已失效，则重新从 [best] 选优绑定。
+     * 若已绑定的赢家仍然健康且未被更高优先级的 DoH 对齐集取代，保持不变；否则从 [best] 重选。
      */
     fun winner(): String? {
         val current = stickyWinner
+        val aligned = dohAlignedIps
         if (current != null && nodes[current]?.isHealthy == true) {
-            return current
+            if (aligned.isEmpty() || current in aligned) {
+                return current
+            }
+            // 若 DoH 对齐集合中已有健康节点，优先切过去保证与 GeckoView 一致
+            val hasHealthyAligned = aligned.any { ip -> ip !in invalidZoneIps && nodes[ip]?.isHealthy == true }
+            if (!hasHealthyAligned) return current
         }
         val elected = best()
         stickyWinner = elected
@@ -166,9 +297,15 @@ class AnycastPool(
         nodes.values.any { it.isHealthy }
     }
 
-    /** 当前最优节点；全池均已尝试且无一健康时返回 null，交由上层降级。 */
+    /** 当前最优节点；若启用了 DoH 对齐集则先从对齐节点择优，否则或全灭时退回内置常青池。 */
     fun best(): String? {
+        val alignedSet = dohAlignedIps.toSet()
         val sorted = snapshot()
+        if (alignedSet.isNotEmpty()) {
+            val alignedSorted = sorted.filter { it.ip in alignedSet }
+            alignedSorted.firstOrNull { it.isHealthy }?.let { return it.ip }
+            alignedSorted.firstOrNull { !it.hasBeenTried }?.let { return it.ip }
+        }
         // snapshot 已按 PRIORITY 排序，首个健康节点即最优
         sorted.firstOrNull { it.isHealthy }?.let { return it.ip }
         // 首轮探测尚未完成时，按种子优先级取第一个从未尝试过的节点兜底；
@@ -185,6 +322,47 @@ class AnycastPool(
     fun isExhausted(): Boolean {
         val all = nodes.values
         return all.isNotEmpty() && all.none { it.isHealthy } && all.all { it.hasBeenTried }
+    }
+
+    /** 仅对指定候选 IP 并发做 TLS 握手测速，常用于 DoH 优选对齐节点测延并重选最快赢家。 */
+    suspend fun refreshIps(targetIps: Collection<String>, reselectStickyWinner: Boolean = false): List<AnycastNode> {
+        val targets = targetIps.map { it.trim() }.filter { it.isNotBlank() && it !in invalidZoneIps }.distinct()
+        if (targets.isEmpty()) return snapshot()
+        synchronized(lock) {
+            val additions = targets.filter { it !in nodes }
+            if (additions.isNotEmpty()) {
+                nodes = nodes + additions.associateWith { AnycastNode(ip = it) }
+            }
+        }
+        val gate = Semaphore(PROBE_CONCURRENCY)
+        val boundNetwork = boundNetworkProvider?.invoke()
+        val bypassCallback = onBypassDenied
+        coroutineScope {
+            targets.map { ip ->
+                async(Dispatchers.IO) {
+                    val result = gate.withPermit {
+                        AnycastProbe.probe(ip, network = boundNetwork, onBypassDenied = bypassCallback)
+                    }
+                    synchronized(lock) {
+                        val current = nodes[result.ip] ?: return@synchronized
+                        val updatedNode = if (result.ok) {
+                            current.copy(latencyMs = result.elapsedMs, consecutiveFailures = 0)
+                        } else {
+                            current.copy(consecutiveFailures = current.consecutiveFailures + 1)
+                        }
+                        nodes = nodes + (result.ip to updatedNode)
+                    }
+                    result
+                }
+            }.awaitAll()
+        }
+        if (reselectStickyWinner) {
+            synchronized(lock) { stickyWinner = null }
+            winner()?.let { elected ->
+                runCatching { NativeTunnelCore.setProxyUpstreamIp(elected) }
+            }
+        }
+        return snapshot()
     }
 
     /**

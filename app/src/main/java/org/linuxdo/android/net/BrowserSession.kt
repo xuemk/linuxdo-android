@@ -48,6 +48,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -213,9 +216,50 @@ class BrowserSession(
     @Volatile private var verifyStallReason: String? = null
     @Volatile private var lastVerifyEgressTraceAt: Long = 0L
 
+    /** 静默安全验证的胶囊状态：用于长耗时静默校验时的磨玻璃浮卡、原地升格及通过后瞬时微反馈。 */
+    enum class SilentVerifyPhase { IDLE, VERIFYING, NEEDS_MANUAL, SUCCEEDED }
+
+    data class SilentVerifyUiState(
+        val phase: SilentVerifyPhase = SilentVerifyPhase.IDLE,
+        val startedAtElapsed: Long = 0L,
+        val promotableReady: Boolean = false,
+        val reason: String = "",
+    )
+
+    private val _silentVerifyUiState = MutableStateFlow(SilentVerifyUiState())
+    val silentVerifyUiState: StateFlow<SilentVerifyUiState> = _silentVerifyUiState.asStateFlow()
+
     /** 本轮验证页首次到达源站（Discourse 404）的时间，0 表示尚未到达。 */
     @Volatile private var verifyOriginReachedAt = 0L
     @Volatile private var lastAuthenticatedUser: org.linuxdo.android.data.DiscourseUser? = null
+
+    /** 离屏真实视口 mainGeckoView 静默补签与超时保活预热态（供原地升格零重载复用）。 */
+    @Volatile private var silentMainActive = false
+    @Volatile private var silentMainLoadFailed = false
+    @Volatile private var silentMainPageLoaded = false
+    @Volatile private var silentMainInChallengeTitle = false
+    @Volatile private var silentMainSawChallenge = false
+    @Volatile private var silentMainOriginReachedAt = 0L
+    @Volatile private var silentMainTitleShownAt = 0L
+    @Volatile private var silentMainStaleClearances: Set<String> = emptySet()
+
+    @Volatile private var promotableChallengeActive = false
+    @Volatile private var promotableChallengeExpiresAt = 0L
+    @Volatile private var promotableChallengeNetworkGeneration = -1L
+    @Volatile private var promotableChallengeSessionGeneration = -1L
+    @Volatile private var promotableChallengeStaleClearances: Set<String> = emptySet()
+    @Volatile private var promotableChallengeSawChallenge = false
+    @Volatile private var promotableChallengeLoaded = false
+    @Volatile private var promotableChallengeTitleShownAt = 0L
+    private var promotableCleanupJob: Job? = null
+    private var silentSuccessHideJob: Job? = null
+
+    private enum class PreclearanceState { IDLE, PENDING, RENDERED, TOKEN, STOPPED }
+    @Volatile private var preclearanceState = PreclearanceState.IDLE
+    @Volatile private var preclearanceInjections = 0
+    @Volatile private var preclearanceAttemptedInCurrentDoc = false
+    @Volatile private var preclearanceDocRetries = 0
+    @Volatile private var preclearanceTokenReceivedAt = 0L
 
     fun consumeAuthenticatedUser(): org.linuxdo.android.data.DiscourseUser? =
         lastAuthenticatedUser.also { lastAuthenticatedUser = null }
@@ -508,6 +552,10 @@ class BrowserSession(
     }
 
     private fun onGeckoAuthCallback(view: View, name: String, payload: String) {
+        if (name == "onTurnstileProbe") {
+            logTurnstileProbe(payload)
+            return
+        }
         if (view === mainGeckoView) {
             onVerifyGeckoCallback(view, name, payload)
             return
@@ -1355,6 +1403,256 @@ class BrowserSession(
     private fun currentHealthyCfClearance(): String? =
         currentCfClearance()?.takeUnless { store.isClearanceChallenged(it) }
 
+    private fun logTurnstileProbe(payload: String) {
+        val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return
+        val path = obj.optString("path", "/")
+        val pageType = obj.optString("pageType", "unknown")
+        val managed = obj.optBoolean("managedChallenge", false)
+        val hasScript = obj.optBoolean("hasTurnstileScript", false)
+        val arr = obj.optJSONArray("publicSitekeys")
+        val keys = if (arr == null || arr.length() == 0) {
+            "无"
+        } else {
+            (0 until arr.length()).joinToString(",") { arr.optString(it) }
+        }
+        diagnostics.logThrottled(
+            "turnstile-probe-$pageType-$keys",
+            "[Turnstile探测] page=$pageType path=$path script=$hasScript managed=$managed sitekeys=[$keys]",
+        )
+        if (!managed && arr != null && arr.length() == 1) {
+            store.savePublicTurnstileSitekey(arr.optString(0), "Gecko页面($pageType)")
+        }
+    }
+
+    private fun resetPreclearanceState() {
+        preclearanceState = PreclearanceState.IDLE
+        preclearanceInjections = 0
+        preclearanceAttemptedInCurrentDoc = false
+        preclearanceDocRetries = 0
+        preclearanceTokenReceivedAt = 0L
+    }
+
+    private fun resetPreclearanceForNewDocument() {
+        preclearanceAttemptedInCurrentDoc = false
+        preclearanceDocRetries = 0
+        if (preclearanceState != PreclearanceState.TOKEN) {
+            preclearanceState = PreclearanceState.IDLE
+        }
+    }
+
+    private suspend fun maybeInjectPreclearanceAssist(view: GeckoView, stage: String) {
+        val sitekey = store.getPublicTurnstileSitekey() ?: return
+        val bridge = withContext(Dispatchers.Main) {
+            if (mainGeckoView !== view ||
+                preclearanceInjections >= MAX_PRECLEARANCE_INJECTIONS ||
+                preclearanceAttemptedInCurrentDoc ||
+                preclearanceState != PreclearanceState.IDLE
+            ) {
+                return@withContext null
+            }
+            val currentBridge = geckoBridges[view]?.takeIf { it.isConnected() } ?: return@withContext null
+            preclearanceAttemptedInCurrentDoc = true
+            currentBridge
+        } ?: return
+
+        val result = runCatching {
+            withTimeoutOrNull(2_000L) { bridge.injectPreclearanceAssist(sitekey) }
+        }.getOrNull()
+
+        withContext(Dispatchers.Main) {
+            when (result) {
+                "loading", "rendered" -> {
+                    preclearanceInjections++
+                    if (preclearanceState == PreclearanceState.IDLE) {
+                        preclearanceState = if (result == "rendered") PreclearanceState.RENDERED else PreclearanceState.PENDING
+                    }
+                    diagnostics.log(
+                        "[Preclearance] $stage 已注入站方 Turnstile 辅助($result, 第${preclearanceInjections}次, key=${sitekey.take(10)}…)",
+                    )
+                }
+                "already" -> {
+                    preclearanceAttemptedInCurrentDoc = true
+                }
+                "not_challenge", null -> {
+                    if (++preclearanceDocRetries < MAX_PRECLEARANCE_DOC_RETRIES) {
+                        preclearanceAttemptedInCurrentDoc = false
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    private fun handlePreclearanceEvent(payload: String) {
+        val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return
+        val event = obj.optString("event").trim()
+        when (event) {
+            "rendered" -> {
+                if (preclearanceState == PreclearanceState.IDLE || preclearanceState == PreclearanceState.PENDING) {
+                    preclearanceState = PreclearanceState.RENDERED
+                }
+                diagnostics.log("[Preclearance] Turnstile 辅助组件已渲染，等待预签结果")
+            }
+            "token" -> {
+                preclearanceState = PreclearanceState.TOKEN
+                preclearanceTokenReceivedAt = SystemClock.elapsedRealtime()
+                val length = obj.optInt("length", 0)
+                diagnostics.log("[Preclearance] 静默预签获发 token (len=$length)，等待 cf_clearance 稳定定稿")
+            }
+            "interactive", "error" -> {
+                preclearanceState = PreclearanceState.STOPPED
+                val err = obj.optString("error").trim()
+                diagnostics.log(
+                    "[Preclearance] 辅助已退出: $event${if (err.isNotBlank()) " ($err)" else ""}，交由原挑战页处理",
+                )
+            }
+        }
+    }
+
+    /** 关闭静默验证胶囊或预热待点选状态，若无前台验证进行则回收离屏页面。 */
+    fun dismissSilentVerifyUi() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch(Dispatchers.Main) { dismissSilentVerifyUi() }
+            return
+        }
+        silentSuccessHideJob?.cancel()
+        silentSuccessHideJob = null
+        clearPromotableChallenge(unloadSession = true)
+        if (!silentMainActive && _silentVerifyUiState.value.phase != SilentVerifyPhase.IDLE) {
+            _silentVerifyUiState.value = SilentVerifyUiState()
+        }
+    }
+
+    private fun resetSilentMainFlags() {
+        silentMainLoadFailed = false
+        silentMainPageLoaded = false
+        silentMainInChallengeTitle = false
+        silentMainSawChallenge = false
+        silentMainOriginReachedAt = 0L
+        silentMainTitleShownAt = 0L
+        silentMainStaleClearances = emptySet()
+    }
+
+    private fun clearPromotableChallenge(unloadSession: Boolean) {
+        promotableCleanupJob?.cancel()
+        promotableCleanupJob = null
+        val wasActive = promotableChallengeActive
+        promotableChallengeActive = false
+        promotableChallengeExpiresAt = 0L
+        promotableChallengeNetworkGeneration = -1L
+        promotableChallengeSessionGeneration = -1L
+        promotableChallengeStaleClearances = emptySet()
+        promotableChallengeSawChallenge = false
+        promotableChallengeLoaded = false
+        promotableChallengeTitleShownAt = 0L
+        if (unloadSession && wasActive && verifyPhase != VerifyPhase.RUNNING && !silentMainActive) {
+            resetPreclearanceState()
+            scope.launch(Dispatchers.Main) {
+                if (verifyPhase != VerifyPhase.RUNNING && !silentMainActive && !promotableChallengeActive) {
+                    runCatching {
+                        mainGeckoView?.let { geckoBridges[it] }?.stopPreclearanceAssist()
+                        mainGeckoSession?.stop()
+                        mainGeckoSession?.loadUri("about:blank")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showSilentVerifySucceededBanner(startedAt: Long, reason: String) {
+        silentSuccessHideJob?.cancel()
+        _silentVerifyUiState.value = SilentVerifyUiState(
+            phase = SilentVerifyPhase.SUCCEEDED,
+            startedAtElapsed = startedAt,
+            promotableReady = false,
+            reason = reason,
+        )
+        silentSuccessHideJob = scope.launch(Dispatchers.Main) {
+            delay(SILENT_SUCCESS_BANNER_MS)
+            if (_silentVerifyUiState.value.phase == SilentVerifyPhase.SUCCEEDED) {
+                _silentVerifyUiState.value = SilentVerifyUiState()
+            }
+        }
+    }
+
+    private fun canPromoteInFlightSilent(view: GeckoView): Boolean =
+        silentMainActive && mainGeckoView === view && !silentMainLoadFailed && verifyPhase != VerifyPhase.RUNNING
+
+    private fun canPromoteWarmChallenge(view: GeckoView): Boolean {
+        if (!promotableChallengeActive || mainGeckoView !== view || silentMainLoadFailed) return false
+        if (SystemClock.elapsedRealtime() >= promotableChallengeExpiresAt) return false
+        if (store.sessionChanging || store.sessionGeneration != promotableChallengeSessionGeneration) return false
+        val currentNet = networkGenerationProvider?.invoke() ?: -1L
+        return currentNet == promotableChallengeNetworkGeneration
+    }
+
+    private fun armPromotableChallenge(
+        staleClearances: Set<String>,
+        sawChallenge: Boolean,
+        pageLoaded: Boolean,
+        titleShownAt: Long,
+        startedAt: Long,
+        reason: String,
+    ) {
+        promotableCleanupJob?.cancel()
+        val netGen = networkGenerationProvider?.invoke() ?: -1L
+        val sessionGen = store.sessionGeneration
+        promotableChallengeStaleClearances = staleClearances
+        promotableChallengeSawChallenge = sawChallenge
+        promotableChallengeLoaded = pageLoaded
+        promotableChallengeTitleShownAt = titleShownAt
+        promotableChallengeNetworkGeneration = netGen
+        promotableChallengeSessionGeneration = sessionGen
+        promotableChallengeExpiresAt = SystemClock.elapsedRealtime() + PROMOTABLE_CHALLENGE_TTL_MS
+        promotableChallengeActive = true
+        _silentVerifyUiState.value = SilentVerifyUiState(
+            phase = SilentVerifyPhase.NEEDS_MANUAL,
+            startedAtElapsed = startedAt,
+            promotableReady = true,
+            reason = reason,
+        )
+        promotableCleanupJob = scope.launch(Dispatchers.Main) {
+            while (promotableChallengeActive && verifyPhase != VerifyPhase.RUNNING && !silentMainActive) {
+                delay(500L)
+                if (!promotableChallengeActive || verifyPhase == VerifyPhase.RUNNING || silentMainActive) break
+                val now = SystemClock.elapsedRealtime()
+                val currentNet = networkGenerationProvider?.invoke() ?: -1L
+                if (now >= promotableChallengeExpiresAt ||
+                    store.sessionGeneration != promotableChallengeSessionGeneration ||
+                    currentNet != promotableChallengeNetworkGeneration ||
+                    store.sessionChanging ||
+                    silentMainLoadFailed
+                ) {
+                    clearPromotableChallenge(unloadSession = true)
+                    if (_silentVerifyUiState.value.phase == SilentVerifyPhase.NEEDS_MANUAL) {
+                        _silentVerifyUiState.value = SilentVerifyUiState()
+                    }
+                    break
+                }
+                val view = mainGeckoView ?: continue
+                val context = attachedActivityContext ?: appContext
+                val snapshot = GeckoManager.liveChallengeSnapshot(context)
+                val fresh = selectFreshCfClearance(snapshot.clearances, promotableChallengeStaleClearances)
+                if (fresh != null && !store.isClearanceChallenged(fresh)) {
+                    val markers = probeGeckoMarkers(view)
+                    val originNotFound = markers?.get(MARKER_ORIGIN_NOT_FOUND) == true
+                    val activeChallenge = markers?.get(MARKER_CHALLENGE) == true && !originNotFound
+                    if (!activeChallenge && (markers != null || silentMainOriginReachedAt > 0L || !silentMainInChallengeTitle)) {
+                        adoptGeckoClearance(fresh)
+                        if (currentCfClearance() == fresh) {
+                            lastClearedAtElapsed = now
+                            interactiveChallengeSeenAt = 0L
+                            diagnostics.log("离屏预热验证页延后完成过盾，已自动收取 cf_clearance: ${clearanceFingerprint(fresh)}")
+                            clearPromotableChallenge(unloadSession = true)
+                            showSilentVerifySucceededBanner(startedAt, reason)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /** 当前是否持有未判废的 cf_clearance。需在主线程调用。 */
     fun hasHealthyCfClearance(): Boolean = currentHealthyCfClearance() != null
 
@@ -1363,7 +1661,7 @@ class BrowserSession(
      * 主动拉起验证页前要先等它收口，否则可能打断一次本可成功的无感过盾。需在主线程调用。
      */
     fun isSilentClearanceWorkActive(): Boolean =
-        prewarmJob?.isActive == true || solveMutex.isLocked ||
+        prewarmJob?.isActive == true || solveMutex.isLocked || silentMainActive ||
             (verifyPhase != VerifyPhase.RUNNING && verifyProbeJob?.isActive == true)
 
     private fun isFreshCfClearance(value: String?): Boolean =
@@ -3212,7 +3510,8 @@ class BrowserSession(
             scope.launch(Dispatchers.Main) { prewarmCfClearanceIfNeeded(reason) }
             return
         }
-        if (verifyPhase == VerifyPhase.RUNNING || verifyProbeJob?.isActive == true || prewarmJob?.isActive == true) return
+        if (verifyPhase == VerifyPhase.RUNNING || silentMainActive || promotableChallengeActive ||
+            verifyProbeJob?.isActive == true || prewarmJob?.isActive == true) return
         if (authGeckoView != null || isInCfMode || awaitingSecondFactorLogin) return
         val generation = store.sessionGeneration
         val now = SystemClock.elapsedRealtime()
@@ -3407,6 +3706,15 @@ class BrowserSession(
         verifyLoopReloadJob = null
         verifyProxyRetryJob?.cancel()
         verifyProxyRetryJob = null
+        promotableCleanupJob?.cancel()
+        promotableCleanupJob = null
+        silentSuccessHideJob?.cancel()
+        silentSuccessHideJob = null
+        silentMainActive = false
+        resetSilentMainFlags()
+        resetPreclearanceState()
+        clearPromotableChallenge(unloadSession = false)
+        _silentVerifyUiState.value = SilentVerifyUiState()
         verifyDohSwitchInProgress = false
         mainGeckoView?.let { geckoBridges.remove(it)?.close() }
         mainGeckoView?.releaseSession()
@@ -3423,6 +3731,7 @@ class BrowserSession(
     private fun startVerifyLoad(view: GeckoView) {
         verifyProbeJob?.cancel()
         resetVerifyPageFlags()
+        resetPreclearanceState()
         verificationStartedAt = SystemClock.elapsedRealtime()
         verifyProbeJob = scope.launch(Dispatchers.Main) {
             val generation = store.sessionGeneration
@@ -3481,14 +3790,37 @@ class BrowserSession(
     }
 
     private fun onVerifyGeckoPageStarted(view: GeckoView) {
-        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
-        verifyPrevLoadChallengedAfterTouch = verifyLoadChallengeShownAt != 0L && verifyTouchedSinceChallenge
-        verifyLoadChallengeShownAt = 0L
-        verifyTouchedSinceChallenge = false
+        if (mainGeckoView !== view) return
+        if (verifyPhase == VerifyPhase.RUNNING) {
+            verifyPrevLoadChallengedAfterTouch = verifyLoadChallengeShownAt != 0L && verifyTouchedSinceChallenge
+            verifyLoadChallengeShownAt = 0L
+            verifyTouchedSinceChallenge = false
+            resetPreclearanceForNewDocument()
+        } else if (silentMainActive || promotableChallengeActive) {
+            silentMainTitleShownAt = 0L
+            resetPreclearanceForNewDocument()
+        }
     }
 
     private fun onVerifyGeckoTitle(view: GeckoView, title: String) {
-        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
+        if (mainGeckoView !== view) return
+        if (verifyPhase != VerifyPhase.RUNNING) {
+            if (silentMainActive || promotableChallengeActive) {
+                val trimmed = title.trim()
+                if (HEADLESS_CHALLENGE_TITLE_REGEX.containsMatchIn(trimmed)) {
+                    silentMainInChallengeTitle = true
+                    if (silentMainTitleShownAt == 0L) {
+                        silentMainTitleShownAt = SystemClock.elapsedRealtime()
+                    }
+                    if (promotableChallengeActive && promotableChallengeTitleShownAt == 0L) {
+                        promotableChallengeTitleShownAt = silentMainTitleShownAt
+                    }
+                } else if (trimmed.isNotBlank()) {
+                    silentMainInChallengeTitle = false
+                }
+            }
+            return
+        }
         // 同一页内「Just a moment...」变成「请稍候…」只算一次
         if (verifyLoadChallengeShownAt != 0L || !HEADLESS_CHALLENGE_TITLE_REGEX.containsMatchIn(title.trim())) return
         verifyLoadChallengeShownAt = SystemClock.elapsedRealtime()
@@ -3532,8 +3864,15 @@ class BrowserSession(
     }
 
     private fun onVerifyGeckoLocation(view: GeckoView, url: String) {
-        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
+        if (mainGeckoView !== view) return
         val challenging = url.contains("__cf_chl")
+        if (verifyPhase != VerifyPhase.RUNNING) {
+            if (silentMainActive || promotableChallengeActive) {
+                if (challenging) silentMainSawChallenge = true
+                diagnostics.log("离屏验证 Gecko 导航: ${GeckoManager.diagnosticUrl(url)}${if (challenging) " (挑战中)" else ""}")
+            }
+            return
+        }
         diagnostics.log("验证页 Gecko 导航: ${GeckoManager.diagnosticUrl(url)}${if (challenging) " (挑战中)" else ""}")
         // 对齐 Fluxdo：挑战完成后跳回裸 /challenge，回源 404 出现前先盖上遮罩
         if (verificationSawChallenge && isBareChallengeUrl(url)) {
@@ -3543,7 +3882,16 @@ class BrowserSession(
     }
 
     private fun onVerifyGeckoPageFinished(view: GeckoView, url: String) {
-        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
+        if (mainGeckoView !== view) return
+        if (verifyPhase != VerifyPhase.RUNNING) {
+            if ((silentMainActive || promotableChallengeActive) && runCatching { Uri.parse(url).host }.getOrNull() == Config.HOST) {
+                silentMainPageLoaded = true
+                silentMainLoadFailed = false
+                if (promotableChallengeActive) promotableChallengeLoaded = true
+                diagnostics.log("离屏验证 Gecko 加载完成: ${GeckoManager.diagnosticUrl(url)}")
+            }
+            return
+        }
         if (runCatching { Uri.parse(url).host }.getOrNull() == Config.HOST) {
             verificationPageLoaded = true
             verifyLoadFailed = false
@@ -3553,7 +3901,14 @@ class BrowserSession(
     }
 
     private fun onVerifyGeckoLoadError(view: GeckoView, url: String, error: org.mozilla.geckoview.WebRequestError) {
-        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
+        if (mainGeckoView !== view) return
+        if (verifyPhase != VerifyPhase.RUNNING) {
+            if (silentMainActive || promotableChallengeActive) {
+                silentMainLoadFailed = true
+                diagnostics.log("离屏验证 Gecko 加载失败 [${error.category}/${error.code}]: ${GeckoManager.diagnosticUrl(url)}")
+            }
+            return
+        }
         if (error.code == org.mozilla.geckoview.WebRequestError.ERROR_PROXY_CONNECTION_REFUSED && !verifyProxyErrorRetried) {
             verifyProxyErrorRetried = true
             activeChallengeDetectedAt = 0L
@@ -3604,23 +3959,33 @@ class BrowserSession(
     }
 
     private fun onVerifyGeckoReady(view: GeckoView) {
-        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
-        installOriginFallbackMask(view)
+        if (mainGeckoView !== view) return
+        if (verifyPhase == VerifyPhase.RUNNING || silentMainActive || promotableChallengeActive) {
+            installOriginFallbackMask(view)
+        }
     }
 
     private fun onVerifyGeckoCallback(view: View, name: String, payload: String) {
-        if (verifyPhase != VerifyPhase.RUNNING) return
         when (name) {
+            "onTurnstileProbe" -> logTurnstileProbe(payload)
+            "onPreclearanceEvent" -> handlePreclearanceEvent(payload)
             "onChallengeOriginReached" -> {
-                activeChallengeDetectedAt = 0L
-                verificationNeedsInteraction = false
-                view.alpha = 0f
-                if (verifyOriginReachedAt == 0L) {
-                    verifyOriginReachedAt = SystemClock.elapsedRealtime()
-                    diagnostics.log("验证页已回源($payload)，等待新的 cf_clearance")
+                if (verifyPhase == VerifyPhase.RUNNING) {
+                    activeChallengeDetectedAt = 0L
+                    verificationNeedsInteraction = false
+                    view.alpha = 0f
+                    if (verifyOriginReachedAt == 0L) {
+                        verifyOriginReachedAt = SystemClock.elapsedRealtime()
+                        diagnostics.log("验证页已回源($payload)，等待新的 cf_clearance")
+                    }
+                } else if (silentMainActive || promotableChallengeActive) {
+                    if (silentMainOriginReachedAt == 0L) {
+                        silentMainOriginReachedAt = SystemClock.elapsedRealtime()
+                        diagnostics.log("离屏验证页已回源($payload)，等待 cf_clearance 落盘确认")
+                    }
                 }
             }
-            "onChallengeNavigating" -> {
+            "onChallengeNavigating" -> if (verifyPhase == VerifyPhase.RUNNING) {
                 verificationNeedsInteraction = false
                 view.alpha = 0f
             }
@@ -3628,11 +3993,14 @@ class BrowserSession(
     }
 
     /**
-     * 验证页完成探测，规则沿用 CF 弹窗：新 cf_clearance 出现且连续 [CF_QUIET_ROUNDS_REQUIRED] 轮无挑战标记才收口；
+     * 验证页完成探测：结合 1.5s 凭据稳定窗口、挑战完成信号与连续无挑战标记才收口；
      * 只有看到挑战组件才露出页面；回源 404 但等不到新凭据，如实收口交给上层用 OkHttp 复核。
      */
     private suspend fun runVerifyProbe(view: GeckoView) {
+        val context = attachedActivityContext ?: appContext
+        val sessionStartedEpochMs = System.currentTimeMillis() - 1_500L
         var stableFresh: String? = null
+        var candidateStableSince = 0L
         var quietRounds = 0
         while (verifyPhase == VerifyPhase.RUNNING && mainGeckoView === view) {
             delay(VERIFY_PROBE_INTERVAL_MS)
@@ -3643,7 +4011,9 @@ class BrowserSession(
                 continue
             }
             val now = SystemClock.elapsedRealtime()
-            val fresh = readVerifyGeckoClearance(view, verifyStaleClearances)?.takeIf { it !in verifyStaleClearances }
+            val bridgeFresh = readVerifyGeckoClearance(view, verifyStaleClearances)?.takeIf { it !in verifyStaleClearances }
+            val liveSnapshot = GeckoManager.liveChallengeSnapshot(context)
+            val fresh = bridgeFresh ?: selectFreshCfClearance(liveSnapshot.clearances, verifyStaleClearances)
             // markers 为 null：页面切换中桥暂未重连，或桥初始化失败。此时不改动遮罩状态。
             val markers = probeGeckoMarkers(view)
             if (verifyPhase != VerifyPhase.RUNNING || mainGeckoView !== view) return
@@ -3659,9 +4029,28 @@ class BrowserSession(
 
             val originNotFound = markers?.get(MARKER_ORIGIN_NOT_FOUND) == true
             if (markers?.get(MARKER_CHALLENGE) == true && !originNotFound) {
+                maybeInjectPreclearanceAssist(view, "前台验证")
+                val preclearanceHint = preclearanceTokenReceivedAt > 0L &&
+                    now - preclearanceTokenReceivedAt in 0L..30_000L
+                if (preclearanceHint && fresh != null) {
+                    if (fresh != stableFresh) {
+                        stableFresh = fresh
+                        candidateStableSince = now
+                        quietRounds = 1
+                    } else {
+                        quietRounds++
+                    }
+                    val settledMs = now - candidateStableSince
+                    if (settledMs >= CF_SETTLE_DELAY_MS) {
+                        if (finishVerify(fresh, "Preclearance 预签 cf_clearance 且稳定 ${settledMs}ms")) return
+                    }
+                    continue
+                }
                 verifyOriginReachedAt = 0L
                 verificationSawChallenge = true
                 quietRounds = 0
+                candidateStableSince = 0L
+                stableFresh = null
                 if (activeChallengeDetectedAt == 0L) {
                     activeChallengeDetectedAt = now
                 } else if (!verificationNeedsInteraction && now - activeChallengeDetectedAt >= VERIFY_REVEAL_DELAY_MS) {
@@ -3686,21 +4075,30 @@ class BrowserSession(
 
             val bridgeUnavailable = geckoBridges[view] == null && mainGeckoInitJob?.isActive != true
             val markersKnown = markers != null || bridgeUnavailable
-            // CF 一次验证可能先后换发几枚 clearance，必须连续几轮读到同一个值、且确认无挑战标记才收口；
-            // 页面切换中桥暂断时既不计入也不清零
-            quietRounds = when {
-                fresh == null || (!markersKnown && fresh != stableFresh) -> 0
-                !markersKnown -> quietRounds
-                fresh == stableFresh -> quietRounds + 1
-                else -> 1
-            }
-            stableFresh = fresh
             if (fresh != null) {
-                if (quietRounds >= CF_QUIET_ROUNDS_REQUIRED) {
-                    if (finishVerify(fresh, "新 cf_clearance 且连续 $quietRounds 轮无挑战标记")) return
+                if (fresh != stableFresh) {
+                    stableFresh = fresh
+                    candidateStableSince = now
+                    quietRounds = if (markersKnown) 1 else 0
+                } else if (markersKnown) {
+                    quietRounds++
+                }
+                val settledMs = now - candidateStableSince
+                val hasCompletionHint = liveSnapshot.challengeCompletedAtMs >= sessionStartedEpochMs ||
+                    originNotFound || verifyOriginReachedAt > 0L
+                val settled = if (hasCompletionHint) {
+                    settledMs >= CF_SETTLE_DELAY_MS && (markersKnown && quietRounds >= CF_QUIET_ROUNDS_REQUIRED || verifyOriginReachedAt > 0L)
+                } else {
+                    markersKnown && quietRounds >= CF_QUIET_ROUNDS_REQUIRED && settledMs >= CF_SETTLE_DELAY_MS
+                }
+                if (settled) {
+                    if (finishVerify(fresh, "新 cf_clearance 且稳定 ${settledMs}ms (连续 $quietRounds 轮无挑战标记)")) return
                 }
                 continue
             }
+            stableFresh = null
+            candidateStableSince = 0L
+            quietRounds = 0
             if (verifyOriginReachedAt != 0L) {
                 if (now - verifyOriginReachedAt >= CF_COMPLETION_PROBE_TIMEOUT_MS) {
                     finishVerify(null, "已回源但 Gecko 未签发新的 cf_clearance")
@@ -3744,6 +4142,10 @@ class BrowserSession(
         verifyPhase = VerifyPhase.DONE
         verificationNeedsInteraction = false
         mainGeckoView?.alpha = 0f
+        resetPreclearanceState()
+        scope.launch(Dispatchers.Main) {
+            runCatching { mainGeckoView?.let { geckoBridges[it] }?.stopPreclearanceAssist() }
+        }
         diagnostics.log("验证页面完成，等待 App 通道确认: $reason，clearance=${clearanceFingerprint(clearance)}")
         return true
     }
@@ -3982,24 +4384,60 @@ class BrowserSession(
     }
 
     /**
-     * 打开全屏验证页（重试也走这里）。验证只在可见的 GeckoView 里进行：系统 WebView 没有 ECH，
-     * 直连时根本连不上 /challenge，以前它在后台报错就把验证页判成"未完成"，而用户能操作的 Gecko 页面其实已经打开。
+     * 打开全屏验证页（重试或无预热复用时加载，支持复用离屏已加载/已预热的 [mainGeckoView] 原地升格）。
      */
-    suspend fun beginInteractiveVerification() = withContext(Dispatchers.Main) {
+    suspend fun beginInteractiveVerification(forceReload: Boolean = false) = withContext(Dispatchers.Main) {
         prewarmJob?.cancel()
         prewarmJob = null
+        silentSuccessHideJob?.cancel()
+        silentSuccessHideJob = null
         // 重试时现场已无 clearance，保留首次进入时记下的那枚，供放弃验证时回填；
         // 基线里混有已判废/永久作废的死值，不能拿来当备份，否则取消验证会把死值写回去再撞一次。
-        verifyStaleClearances = store.cfClearancesForVerification()
+        val existingClearances = store.cfClearancesForVerification()
+        val view = mainGeckoView
+        val promoteInFlight = !forceReload && view != null && canPromoteInFlightSilent(view)
+        val promoteWarm = !forceReload && view != null && !promoteInFlight && canPromoteWarmChallenge(view)
+
+        val inheritedStale = when {
+            promoteInFlight -> silentMainStaleClearances
+            promoteWarm -> promotableChallengeStaleClearances
+            else -> emptySet()
+        }
+        verifyStaleClearances = existingClearances + inheritedStale
         val backupClearance = store.syncFromWebView()[Config.CF_CLEARANCE_COOKIE]?.takeIf { it.isNotBlank() }
-            ?: verifyStaleClearances.lastOrNull { it.isNotBlank() && !store.isClearanceChallenged(it) }
+            ?: existingClearances.lastOrNull { it.isNotBlank() && !store.isClearanceChallenged(it) }
         backupClearance?.let {
             verificationClearance = it
             verificationClearanceUserAgent = store.userAgentOrNull()
         }
+        val inheritedSawChallenge = when {
+            promoteInFlight -> silentMainSawChallenge
+            promoteWarm -> promotableChallengeSawChallenge
+            else -> false
+        }
+        val inheritedLoaded = when {
+            promoteInFlight -> silentMainPageLoaded
+            promoteWarm -> promotableChallengeLoaded
+            else -> false
+        }
+        val inheritedTitleAt = when {
+            promoteInFlight -> silentMainTitleShownAt
+            promoteWarm -> promotableChallengeTitleShownAt
+            else -> 0L
+        }
+        val inheritedOriginAt = if (promoteInFlight || promoteWarm) silentMainOriginReachedAt else 0L
+
+        promotableCleanupJob?.cancel()
+        promotableCleanupJob = null
+        clearPromotableChallenge(unloadSession = false)
+        _silentVerifyUiState.value = SilentVerifyUiState()
+
         verifyPhase = VerifyPhase.RUNNING
         verificationStartedAt = SystemClock.elapsedRealtime()
         resetVerifyPageFlags()
+        if (!promoteInFlight && !promoteWarm) {
+            resetPreclearanceState()
+        }
         verifyLoopReloadJob?.cancel()
         verifyLoopReloadJob = null
         verifyProxyRetryJob?.cancel()
@@ -4009,10 +4447,25 @@ class BrowserSession(
         verifyDohSwitchUsed = false
         verifyProxyErrorRetried = false
         store.clearCookie(Config.CF_CLEARANCE_COOKIE)
-        val view = mainGeckoView
+        mainGeckoSession?.setActive(true)
+
         if (view == null) {
             // 验证页视图尚未挂载，attach() 完成后会自动加载
             diagnostics.log("验证页视图尚未挂载，等待挂载后加载")
+        } else if (promoteInFlight || promoteWarm) {
+            verificationPageLoaded = inheritedLoaded || inheritedSawChallenge
+            verificationSawChallenge = inheritedSawChallenge
+            verifyLoadChallengeShownAt = inheritedTitleAt
+            verifyOriginReachedAt = inheritedOriginAt
+            val promotionMode = if (promoteInFlight) "在途静默" else "超时预热"
+            diagnostics.log("验证页原地升格复用已加载的 /challenge ($promotionMode)，跳过二次请求")
+            if (inheritedSawChallenge || inheritedTitleAt != 0L) {
+                revealVerifyPage(view)
+            }
+            if (mainGeckoInitJob?.isActive != true) {
+                verifyProbeJob?.cancel()
+                verifyProbeJob = scope.launch(Dispatchers.Main) { runVerifyProbe(view) }
+            }
         } else if (mainGeckoInitJob?.isActive != true) {
             startVerifyLoad(view)
         }
@@ -4127,6 +4580,14 @@ class BrowserSession(
             verifyLoopReloadJob = null
             verifyProxyRetryJob?.cancel()
             verifyProxyRetryJob = null
+            promotableCleanupJob?.cancel()
+            promotableCleanupJob = null
+            silentSuccessHideJob?.cancel()
+            silentSuccessHideJob = null
+            silentMainActive = false
+            resetSilentMainFlags()
+            clearPromotableChallenge(unloadSession = false)
+            _silentVerifyUiState.value = SilentVerifyUiState()
             verifyDohSwitchInProgress = false
             verifyAutoSwitchedGeneration = -1L
             prewarmJob?.cancel()
@@ -4246,6 +4707,33 @@ class BrowserSession(
             }
         } else if (!GeckoManager.clearSiteCookies(context)) {
             diagnostics.log("静默补签: 清理 Gecko 旧凭据失败，仅按旧值基线判定")
+        }
+
+        val attachedMainView = withContext(Dispatchers.Main) {
+            if (!isTargetSpecific && !captureExternalStream && authGeckoView == null) mainGeckoView else null
+        }
+        if (attachedMainView != null) {
+            mainGeckoInitJob?.let { initJob ->
+                withTimeoutOrNull(2_500L) { initJob.join() }
+            }
+            val confirmedView = withContext(Dispatchers.Main) {
+                if (!isTargetSpecific && !captureExternalStream && authGeckoView == null &&
+                    verifyPhase != VerifyPhase.RUNNING && mainGeckoView === attachedMainView &&
+                    mainGeckoView?.session != null
+                ) attachedMainView else null
+            }
+            if (confirmedView != null) {
+                return acquireCfClearanceOnMainGeckoViewLocked(
+                    view = confirmedView,
+                    context = context,
+                    reason = reason,
+                    timeoutMs = timeoutMs,
+                    loadTargetUrl = loadTargetUrl,
+                    staleClearances = staleClearances,
+                    startedAt = startedAt,
+                    generation = generation,
+                )
+            }
         }
 
         var headlessLoadFailed = false
@@ -4371,6 +4859,8 @@ class BrowserSession(
             timeoutMs.coerceAtMost(HEADLESS_REVALIDATE_MAX_MS)
         }
         val deadline = startedAt + effectiveTimeoutMs
+        var candidateClearance: String? = null
+        var candidateStableSince = 0L
         var clearanceAdoptedAt = 0L
         var outcome = SilentOutcome.TIMEOUT
         try {
@@ -4383,6 +4873,7 @@ class BrowserSession(
                     headlessSession.loadUri(loadTargetUrl)
                 }
             }
+            val headlessStartedEpochMs = System.currentTimeMillis() - 1_000L
             while (SystemClock.elapsedRealtime() < deadline) {
                 delay(POLL_INTERVAL_MS)
                 if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
@@ -4391,40 +4882,54 @@ class BrowserSession(
                     break
                 }
                 if (clearanceAdoptedAt == 0L) {
-                    val candidates = GeckoManager.liveCfClearances(context)
+                    val snapshot = GeckoManager.liveChallengeSnapshot(context)
+                    val candidates = snapshot.clearances
                     val rejected = candidates.filter(store::isClearanceChallenged)
                     if (staleClearances.addAll(rejected)) {
                         diagnostics.logThrottled("silent-rejected-clearance", "静默补签忽略已判废凭据，继续等待新值")
                     }
                     val clearance = selectFreshCfClearance(candidates, staleClearances)
+                    val now = SystemClock.elapsedRealtime()
                     if (clearance != null) {
-                        val adopted = withContext(Dispatchers.Main) {
-                            if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
-                            if (verifyPhase == VerifyPhase.RUNNING || store.isClearanceChallenged(clearance)) {
-                                false
-                            } else {
-                                adoptGeckoClearance(clearance)
-                                val active = currentCfClearance()
-                                if (active == clearance) {
-                                    true
-                                } else {
-                                    staleClearances.add(clearance)
-                                    diagnostics.logThrottled(
-                                        "silent-adopt-shadowed",
-                                        "静默补签候选凭据 ${clearanceFingerprint(clearance)} 未成为当前权威值(当前=${clearanceFingerprint(active)})",
-                                    )
+                        if (clearance != candidateClearance) {
+                            candidateClearance = clearance
+                            candidateStableSince = now
+                        }
+                        val settledMs = now - candidateStableSince
+                        val hasHint = snapshot.challengeCompletedAtMs >= headlessStartedEpochMs || !headlessInChallengePage
+                        val settled = captureExternalStream || (hasHint && settledMs >= CF_SETTLE_DELAY_MS)
+                        if (settled) {
+                            val adopted = withContext(Dispatchers.Main) {
+                                if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
+                                if (verifyPhase == VerifyPhase.RUNNING || store.isClearanceChallenged(clearance)) {
                                     false
+                                } else {
+                                    adoptGeckoClearance(clearance)
+                                    val active = currentCfClearance()
+                                    if (active == clearance) {
+                                        true
+                                    } else {
+                                        staleClearances.add(clearance)
+                                        diagnostics.logThrottled(
+                                            "silent-adopt-shadowed",
+                                            "静默补签候选凭据 ${clearanceFingerprint(clearance)} 未成为当前权威值(当前=${clearanceFingerprint(active)})",
+                                        )
+                                        false
+                                    }
                                 }
                             }
-                        }
-                        if (adopted) {
-                            diagnostics.log("Headless GeckoSession 静默补签成功取得 cf_clearance: ${clearanceFingerprint(clearance)}")
-                            if (!captureExternalStream || externalResponseReceived) {
-                                outcome = SilentOutcome.CLEARED
-                                break
+                            if (adopted) {
+                                diagnostics.log("Headless GeckoSession 静默补签成功取得 cf_clearance (稳定 ${settledMs}ms): ${clearanceFingerprint(clearance)}")
+                                if (!captureExternalStream || externalResponseReceived) {
+                                    outcome = SilentOutcome.CLEARED
+                                    break
+                                }
+                                clearanceAdoptedAt = SystemClock.elapsedRealtime()
                             }
-                            clearanceAdoptedAt = SystemClock.elapsedRealtime()
                         }
+                    } else {
+                        candidateClearance = null
+                        candidateStableSince = 0L
                     }
                 }
                 if (captureExternalStream && externalResponseReceived) {
@@ -4509,6 +5014,265 @@ class BrowserSession(
             contentType = externalContentType,
             contentDisposition = externalContentDisposition,
         )
+    }
+
+    /**
+     * 复用已挂载真实视口的离屏 [mainGeckoView] 静默加载 `/challenge`：
+     * 1. 通过真实视口与扩展桥提供完整 DOM / XHR 完成信号与 1.5s 凭据稳定窗口；
+     * 2. 若确认需要人工点选或遇在途升格，直接保留实时页面供 [beginInteractiveVerification] 原地切到前台，避免发第二次 `/challenge`。
+     */
+    private suspend fun acquireCfClearanceOnMainGeckoViewLocked(
+        view: GeckoView,
+        context: Context,
+        reason: String,
+        timeoutMs: Long,
+        loadTargetUrl: String,
+        staleClearances: MutableSet<String>,
+        startedAt: Long,
+        generation: Long,
+    ): AttachmentPrewarmResult {
+        val hasPublicSitekey = store.getPublicTurnstileSitekey() != null
+        val maxSilentMs = if (hasPublicSitekey) PRECLEARANCE_SILENT_MAX_MS else HEADLESS_REVALIDATE_MAX_MS
+        var deadline = startedAt + timeoutMs.coerceAtMost(maxSilentMs)
+        val hardDeadline = startedAt + PRECLEARANCE_SILENT_MAX_MS + PRECLEARANCE_TOKEN_GRACE_MS
+        val loadStartedEpochMs = System.currentTimeMillis() - 500L
+        var promotedInFlight = false
+        var parkedForManualPromotion = false
+        var outcome = SilentOutcome.TIMEOUT
+        var challengeFirstSeenAt = 0L
+        var candidateClearance: String? = null
+        var candidateStableSince = 0L
+        var quietRounds = 0
+
+        try {
+            val earlyPromoted = withContext(Dispatchers.Main) {
+                if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
+                if (verifyPhase == VerifyPhase.RUNNING) return@withContext true
+                clearPromotableChallenge(unloadSession = false)
+                silentSuccessHideJob?.cancel()
+                silentSuccessHideJob = null
+                resetSilentMainFlags()
+                resetPreclearanceState()
+                silentMainStaleClearances = staleClearances.toSet()
+                silentMainActive = true
+                _silentVerifyUiState.value = SilentVerifyUiState(
+                    phase = SilentVerifyPhase.VERIFYING,
+                    startedAtElapsed = startedAt,
+                    promotableReady = true,
+                    reason = reason,
+                )
+                val session = view.session ?: throw IllegalStateException("mainGeckoSession unavailable")
+                session.setActive(true)
+                synchronizeGeckoUserAgent(session, "静默补签(离屏真实视口)") {
+                    generation == store.sessionGeneration && !store.sessionChanging && verifyPhase != VerifyPhase.RUNNING
+                }
+                if (verifyPhase == VerifyPhase.RUNNING) return@withContext true
+                if (SystemClock.elapsedRealtime() < deadline) {
+                    diagnostics.log(
+                        "离屏 GeckoView 静默补签开始: $reason target=${GeckoManager.diagnosticUrl(loadTargetUrl)} " +
+                            "(${GeckoManager.runtimeNetworkSummary(context)})",
+                    )
+                    session.stop()
+                    session.loadUri(loadTargetUrl)
+                }
+                false
+            }
+            if (earlyPromoted) {
+                promotedInFlight = true
+                outcome = SilentOutcome.CHALLENGE
+            } else while (SystemClock.elapsedRealtime() < deadline) {
+                delay(VERIFY_PROBE_INTERVAL_MS)
+                if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
+                if (verifyPhase == VerifyPhase.RUNNING) {
+                    promotedInFlight = true
+                    outcome = SilentOutcome.CHALLENGE
+                    break
+                }
+                if (mainGeckoView !== view) {
+                    outcome = SilentOutcome.UNREACHABLE
+                    break
+                }
+                if (silentMainLoadFailed) {
+                    outcome = SilentOutcome.UNREACHABLE
+                    break
+                }
+
+                val now = SystemClock.elapsedRealtime()
+                val bridgeFresh = withContext(Dispatchers.Main) {
+                    if (mainGeckoView === view && verifyPhase != VerifyPhase.RUNNING) {
+                        readVerifyGeckoClearance(view, staleClearances)?.takeIf { it !in staleClearances }
+                    } else null
+                }
+                val liveSnapshot = GeckoManager.liveChallengeSnapshot(context)
+                val rejected = liveSnapshot.clearances.filter(store::isClearanceChallenged)
+                if (staleClearances.addAll(rejected)) {
+                    silentMainStaleClearances = staleClearances.toSet()
+                    diagnostics.logThrottled("silent-rejected-clearance", "离屏静默补签忽略已判废凭据，继续等待新值")
+                }
+                val fresh = bridgeFresh ?: selectFreshCfClearance(liveSnapshot.clearances, staleClearances)
+                val markers = withContext(Dispatchers.Main) {
+                    if (mainGeckoView === view && verifyPhase != VerifyPhase.RUNNING) probeGeckoMarkers(view) else null
+                }
+                if (verifyPhase == VerifyPhase.RUNNING) {
+                    promotedInFlight = true
+                    outcome = SilentOutcome.CHALLENGE
+                    break
+                }
+
+                val originNotFound = markers?.get(MARKER_ORIGIN_NOT_FOUND) == true
+                val challengeActive = (markers?.get(MARKER_CHALLENGE) == true && !originNotFound) ||
+                    (markers == null && silentMainInChallengeTitle)
+                if (challengeActive) {
+                    silentMainSawChallenge = true
+                    if (challengeFirstSeenAt == 0L) challengeFirstSeenAt = now
+                    quietRounds = 0
+                    maybeInjectPreclearanceAssist(view, "离屏静默")
+                } else if (markers != null || silentMainOriginReachedAt > 0L) {
+                    quietRounds++
+                }
+
+                val preclearanceHint = preclearanceTokenReceivedAt in startedAt..now
+                if (preclearanceHint && deadline < now + PRECLEARANCE_TOKEN_GRACE_MS) {
+                    deadline = minOf(hardDeadline, now + PRECLEARANCE_TOKEN_GRACE_MS)
+                }
+
+                if (fresh != null) {
+                    if (fresh != candidateClearance) {
+                        candidateClearance = fresh
+                        candidateStableSince = now
+                    }
+                    val settledMs = now - candidateStableSince
+                    val hasCompletionHint = liveSnapshot.challengeCompletedAtMs >= loadStartedEpochMs ||
+                        originNotFound || silentMainOriginReachedAt > 0L ||
+                        (markers != null && !challengeActive && quietRounds >= CF_QUIET_ROUNDS_REQUIRED)
+                    val settled = if (preclearanceHint) {
+                        settledMs >= CF_SETTLE_DELAY_MS
+                    } else {
+                        !challengeActive && (
+                            (hasCompletionHint && settledMs >= CF_SETTLE_DELAY_MS) ||
+                                (markers != null && settledMs >= CF_UNCONFIRMED_SETTLE_MS)
+                            )
+                    }
+                    if (settled) {
+                        val adopted = withContext(Dispatchers.Main) {
+                            if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
+                            if (verifyPhase == VerifyPhase.RUNNING) {
+                                promotedInFlight = true
+                                false
+                            } else if (store.isClearanceChallenged(fresh)) {
+                                false
+                            } else {
+                                adoptGeckoClearance(fresh)
+                                val active = currentCfClearance()
+                                if (active == fresh) {
+                                    true
+                                } else {
+                                    staleClearances.add(fresh)
+                                    silentMainStaleClearances = staleClearances.toSet()
+                                    false
+                                }
+                            }
+                        }
+                        if (promotedInFlight) {
+                            outcome = SilentOutcome.CHALLENGE
+                            break
+                        }
+                        if (adopted) {
+                            diagnostics.log(
+                                "离屏 GeckoView 静默补签成功取得 cf_clearance (稳定 ${settledMs}ms${if (preclearanceHint) ", Preclearance" else ""}): " +
+                                    clearanceFingerprint(fresh),
+                            )
+                            outcome = SilentOutcome.CLEARED
+                            break
+                        }
+                    }
+                } else {
+                    candidateClearance = null
+                    candidateStableSince = 0L
+                }
+
+                val preclearanceRunning = preclearanceState == PreclearanceState.PENDING ||
+                    preclearanceState == PreclearanceState.RENDERED ||
+                    preclearanceState == PreclearanceState.TOKEN
+                val interactiveGraceMs = if (preclearanceState == PreclearanceState.STOPPED) {
+                    SILENT_INTERACTIVE_AFTER_PRECLEARANCE_STOP_MS
+                } else {
+                    SILENT_INTERACTIVE_GRACE_MS
+                }
+                if (fresh == null && challengeActive && !preclearanceRunning && challengeFirstSeenAt > 0L &&
+                    now - challengeFirstSeenAt >= interactiveGraceMs
+                ) {
+                    diagnostics.log("离屏 GeckoView 检测到需人工点选挑战(${(now - challengeFirstSeenAt) / 1000L}s)，保留实时页面待原地升格")
+                    outcome = SilentOutcome.TIMEOUT
+                    break
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            diagnostics.log("[诊断] 离屏静默补签 cf_clearance 被取消(+${SystemClock.elapsedRealtime() - startedAt}ms)")
+            throw cancelled
+        } catch (error: Exception) {
+            diagnostics.log("离屏静默安全验证异常: ${error.javaClass.simpleName}")
+            outcome = SilentOutcome.UNREACHABLE
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                if (verifyPhase == VerifyPhase.RUNNING) {
+                    promotedInFlight = true
+                }
+                silentMainActive = false
+                when {
+                    promotedInFlight -> {
+                        if (_silentVerifyUiState.value.phase == SilentVerifyPhase.VERIFYING) {
+                            _silentVerifyUiState.value = SilentVerifyUiState()
+                        }
+                    }
+                    outcome == SilentOutcome.CLEARED -> {
+                        lastClearedAtElapsed = SystemClock.elapsedRealtime()
+                        interactiveChallengeSeenAt = 0L
+                        resetPreclearanceState()
+                        clearPromotableChallenge(unloadSession = false)
+                        runCatching {
+                            geckoBridges[view]?.stopPreclearanceAssist()
+                            view.session?.stop()
+                            view.session?.loadUri("about:blank")
+                        }
+                        showSilentVerifySucceededBanner(startedAt, reason)
+                    }
+                    (outcome == SilentOutcome.TIMEOUT && (silentMainInChallengeTitle || silentMainSawChallenge) && !silentMainLoadFailed) -> {
+                        parkedForManualPromotion = true
+                        interactiveChallengeSeenAt = SystemClock.elapsedRealtime()
+                        interactiveChallengeNetworkGeneration = networkGenerationProvider?.invoke() ?: -1L
+                        armPromotableChallenge(
+                            staleClearances = silentMainStaleClearances + staleClearances,
+                            sawChallenge = silentMainSawChallenge || silentMainInChallengeTitle,
+                            pageLoaded = silentMainPageLoaded,
+                            titleShownAt = silentMainTitleShownAt,
+                            startedAt = startedAt,
+                            reason = reason,
+                        )
+                    }
+                    else -> {
+                        resetPreclearanceState()
+                        clearPromotableChallenge(unloadSession = false)
+                        runCatching {
+                            geckoBridges[view]?.stopPreclearanceAssist()
+                            view.session?.stop()
+                            view.session?.loadUri("about:blank")
+                        }
+                        if (_silentVerifyUiState.value.phase != SilentVerifyPhase.NEEDS_MANUAL) {
+                            _silentVerifyUiState.value = SilentVerifyUiState()
+                        }
+                    }
+                }
+            }
+        }
+
+        lastSilentOutcome = outcome
+        val cleared = outcome == SilentOutcome.CLEARED
+        diagnostics.log(
+            "离屏 GeckoView 静默补签 ${if (cleared) "成功" else if (promotedInFlight) "已原地升格至前台" else if (parkedForManualPromotion) "转人工并保留预热态" else "未通过(${outcome.name})"}" +
+                " 耗时=${SystemClock.elapsedRealtime() - startedAt}ms",
+        )
+        return AttachmentPrewarmResult(cleared = cleared)
     }
 
     /** 附件下载专用预热：利用 Headless Gecko 对目标 URL 过盾并直接捕获重定向直链或外部下载流。 */
@@ -4864,6 +5628,22 @@ class BrowserSession(
         const val POLL_INTERVAL_MS = 700L
         /** 无头静默补签总等待预算，耗尽后交由可见验证页处理。 */
         const val HEADLESS_REVALIDATE_MAX_MS = 14_000L
+        /** 已缓存站点公开 Turnstile sitekey 时，离屏静默预签等待预算（覆盖 6~13s 签发 + 1.5s 稳定期）。 */
+        const val PRECLEARANCE_SILENT_MAX_MS = 16_000L
+        /** Preclearance 获发 token 后预留的 Cookie 落盘与稳定定稿窗口。 */
+        const val PRECLEARANCE_TOKEN_GRACE_MS = 3_500L
+        /** 离屏真实视口确认停在交互式挑战组件后，转为待点选原地升格态的静默宽限期。 */
+        const val SILENT_INTERACTIVE_GRACE_MS = 6_500L
+        /** Preclearance 辅助退出后，提前转为待点选原地升格态的静默宽限期。 */
+        const val SILENT_INTERACTIVE_AFTER_PRECLEARANCE_STOP_MS = 4_500L
+        const val MAX_PRECLEARANCE_INJECTIONS = 2
+        const val MAX_PRECLEARANCE_DOC_RETRIES = 3
+        /** 未捕获到 challenge-platform 完成信号时的最小凭据稳定窗口。 */
+        const val CF_UNCONFIRMED_SETTLE_MS = 4_500L
+        /** 预热待升格挑战页的最大保活时长（超时自动卸载回 about:blank）。 */
+        const val PROMOTABLE_CHALLENGE_TTL_MS = 90_000L
+        /** 静默自动过盾成功后胶囊短暂绿勾展示时长。 */
+        const val SILENT_SUCCESS_BANNER_MS = 1_400L
         /** 页面加载完成后的无凭据等待预算；耗尽仅表示验证结果未确认。 */
         const val HEADLESS_LOADED_WAIT_MS = 5_500L
         val HEADLESS_CHALLENGE_TITLE_REGEX = Regex(

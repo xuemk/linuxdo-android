@@ -1990,6 +1990,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val smartDohLatency = _smartDohLatency.asStateFlow()
 
+    val edgeIpState = container.dohCoordinator.edgeIpState
+    val silentVerifyUiState = browser.silentVerifyUiState
+
     private val _smartRouteSummary = MutableStateFlow(container.dohCoordinator.latestSmartSummary.get())
     val smartRouteSummary = _smartRouteSummary.asStateFlow()
 
@@ -10546,8 +10549,20 @@ fun openTopicSearch(topicId: Long, title: String) {
                 appendLine("网络安全状态: ${netState.summary} (vpn=${netState.isVpn}, proxy=${netState.isProxy}, vpnRoutesPublic=${netState.vpnRoutesPublicInternet}, bypassBlocked=${netState.vpnBypassBlocked}, physical=${netState.physicalNetworkHandle != 0L})")
                 appendLine("出口策略: yieldToSystem=${netState.shouldYieldToSystem(forceOverProxy)}, bypassVpnWithPhysical=${netState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)}, keepDohInVpn=${netState.isBlockedVpnKeepingDoh(forceOverProxy)}")
             }
-            appendLine("DoH: ${if (_dohEnabled.value) "开启" else "关闭"}，当前节点 ${selectedDoh?.name ?: "-"} (${runCatching { Uri.parse(_selectedDohServerUrl.value).host }.getOrNull() ?: "-"})")
+            val selectedHost = runCatching { Uri.parse(_selectedDohServerUrl.value).host }.getOrNull() ?: "-"
+            val activeDoh = container.dohCoordinator.activeServer
+            val activeHost = runCatching { Uri.parse(activeDoh.url).host }.getOrNull() ?: "-"
+            if (_dohEnabled.value && selectedDoh != null && selectedDoh.id != activeDoh.id) {
+                appendLine("DoH: 开启，配置节点 ${selectedDoh.name} ($selectedHost)，实际活跃 ${activeDoh.name} ($activeHost)")
+            } else {
+                val displayName = (if (_dohEnabled.value) activeDoh.name else selectedDoh?.name) ?: "-"
+                val displayHost = if (_dohEnabled.value) activeHost else selectedHost
+                appendLine("DoH: ${if (_dohEnabled.value) "开启" else "关闭"}，当前节点 $displayName ($displayHost)")
+            }
             appendLine("DoH 策略: 自动切换=${_dohAutoFailover.value}，代理环境保持 DoH=$forceOverProxy，智能线路=${_smartRouteMode.value}，${_smartRouteSummary.value.ifBlank { "无评估摘要" }}")
+            val edge = edgeIpState.value
+            val edgeLat = edge.latencyMs?.let { "${it}ms" } ?: "-"
+            appendLine("边缘对齐: ${if (edge.aligned) "已对齐" else "未对齐"}，当前IP=${edge.activeIp ?: "-"} ($edgeLat)，${edge.summary.ifBlank { "-" }}")
             appendLine("Gecko: ${runCatching { org.linuxdo.android.net.gecko.GeckoManager.runtimeNetworkSummary(context) }.getOrDefault("不可用")}")
             appendLine("请求通道: ${ui.path.label}")
             appendLine("登录状态: ${if (ui.username != null) "已登录" else "未登录"}，界面 ${ui.screen}")
@@ -11594,6 +11609,25 @@ fun openTopicSearch(topicId: Long, title: String) {
         viewModelScope.launch { enterWebScreen(Screen.Verify, "阅读同步 CF 风控", probePath) }
     }
 
+    /** 将在途或预热等待中的离屏安全验证原地切到前台，零二次请求直达验证界面。 */
+    fun promoteSilentVerification(fromReadSync: Boolean = false) {
+        if (_state.value.screen == Screen.Verify) return
+        if (fromReadSync || _readSyncVerifyBanner.value) {
+            verificationFromReadSync = true
+        }
+        viewModelScope.launch {
+            enterWebScreen(Screen.Verify, "用户点击验证胶囊进入前台", readSyncVerificationProbePath)
+        }
+    }
+
+    /** 收起顶部静默/预热验证胶囊并清理未升格的离屏预热页。 */
+    fun dismissSilentVerifyCapsule() {
+        browser.dismissSilentVerifyUi()
+        if (_readSyncVerifyBanner.value) {
+            dismissReadSyncVerifyBanner()
+        }
+    }
+
     /** 登录后补签首次 cf_clearance：复用 verificationFromReadSync 屏蔽零凭据 GET 旁路误收口，确保拿到真实凭据再返回。 */
     private fun openLoginClearanceVerification(source: String) {
         verificationFromReadSync = true
@@ -11704,7 +11738,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             if (attempt != verificationAttempt || _state.value.screen != Screen.Verify ||
                 store.sessionGeneration != verificationSessionGeneration || store.currentUserId() != verificationUserId) return@launch
             store.requireVerification()
-            browser.beginInteractiveVerification()
+            browser.beginInteractiveVerification(forceReload = true)
         }
     }
 

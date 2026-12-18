@@ -248,8 +248,12 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         if (trimmed.isEmpty() || trimmed == "-") return
         val isFingerprint = trimmed.length == 6 && trimmed.all { it in '0'..'9' || it in 'a'..'f' }
         val fp = if (isFingerprint) trimmed else org.linuxdo.android.net.NetDiagnostics.fingerprint(trimmed)
+        val hash = if (isFingerprint) null else authTokenHash(trimmed)
         val firstChallenge = synchronized(challengedClearanceLock) {
-            val first = fp != "-" && !challengedClearanceFps.contains(fp)
+            val alreadyRevoked = revokedClearanceHashesLocked().any { revoked ->
+                if (hash != null) revoked == hash else (fp != "-" && revoked.startsWith(fp))
+            }
+            val first = !alreadyRevoked && fp != "-" && !challengedClearanceFps.contains(fp)
             if (!isFingerprint) {
                 if (!challengedClearances.contains(trimmed)) {
                     if (challengedClearances.size >= MAX_CHALLENGED_CLEARANCES) {
@@ -263,7 +267,9 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 }
             }
             if (fp != "-" && !challengedClearanceFps.contains(fp)) {
-                challengedClearancePauseUntil = SystemClock.elapsedRealtime() + CHALLENGED_CLEARANCE_PAUSE_MS
+                if (!alreadyRevoked) {
+                    challengedClearancePauseUntil = SystemClock.elapsedRealtime() + CHALLENGED_CLEARANCE_PAUSE_MS
+                }
                 if (challengedClearanceFps.size >= MAX_CHALLENGED_CLEARANCES) {
                     val it = challengedClearanceFps.iterator()
                     if (it.hasNext()) {
@@ -331,6 +337,39 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             .distinct()
             .toMutableList()
             .also { revokedClearanceHashes = it }
+
+    /**
+     * 缓存站点公开嵌入的 Turnstile sitekey（仅接受非挑战源站页面提取到的唯一合规 key），
+     * 供离屏/前台挑战页在加载时发起 `interaction-only` Preclearance 预签，降低切网后手动点选频率。
+     */
+    fun savePublicTurnstileSitekey(sitekey: String?, source: String): Boolean {
+        val clean = sitekey?.trim().orEmpty()
+        if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return false
+        val changed = synchronized(publicTurnstileLock) {
+            val prev = plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)
+            plainPrefs.edit()
+                .putString(KEY_PUBLIC_TURNSTILE_SITEKEY, clean)
+                .putLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, System.currentTimeMillis())
+                .apply()
+            prev != clean
+        }
+        if (changed) {
+            org.linuxdo.android.net.NetDiagnostics.log(
+                "[Turnstile配置] 已缓存公开 sitekey (${clean.take(10)}…, 来源=$source)",
+            )
+        }
+        return true
+    }
+
+    /** 读取仍在 24 小时有效期内的站点公开 Turnstile sitekey，无效或过期返回 null。 */
+    fun getPublicTurnstileSitekey(nowMs: Long = System.currentTimeMillis()): String? =
+        synchronized(publicTurnstileLock) {
+            val clean = plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)?.trim().orEmpty()
+            val savedAt = plainPrefs.getLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, 0L)
+            if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return@synchronized null
+            if (nowMs - savedAt !in 0L until PUBLIC_TURNSTILE_SITEKEY_TTL_MS) return@synchronized null
+            clean
+        }
 
     /** 验证前在主线程记录全部旧值，包含重复 Cookie 与已判废值，不能使用已过滤的有效值作为基线。 */
     fun cfClearancesForVerification(): Set<String> {
@@ -2013,6 +2052,11 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         private const val MAX_CHALLENGED_CLEARANCES = 16
         private const val MAX_REVOKED_CLEARANCES = 32
         private const val KEY_REVOKED_CLEARANCES = "revoked_cf_clearance_hashes_v1"
+        private const val KEY_PUBLIC_TURNSTILE_SITEKEY = "public_turnstile_sitekey_v1"
+        private const val KEY_PUBLIC_TURNSTILE_SITEKEY_AT = "public_turnstile_sitekey_at_v1"
+        private const val PUBLIC_TURNSTILE_SITEKEY_TTL_MS = 24 * 3_600_000L
+        private val PUBLIC_TURNSTILE_SITEKEY_REGEX = Regex("^0x4[0-9A-Za-z_-]{12,72}$")
+        private val publicTurnstileLock = Any()
         private const val CHALLENGED_CLEARANCE_PAUSE_MS = 60_000L
         private const val MAX_REASONABLE_CF_CLEARANCE_TTL_MS = 7 * 86_400_000L
 

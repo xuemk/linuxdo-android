@@ -567,12 +567,27 @@ object GeckoManager {
         .map { (_, value) -> value }
         .toSet()
 
-    /** 合并读取 Gecko 内存/响应头实时 cf_clearance 与 SQLite 持久库，消除落盘延迟。 */
-    suspend fun liveCfClearances(context: Context): Set<String> {
-        val fromMemory = runCatching { GeckoAuthBridge.readMainSiteCfClearances(context) }.getOrDefault(emptyList())
+    data class LiveChallengeSnapshot(
+        val clearances: Set<String>,
+        val challengeCompletedAtMs: Long = 0L,
+        val headerClearanceAtMs: Long = 0L,
+    )
+
+    /** 单次 IPC 合并读取 Gecko 内存/响应头实时 cf_clearance、挑战完成时间与 SQLite 持久库。 */
+    suspend fun liveChallengeSnapshot(context: Context): LiveChallengeSnapshot {
+        val snapshot = runCatching { GeckoAuthBridge.readMainSiteChallengeSnapshot(context) }
+            .getOrDefault(GeckoAuthBridge.MainSiteChallengeSnapshot())
         val fromDb = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { cfClearancesFromDb(context) }
-        return (fromMemory + fromDb).filter { it.isNotBlank() }.toSet()
+        return LiveChallengeSnapshot(
+            clearances = (snapshot.clearances + fromDb).filter { it.isNotBlank() }.toSet(),
+            challengeCompletedAtMs = snapshot.challengeCompletedAtMs,
+            headerClearanceAtMs = snapshot.headerClearanceAtMs,
+        )
     }
+
+    /** 合并读取 Gecko 内存/响应头实时 cf_clearance 与 SQLite 持久库，消除落盘延迟。 */
+    suspend fun liveCfClearances(context: Context): Set<String> =
+        liveChallengeSnapshot(context).clearances
 
     private fun readCookiesFromDb(context: Context): List<Pair<String, String>> {
         val result = mutableListOf<Pair<String, String>>()

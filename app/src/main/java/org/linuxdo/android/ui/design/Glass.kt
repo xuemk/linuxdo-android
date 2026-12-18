@@ -65,6 +65,9 @@ val LocalHazeState = staticCompositionLocalOf<HazeState?> { null }
 /** 列表右下角悬浮球与暂存胶囊的静止态透明度（默认 18%，支持用户在设置中调节）。 */
 val LocalFloatingBallIdleAlpha = compositionLocalOf { 0.18f }
 
+/** 顶层互斥安全/熔断提示条占据的底部安全坐标（相对系统状态栏下方，未显示时为 0.dp），供列表页新话题胶囊动态下移避让。 */
+val LocalTopOverlayBottomDp = compositionLocalOf { 0.dp }
+
 /** 把这个元素的内容登记为模糊背景源。磨玻璃未启用时不做任何事，避免多余的图层录制。 */
 @Composable
 fun Modifier.appGlassSource(state: HazeState?): Modifier =

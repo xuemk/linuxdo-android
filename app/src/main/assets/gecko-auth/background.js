@@ -7,6 +7,8 @@ const responseSyncTabs = new Set();
 const authOnlyTabs = new Set();
 const authRequestSessions = new Map();
 let latestHeaderCfClearance = "";
+let lastHeaderClearanceAt = 0;
+let lastChallengePlatformCompletedAt = 0;
 
 function isForumUrl(value) {
   try {
@@ -144,6 +146,7 @@ browser.webRequest.onHeadersReceived.addListener(async details => {
         const value = pair.slice(separator + 1).trim();
         if (name.toLowerCase() === "cf_clearance" && value) {
           latestHeaderCfClearance = value;
+          lastHeaderClearanceAt = Date.now();
         }
         if (name === "_t") authHeaders.push(line);
       }
@@ -178,7 +181,17 @@ browser.webRequest.onHeadersReceived.addListener(async details => {
 }, { urls: [FORUM_ORIGIN + "/*"] }, ["blocking", "responseHeaders"]);
 
 const forgetAuthRequest = details => authRequestSessions.delete(details.requestId);
-browser.webRequest.onCompleted.addListener(forgetAuthRequest, { urls: [FORUM_ORIGIN + "/*"] });
+browser.webRequest.onCompleted.addListener(details => {
+  forgetAuthRequest(details);
+  if (
+    isForumUrl(details.url) &&
+    details.url.includes("/cdn-cgi/challenge-platform/") &&
+    details.statusCode >= 200 &&
+    details.statusCode < 400
+  ) {
+    lastChallengePlatformCompletedAt = Date.now();
+  }
+}, { urls: [FORUM_ORIGIN + "/*"] });
 browser.webRequest.onErrorOccurred.addListener(forgetAuthRequest, { urls: [FORUM_ORIGIN + "/*"] });
 browser.tabs.onRemoved.addListener(tabId => {
   isolatedAuthTabs.delete(tabId);
@@ -339,11 +352,15 @@ function connectCookieControl() {
       try {
         if (request.command === "clearSiteCookies") {
           latestHeaderCfClearance = "";
+          lastHeaderClearanceAt = 0;
+          lastChallengePlatformCompletedAt = 0;
           const cookies = await cookiesInStore("firefox-default");
           for (const cookie of cookies) await removeCookie(cookie, "firefox-default");
           port.postMessage({ id: request.id, value: true });
         } else if (request.command === "prepareTargetChallenge") {
           latestHeaderCfClearance = "";
+          lastHeaderClearanceAt = 0;
+          lastChallengePlatformCompletedAt = 0;
           const store = "firefox-default";
           const scope = { storeId: store };
           const cookies = await cookiesInStore(store);
@@ -374,7 +391,13 @@ function connectCookieControl() {
           if (latestHeaderCfClearance && !values.includes(latestHeaderCfClearance)) {
             values.push(latestHeaderCfClearance);
           }
-          port.postMessage({ id: request.id, value: true, clearances: values });
+          port.postMessage({
+            id: request.id,
+            value: true,
+            clearances: values,
+            challengeCompletedAt: lastChallengePlatformCompletedAt,
+            headerClearanceAt: lastHeaderClearanceAt
+          });
         } else if (request.command === "setBypassProxy") {
           const applied = updateBypassProxy(request.mode != null ? request.mode : request.port, request.port);
           port.postMessage({ id: request.id, value: applied });
@@ -427,6 +450,9 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
     case "cookies":
       return cookies;
     case "clearCf":
+      latestHeaderCfClearance = "";
+      lastHeaderClearanceAt = 0;
+      lastChallengePlatformCompletedAt = 0;
       for (const cookie of cookies.filter(cookie => cookie.name === "cf_clearance")) await remove(cookie);
       return true;
     case "prepareAuth": {

@@ -32,6 +32,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -118,6 +119,7 @@ import org.linuxdo.android.ui.SavedTopicsLayersIcon
 import org.linuxdo.android.ui.UNIFIED_FLOATING_PILL_IDLE_ALPHA
 import org.linuxdo.android.ui.design.LocalFloatingBallIdleAlpha
 import org.linuxdo.android.ui.design.LocalHazeState
+import org.linuxdo.android.ui.design.LocalTopOverlayBottomDp
 import org.linuxdo.android.ui.design.detectHoldToDragGesture
 import org.linuxdo.android.ui.design.appFloatingGlassEffect
 import org.linuxdo.android.ui.design.appGlassEffect
@@ -1061,6 +1063,18 @@ fun TopicListScreen(
                     label = "incomingBannerAlpha",
                 )
                 var lastApplyIncomingClickTime by remember { mutableLongStateOf(0L) }
+                val topOverlayBottomDp = LocalTopOverlayBottomDp.current
+                val baseIncomingTop = if (onBack == null) 58.dp else IosMetrics.navBarHeight + 8.dp
+                val targetIncomingTop = if (topOverlayBottomDp > 0.dp) {
+                    maxOf(baseIncomingTop, topOverlayBottomDp + 4.dp)
+                } else {
+                    baseIncomingTop
+                }
+                val incomingBannerTop by animateDpAsState(
+                    targetValue = targetIncomingTop,
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    label = "incomingBannerTop",
+                )
 
                 AnimatedVisibility(
                     visible = effectiveState.incomingTopicIds.isNotEmpty(),
@@ -1068,7 +1082,7 @@ fun TopicListScreen(
                     exit = fadeOut(tween(150)) + slideOutVertically(tween(200)) { -it },
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = if (onBack == null) 58.dp else IosMetrics.navBarHeight + 8.dp),
+                        .padding(top = incomingBannerTop),
                 ) {
                     IncomingTopicsBanner(
                         count = effectiveState.incomingTopicIds.size,

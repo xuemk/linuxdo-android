@@ -2213,6 +2213,8 @@ fun SettingsScreen(
     smartDirectLatency: Long? = null,
     smartDohLatency: Long? = null,
     smartRouteSummary: String = "",
+    edgeIpState: org.linuxdo.android.net.DohFailoverCoordinator.EdgeIpConsistencyState =
+        org.linuxdo.android.net.DohFailoverCoordinator.EdgeIpConsistencyState(),
     isSmartEvaluating: Boolean = false,
     onEvaluateSmartRoute: () -> Unit = {},
     onAddCustomDohServer: (url: String, name: String) -> Unit = { _, _ -> },
@@ -3846,6 +3848,63 @@ fun SettingsScreen(
                             color = IosTheme.colors.secondaryLabel,
                             modifier = Modifier.padding(top = 6.dp, start = 2.dp),
                         )
+                    }
+
+                    if (edgeIpState.activeIp != null || edgeIpState.summary.isNotBlank()) {
+                        val edgeDotColor = when {
+                            edgeIpState.aligned -> if (IosTheme.colors.isDark) Color(0xFF30D158) else Color(0xFF2E7D32)
+                            edgeIpState.activeIp != null -> IosTheme.colors.accent
+                            else -> IosTheme.colors.secondaryLabel
+                        }
+                        val edgeStatusText = when {
+                            edgeIpState.aligned -> "边缘节点已对齐"
+                            edgeIpState.activeIp != null -> "内置节点兜底"
+                            else -> edgeIpState.summary.ifBlank { "系统网络" }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .background(IosTheme.colors.fieldBackground, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(edgeDotColor),
+                                )
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = edgeStatusText,
+                                    style = IosTheme.type.footnote.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                    color = IosTheme.colors.label,
+                                )
+                            }
+                            if (!edgeIpState.activeIp.isNullOrBlank()) {
+                                val latencySuffix = edgeIpState.latencyMs?.let { " · ${it}ms" } ?: ""
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(IosTheme.colors.card)
+                                        .border(0.5.dp, IosTheme.colors.separator.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                ) {
+                                    Text(
+                                        text = "${edgeIpState.activeIp}$latencySuffix",
+                                        style = IosTheme.type.footnote.copy(
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        color = IosTheme.colors.label,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -5923,6 +5982,7 @@ fun WebTopBar(
     retryEnabled: Boolean = true,
     retryRemainingSeconds: Long = 0L,
 ) {
+    val accent = IosTheme.colors.accent
     Box(
         Modifier
             .fillMaxWidth()
@@ -5930,22 +5990,36 @@ fun WebTopBar(
             .background(IosTheme.colors.card),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = if (screen == Screen.Login) "登录 linux.do" else "安全验证",
-            style = IosTheme.type.navTitle,
-            color = IosTheme.colors.label,
-        )
-        androidx.compose.material3.TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.CenterStart)) { Text("返回") }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            VerifyShieldCanvasIcon(color = accent, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = if (screen == Screen.Login) "登录 linux.do" else "安全验证",
+                style = IosTheme.type.navTitle,
+                color = IosTheme.colors.label,
+            )
+        }
+        androidx.compose.material3.TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.CenterStart)) {
+            Text("返回", fontSize = 15.sp, color = accent)
+        }
         androidx.compose.material3.TextButton(
             onClick = onRetry,
             enabled = retryEnabled,
             modifier = Modifier.align(Alignment.CenterEnd),
         ) {
             Text(
-                if (!retryEnabled && retryRemainingSeconds > 0L) "重试(${retryRemainingSeconds}s)"
-                else "重试",
+                text = if (!retryEnabled && retryRemainingSeconds > 0L) "重试(${retryRemainingSeconds}s)" else "重试",
+                fontSize = 15.sp,
+                color = if (retryEnabled) accent else IosTheme.colors.secondaryLabel,
             )
         }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(IosTheme.colors.separator.copy(alpha = 0.5f)),
+        )
     }
 }
 

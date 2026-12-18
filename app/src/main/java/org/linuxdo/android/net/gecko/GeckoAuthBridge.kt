@@ -201,6 +201,17 @@ class GeckoAuthBridge private constructor(
         return groups.keys.associateWith { result.optBoolean(it) }
     }
 
+    /** 在当前同源 CF 挑战页挂载站点公开 Turnstile widget 尝试 Preclearance 静默预签，不走 page.eval。 */
+    suspend fun injectPreclearanceAssist(sitekey: String): String =
+        JSONTokener(
+            request("injectPreclearanceAssist", JSONObject().put("sitekey", sitekey)),
+        ).nextValue()?.toString().orEmpty()
+
+    /** 安全卸载当前挑战页已挂载的 Preclearance Assist widget。 */
+    suspend fun stopPreclearanceAssist() {
+        runCatching { request("stopPreclearanceAssist") }
+    }
+
     /** 用 Gecko 自己的网络栈请求 /cdn-cgi/trace，供与 OkHttp 出口对照。 */
     suspend fun readEgressTrace(): String = JSONTokener(request("trace")).nextValue()?.toString().orEmpty()
 
@@ -239,6 +250,12 @@ class GeckoAuthBridge private constructor(
         session.webExtensionController.setMessageDelegate(extension, null, NATIVE_APP)
         port?.let(::retirePort)
     }
+
+    data class MainSiteChallengeSnapshot(
+        val clearances: List<String> = emptyList(),
+        val challengeCompletedAtMs: Long = 0L,
+        val headerClearanceAtMs: Long = 0L,
+    )
 
     companion object {
         private const val TAG = "GeckoAuthBridge"
@@ -523,20 +540,29 @@ class GeckoAuthBridge private constructor(
                 .put("cookies", JSONObject(cookies)),
         )?.optBoolean("value", false) == true
 
-        /** 优先从 Gecko 内存 Cookie 与响应头实时拦截记录中读取主站 cf_clearance，避免苦等 SQLite 异步落盘。 */
-        suspend fun readMainSiteCfClearances(context: Context): List<String> {
+        /** 优先从 Gecko 内存 Cookie 与响应头实时拦截记录中读取主站 cf_clearance 及挑战完成时间戳。 */
+        suspend fun readMainSiteChallengeSnapshot(context: Context): MainSiteChallengeSnapshot {
             val response = sendCookieControlCommand(
                 context,
                 JSONObject().put("command", "readCfClearances"),
                 timeoutMs = 2_500L,
-            ) ?: return emptyList()
-            val array = response.optJSONArray("clearances") ?: return emptyList()
-            return buildList {
+            ) ?: return MainSiteChallengeSnapshot()
+            val array = response.optJSONArray("clearances")
+            val values = if (array == null) emptyList() else buildList {
                 for (index in 0 until array.length()) {
                     array.optString(index).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
             }
+            return MainSiteChallengeSnapshot(
+                clearances = values,
+                challengeCompletedAtMs = response.optLong("challengeCompletedAt", 0L),
+                headerClearanceAtMs = response.optLong("headerClearanceAt", 0L),
+            )
         }
+
+        /** 优先从 Gecko 内存 Cookie 与响应头实时拦截记录中读取主站 cf_clearance，避免苦等 SQLite 异步落盘。 */
+        suspend fun readMainSiteCfClearances(context: Context): List<String> =
+            readMainSiteChallengeSnapshot(context).clearances
 
         /**
          * 同步 GeckoView 代理模式（系统默认 / 剥离系统代理直连物理网卡 / 本地物理中继兜底）。

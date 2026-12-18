@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -19,6 +20,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Spacer
@@ -101,6 +103,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -131,6 +134,8 @@ import org.linuxdo.android.ui.design.IosNavBar
 import org.linuxdo.android.ui.design.IosTheme
 import dev.chrisbanes.haze.HazeState
 import org.linuxdo.android.ui.design.LocalFloatingBallIdleAlpha
+import org.linuxdo.android.ui.design.LocalTopOverlayBottomDp
+import org.linuxdo.android.ui.design.appFloatingGlassEffect
 import org.linuxdo.android.ui.design.appGlassEffect
 import org.linuxdo.android.ui.design.appGlassSource
 import org.linuxdo.android.ui.nav.IosNavHost
@@ -201,14 +206,16 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
         }
     }
 
-    var verifyPageState by remember(showWeb) { mutableStateOf(BrowserSession.VerifyPageState.LOADING) }
+    var verifyPageState by remember(showWeb) {
+        mutableStateOf(if (showWeb) viewModel.verifyPageState() else BrowserSession.VerifyPageState.LOADING)
+    }
     var verifyRetryAllowed by remember(showWeb) { mutableStateOf(true) }
     var verifyRetryRemainingSec by remember(showWeb) { mutableStateOf(0L) }
     var verifyStallReason by remember(showWeb) { mutableStateOf<String?>(null) }
     val verificationProbeFeedback by viewModel.verificationProbeFeedback.collectAsStateWithLifecycle()
     LaunchedEffect(showWeb) {
         if (showWeb) {
-            verifyPageState = BrowserSession.VerifyPageState.LOADING
+            verifyPageState = viewModel.verifyPageState()
             launch {
                 // 验证页未确认需要人工交互前用原生加载层遮住 WebView；主框架报错（DoH 直连下连不上）
                 // 或数秒仍未加载完则换成异常提示。
@@ -228,6 +235,20 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
         }
     }
     val readSyncVerifyBanner by viewModel.readSyncVerifyBanner.collectAsStateWithLifecycle()
+    val silentVerifyUiState by viewModel.silentVerifyUiState.collectAsStateWithLifecycle()
+    var silentPillDelayElapsed by remember { mutableStateOf(false) }
+    LaunchedEffect(silentVerifyUiState.phase, silentVerifyUiState.startedAtElapsed) {
+        when (silentVerifyUiState.phase) {
+            BrowserSession.SilentVerifyPhase.VERIFYING -> {
+                silentPillDelayElapsed = false
+                delay(1_800L)
+                silentPillDelayElapsed = true
+            }
+            BrowserSession.SilentVerifyPhase.NEEDS_MANUAL,
+            BrowserSession.SilentVerifyPhase.SUCCEEDED -> silentPillDelayElapsed = true
+            BrowserSession.SilentVerifyPhase.IDLE -> silentPillDelayElapsed = false
+        }
+    }
     val challengeCircuitUntil by viewModel.challengeCircuitUntil.collectAsStateWithLifecycle()
     var challengeCircuitRemainingSec by remember { mutableStateOf(0L) }
     LaunchedEffect(challengeCircuitUntil) {
@@ -283,6 +304,7 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
                 onDismiss = { showShortcutDiagnosticsExport = false },
             )
         }
+        val mainHaze = remember(state.username) { HazeState() }
         Box(
             Modifier
                 .fillMaxSize()
@@ -292,34 +314,123 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
                 .imePadding()
                 .clipToBounds(),
         ) {
+            // 顶部单槽位互斥提示区：429 熔断 > 静默验证灵动胶囊（VERIFYING 满 1.8s / SUCCEEDED） > 手动验证融合卡片
+            val showCircuitBanner = challengeCircuitRemainingSec > 0L && state.screen == Screen.List
+            val showSilentCapsule = state.screen == Screen.List &&
+                challengeCircuitRemainingSec <= 0L &&
+                silentPillDelayElapsed &&
+                (silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.VERIFYING ||
+                    silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.SUCCEEDED)
+            val showVerifyPrompt = state.screen == Screen.List &&
+                challengeCircuitRemainingSec <= 0L &&
+                !showSilentCapsule &&
+                (readSyncVerifyBanner || (silentPillDelayElapsed && silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.NEEDS_MANUAL))
+            val activeTopOverlayKind = when {
+                showCircuitBanner -> 1
+                showSilentCapsule -> 2
+                showVerifyPrompt -> 3
+                else -> 0
+            }
+            var topOverlayHeightDp by remember(activeTopOverlayKind) { mutableStateOf(0.dp) }
+            val density = LocalDensity.current
+            val topOverlayFallbackHeight = when (activeTopOverlayKind) {
+                1, 3 -> 60.dp
+                2 -> 40.dp
+                else -> 0.dp
+            }
+            val topOverlayBottomDp = if (activeTopOverlayKind != 0) {
+                IosMetrics.navBarHeight + 8.dp + (if (topOverlayHeightDp > 0.dp) topOverlayHeightDp else topOverlayFallbackHeight)
+            } else {
+                0.dp
+            }
+
             // 验证期间保留导航的组合身份，返回后恢复原页面与滚动位置。
             if (state.username != null || state.screen == Screen.List) {
-                CompositionLocalProvider(LocalFloatingBallIdleAlpha provides floatingBallIdleAlpha) {
-                    key(state.username) { MainNavigation(state, viewModel, lifecycle) }
+                CompositionLocalProvider(
+                    LocalFloatingBallIdleAlpha provides floatingBallIdleAlpha,
+                    LocalTopOverlayBottomDp provides topOverlayBottomDp,
+                ) {
+                    key(state.username) { MainNavigation(state, viewModel, lifecycle, mainHaze) }
                 }
             }
 
             if (state.screen == Screen.Boot) BootScreen()
 
-            if (challengeCircuitRemainingSec > 0L && state.screen == Screen.List) {
+            if (showCircuitBanner) {
                 ChallengeCircuitBanner(
                     remainingSec = challengeCircuitRemainingSec,
                     onRetry = viewModel::retryAfterChallengeCircuit,
                     dark = dark,
+                    hazeState = mainHaze,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = IosMetrics.navBarHeight + 4.dp, start = 12.dp, end = 12.dp)
-                        .zIndex(1f),
+                        .padding(top = IosMetrics.navBarHeight + 8.dp, start = 14.dp, end = 14.dp)
+                        .widthIn(max = 460.dp)
+                        .onSizeChanged { if (activeTopOverlayKind == 1 && it.height > 0) topOverlayHeightDp = with(density) { it.height.toDp() } }
+                        .zIndex(6f),
                 )
-            } else if (readSyncVerifyBanner && state.screen == Screen.List) {
+            }
+
+            AnimatedVisibility(
+                visible = showSilentCapsule,
+                enter = slideInVertically(
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                    initialOffsetY = { -it - 24 },
+                ) + fadeIn(animationSpec = tween(durationMillis = 220)),
+                exit = slideOutVertically(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    targetOffsetY = { -it - 24 },
+                ) + fadeOut(animationSpec = tween(durationMillis = 160)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = IosMetrics.navBarHeight + 8.dp, start = 16.dp, end = 16.dp)
+                    .zIndex(6f),
+            ) {
+                SilentVerifyCapsule(
+                    uiState = silentVerifyUiState,
+                    onPromote = { viewModel.promoteSilentVerification(fromReadSync = readSyncVerifyBanner) },
+                    hazeState = mainHaze,
+                    modifier = Modifier.onSizeChanged {
+                        if (activeTopOverlayKind == 2 && it.height > 0) {
+                            topOverlayHeightDp = with(density) { it.height.toDp() }
+                        }
+                    },
+                )
+            }
+
+            AnimatedVisibility(
+                visible = showVerifyPrompt,
+                enter = slideInVertically(
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                    initialOffsetY = { -it - 24 },
+                ) + fadeIn(animationSpec = tween(durationMillis = 220)),
+                exit = slideOutVertically(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    targetOffsetY = { -it - 24 },
+                ) + fadeOut(animationSpec = tween(durationMillis = 160)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = IosMetrics.navBarHeight + 8.dp, start = 14.dp, end = 14.dp)
+                    .widthIn(max = 460.dp)
+                    .zIndex(6f),
+            ) {
                 ReadSyncVerifyBanner(
-                    onVerify = viewModel::openReadSyncVerification,
-                    onDismiss = viewModel::dismissReadSyncVerifyBanner,
+                    promotableReady = silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.NEEDS_MANUAL && silentVerifyUiState.promotableReady,
+                    onVerify = {
+                        if (silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.NEEDS_MANUAL) {
+                            viewModel.promoteSilentVerification(fromReadSync = true)
+                        } else {
+                            viewModel.openReadSyncVerification()
+                        }
+                    },
+                    onDismiss = viewModel::dismissSilentVerifyCapsule,
                     dark = dark,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = IosMetrics.navBarHeight + 4.dp, start = 12.dp, end = 12.dp)
-                        .zIndex(1f),
+                    hazeState = mainHaze,
+                    modifier = Modifier.onSizeChanged {
+                        if (activeTopOverlayKind == 3 && it.height > 0) {
+                            topOverlayHeightDp = with(density) { it.height.toDp() }
+                        }
+                    },
                 )
             }
 
@@ -475,80 +586,286 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
     }
 }
 
-/** 挑战型 429 熔断期间的提示条：自动请求已全部暂停，「重试」每分钟最多放行一次前台探测。 */
+/** 挑战型 429 熔断期间的磨玻璃提示条：自动请求已全部暂停，「重试」每分钟最多放行一次前台探测。 */
 @Composable
 private fun ChallengeCircuitBanner(
     remainingSec: Long,
     onRetry: () -> Unit,
     dark: Boolean,
+    hazeState: HazeState? = null,
     modifier: Modifier = Modifier,
 ) {
-    val warnBg = if (dark) Color(0xFF3A2E12) else Color(0xFFFEF3C7)
-    val warnText = if (dark) Color(0xFFFDE68A) else Color(0xFF92400E)
-    val warnBtn = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
+    val warnAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFD97706)
     val minutes = remainingSec / 60L
     val seconds = remainingSec % 60L
     val countdown = if (minutes > 0L) "${minutes}分${seconds}秒" else "${seconds}秒"
+    val cardShape = RoundedCornerShape(16.dp)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(warnBg)
-            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            .shadow(10.dp, cardShape, ambientColor = warnAccent.copy(alpha = 0.16f))
+            .appFloatingGlassEffect(hazeState, cardShape)
+            .padding(start = 12.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(warnAccent.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            VerifyShieldCanvasIcon(color = warnAccent, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(10.dp))
         Text(
-            text = "站点暂时限制访问，已暂停自动刷新（约 $countdown 后恢复）。可稍后重试或切换网络",
-            color = warnText,
+            text = "站点暂时限制访问，约 $countdown 后恢复，可重试或切换网络",
+            color = IosTheme.colors.label,
             fontSize = 13.sp,
             lineHeight = 18.sp,
             modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = onRetry) {
-            Text("重试", fontSize = 13.sp, color = warnBtn, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.width(8.dp))
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(9.dp))
+                .background(warnAccent.copy(alpha = 0.16f))
+                .clickable(onClick = onRetry)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("重试", fontSize = 12.5.sp, color = warnAccent, fontWeight = FontWeight.SemiBold)
         }
     }
 }
 
-/** 阅读同步被 CF 风控时的提示条：点击进入验证页，关闭则 10 分钟内不再提示。 */
+/** 离屏静默过盾灵动悬浮胶囊：仅在静默校验耗时 > 1.8s 或通过瞬时反馈时现身，不遮挡主列表。 */
+@Composable
+private fun SilentVerifyCapsule(
+    uiState: BrowserSession.SilentVerifyUiState,
+    onPromote: () -> Unit,
+    hazeState: HazeState? = null,
+    modifier: Modifier = Modifier,
+) {
+    val accent = IosTheme.colors.accent
+    val successGreen = if (IosTheme.colors.isDark) Color(0xFF30D158) else Color(0xFF2E7D32)
+    val pillShape = RoundedCornerShape(50)
+    val infiniteTransition = rememberInfiniteTransition(label = "silent-verify-ring")
+    val ringAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1150, easing = LinearEasing), RepeatMode.Restart),
+        label = "ringAngle",
+    )
+
+    Box(
+        modifier = modifier
+            .shadow(12.dp, pillShape, ambientColor = accent.copy(alpha = 0.22f))
+            .appFloatingGlassEffect(hazeState, pillShape)
+            .clickable(enabled = uiState.phase == BrowserSession.SilentVerifyPhase.VERIFYING, onClick = onPromote)
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+    ) {
+        AnimatedContent(
+            targetState = uiState.phase,
+            transitionSpec = {
+                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+            },
+            label = "silentVerifyCapsulePhase",
+        ) { phase ->
+            when (phase) {
+                BrowserSession.SilentVerifyPhase.SUCCEEDED -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(successGreen.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Canvas(Modifier.size(13.dp)) {
+                                drawPath(
+                                    path = Path().apply {
+                                        moveTo(size.width * 0.18f, size.height * 0.52f)
+                                        lineTo(size.width * 0.42f, size.height * 0.76f)
+                                        lineTo(size.width * 0.84f, size.height * 0.26f)
+                                    },
+                                    color = successGreen,
+                                    style = Stroke(width = 2.2f * density, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "安全验证已通过",
+                            style = IosTheme.type.footnote.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                            color = IosTheme.colors.label,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                    }
+                }
+                else -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(accent.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Canvas(Modifier.size(22.dp)) {
+                                drawArc(
+                                    color = accent.copy(alpha = 0.20f),
+                                    startAngle = 0f,
+                                    sweepAngle = 360f,
+                                    useCenter = false,
+                                    style = Stroke(width = 1.6f * density),
+                                )
+                                drawArc(
+                                    color = accent,
+                                    startAngle = ringAngle,
+                                    sweepAngle = 110f,
+                                    useCenter = false,
+                                    style = Stroke(width = 1.8f * density, cap = StrokeCap.Round),
+                                )
+                            }
+                            VerifyShieldCanvasIcon(color = accent, modifier = Modifier.size(12.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "正在自动安全验证…",
+                            style = IosTheme.type.footnote.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                            color = IosTheme.colors.label,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(accent.copy(alpha = 0.13f))
+                                .clickable(onClick = onPromote)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "查看",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = accent,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 自绘盾牌矢量徽标，确保深浅色与六套皮肤下边缘清晰锐利。 */
+@Composable
+internal fun VerifyShieldCanvasIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val shield = Path().apply {
+            moveTo(w * 0.50f, h * 0.08f)
+            lineTo(w * 0.86f, h * 0.23f)
+            lineTo(w * 0.86f, h * 0.51f)
+            cubicTo(w * 0.86f, h * 0.74f, w * 0.69f, h * 0.88f, w * 0.50f, h * 0.94f)
+            cubicTo(w * 0.31f, h * 0.88f, w * 0.14f, h * 0.74f, w * 0.14f, h * 0.51f)
+            lineTo(w * 0.14f, h * 0.23f)
+            close()
+        }
+        drawPath(
+            path = shield,
+            color = color,
+            style = Stroke(width = 1.8f * density, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+    }
+}
+
+/** 阅读同步或离屏预热待交互验证的磨玻璃浮卡：支持直接零重载原地升格验证。 */
 @Composable
 private fun ReadSyncVerifyBanner(
+    promotableReady: Boolean = false,
     onVerify: () -> Unit,
     onDismiss: () -> Unit,
     dark: Boolean,
+    hazeState: HazeState? = null,
     modifier: Modifier = Modifier,
 ) {
-    val warnBg = if (dark) Color(0xFF3A2E12) else Color(0xFFFEF3C7)
-    val warnText = if (dark) Color(0xFFFDE68A) else Color(0xFF92400E)
-    val warnBtn = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
+    val accent = IosTheme.colors.accent
+    val badgeAmber = if (dark) Color(0xFFF59E0B) else Color(0xFFD97706)
+    val cardShape = RoundedCornerShape(16.dp)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(warnBg)
+            .shadow(12.dp, cardShape, ambientColor = badgeAmber.copy(alpha = 0.14f))
+            .appFloatingGlassEffect(hazeState, cardShape)
             .clickable(onClickLabel = "进行安全验证", onClick = onVerify)
-            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = "阅读进度同步触发风控，需要完成 Cloudflare 安全验证",
-            color = warnText,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
-            modifier = Modifier.weight(1f),
-        )
-        TextButton(onClick = onVerify) {
-            Text("去验证", fontSize = 13.sp, color = warnBtn, fontWeight = FontWeight.Medium)
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(badgeAmber.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            VerifyShieldCanvasIcon(color = badgeAmber, modifier = Modifier.size(18.dp))
         }
-        TextButton(onClick = onDismiss) {
-            Text("忽略", fontSize = 13.sp, color = warnText)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = if (promotableReady) "安全验证已就绪" else "需要完成安全验证",
+                style = IosTheme.type.footnote.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                color = IosTheme.colors.label,
+                maxLines = 1,
+            )
+            Text(
+                text = if (promotableReady) "点击即刻点选完成，无需重新加载" else "阅读进度同步触发 Cloudflare 防护",
+                style = IosTheme.type.caption.copy(fontSize = 11.5.sp),
+                color = IosTheme.colors.secondaryLabel,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 1.dp),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .background(accent)
+                .clickable(onClick = onVerify)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("去验证", fontSize = 12.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.width(4.dp))
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "忽略",
+                tint = IosTheme.colors.secondaryLabel,
+                modifier = Modifier.size(15.dp),
+            )
         }
     }
 }
 
-/** 验证页加载层：加载中显示转圈；验证页打不开，或验证通过但 App 请求仍被拦截时提供重试。 */
+/** 验证页加载层：居中质感卡片呈现；验证页打不开，或验证通过但 App 请求仍被拦截时提供清晰诊断与重试。 */
 @Composable
 private fun VerifyLoadingLayer(
     state: BrowserSession.VerifyPageState,
@@ -559,10 +876,12 @@ private fun VerifyLoadingLayer(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier.padding(horizontal = 32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+    val accent = IosTheme.colors.accent
+    val warnColor = if (IosTheme.colors.isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
+    val cardShape = RoundedCornerShape(22.dp)
+    Box(
+        modifier = modifier.padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center,
     ) {
         val failure = when (state) {
             BrowserSession.VerifyPageState.STALLED -> "验证未完成" to (stallReason ?: "验证页面或组件尚未准备好，请检查网络后重试")
@@ -596,48 +915,96 @@ private fun VerifyLoadingLayer(
             }
             else -> null
         }
-        if (failure != null) {
-            Text(
-                text = failure.first,
-                style = IosTheme.type.navTitle,
-                color = IosTheme.colors.label,
-            )
-            Text(
-                text = failure.second,
-                color = IosTheme.colors.secondaryLabel,
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-            TextButton(onClick = onRetry, enabled = retryEnabled, modifier = Modifier.padding(top = 12.dp)) {
+
+        Column(
+            modifier = Modifier
+                .widthIn(max = 336.dp)
+                .fillMaxWidth()
+                .shadow(14.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.08f))
+                .clip(cardShape)
+                .background(IosTheme.colors.card)
+                .border(0.5.dp, IosTheme.colors.separator.copy(alpha = 0.45f), cardShape)
+                .padding(horizontal = 24.dp, vertical = 26.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            if (failure != null) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(warnColor.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    VerifyShieldCanvasIcon(color = warnColor, modifier = Modifier.size(24.dp))
+                }
+                Spacer(Modifier.height(14.dp))
                 Text(
-                    if (retryEnabled) "重试" else if (retryRemainingSeconds > 0L) "等待后重试 (${retryRemainingSeconds}s)" else "等待后重试",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
+                    text = failure.first,
+                    style = IosTheme.type.navTitle,
+                    color = IosTheme.colors.label,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                Text(
+                    text = failure.second,
+                    color = IosTheme.colors.secondaryLabel,
+                    fontSize = 13.5.sp,
+                    lineHeight = 20.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                Spacer(Modifier.height(18.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (retryEnabled) accent else IosTheme.colors.fieldBackground)
+                        .clickable(enabled = retryEnabled, onClick = onRetry)
+                        .padding(horizontal = 22.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (retryEnabled) "立即重试" else if (retryRemainingSeconds > 0L) "等待后重试 (${retryRemainingSeconds}s)" else "等待后重试",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (retryEnabled) Color.White else IosTheme.colors.secondaryLabel,
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = 0.10f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    IosActivityIndicator(diameter = 24.dp)
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = if (state == BrowserSession.VerifyPageState.CONFIRMING) "正在确认连接" else "安全验证准备中",
+                    style = IosTheme.type.navTitle,
+                    color = IosTheme.colors.label,
+                )
+                Text(
+                    text = if (state == BrowserSession.VerifyPageState.CONFIRMING) {
+                        when (feedback?.outcome) {
+                            TopicRepository.VerificationProbeOutcome.RATE_LIMITED ->
+                                if (retryRemainingSeconds > 0L) "触发请求速率限制，约 ${retryRemainingSeconds} 秒后自动重探连接。"
+                                else "站点暂时限流，正在等待后再检查连接。"
+                            TopicRepository.VerificationProbeOutcome.INCONCLUSIVE ->
+                                "连接复核暂未成功（${feedback.detail ?: "网络波动或超时"}），稍后会自动再试。"
+                            TopicRepository.VerificationProbeOutcome.CHALLENGED ->
+                                "App 请求仍被拦截（${feedback.detail ?: "需安全验证"}），正在换连重试确认。"
+                            else -> "正在确认 App 数据通道恢复，遇到限流时会自动等待复核。"
+                        }
+                    } else "正在通过加密直连通道加载安全验证组件…",
+                    color = IosTheme.colors.secondaryLabel,
+                    fontSize = 13.5.sp,
+                    lineHeight = 20.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.padding(top = 8.dp),
                 )
             }
-        } else {
-            IosActivityIndicator(diameter = 28.dp)
-            Text(
-                text = if (state == BrowserSession.VerifyPageState.CONFIRMING) {
-                    when (feedback?.outcome) {
-                        TopicRepository.VerificationProbeOutcome.RATE_LIMITED ->
-                            if (retryRemainingSeconds > 0L) "触发请求速率限制，约 ${retryRemainingSeconds} 秒后自动重探连接。"
-                            else "站点暂时限流，正在等待后再检查连接。"
-                        TopicRepository.VerificationProbeOutcome.INCONCLUSIVE ->
-                            "连接复核暂未成功（${feedback.detail ?: "网络波动或超时"}），稍后会自动再试。"
-                        TopicRepository.VerificationProbeOutcome.CHALLENGED ->
-                            "App 请求仍被拦截（${feedback.detail ?: "需安全验证"}），正在换连重试确认。"
-                        else -> "正在确认 App 连接。\n遇到限流时会等待后复核。"
-                    }
-                } else "正在连接安全验证服务…",
-                color = IosTheme.colors.secondaryLabel,
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                modifier = Modifier.padding(top = 12.dp),
-            )
         }
     }
 }
@@ -729,7 +1096,12 @@ private fun NativeWebLoginDialog(
 }
 
 @Composable
-private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: Lifecycle) {
+private fun MainNavigation(
+    state: UiState,
+    viewModel: MainViewModel,
+    lifecycle: Lifecycle,
+    mainHaze: HazeState,
+) {
     val stacks = MainTab.entries.associateWith { tab ->
         key(tab) { rememberSaveable(saver = NavStack.Saver) { NavStack(tab.root) } }
     }
@@ -740,8 +1112,6 @@ private fun MainNavigation(state: UiState, viewModel: MainViewModel, lifecycle: 
     var messageSubTab by rememberSaveable { mutableIntStateOf(0) } // 0: 通知(默认), 1: 聊天
     val holder = rememberSaveableStateHolder()
     val stack = stacks.getValue(selected)
-    // 主内容区登记为磨玻璃背景源，底栏与全局悬浮胶囊（兄弟节点）从这里采样。
-    val mainHaze = remember { HazeState() }
     // ── 平板 / 折叠屏左右分栏：窗口宽度 >= 680dp 且开关开启时，话题详情放进右栏 ──
     val splitLayoutEnabled by viewModel.splitLayoutEnabled.collectAsStateWithLifecycle()
     val splitPaneFraction by viewModel.splitPaneFraction.collectAsStateWithLifecycle()
@@ -2553,6 +2923,7 @@ private fun SettingsRoute(
     val smartDohLatency by viewModel.smartDohLatency.collectAsStateWithLifecycle()
     val smartRouteSummary by viewModel.smartRouteSummary.collectAsStateWithLifecycle()
     val isSmartEvaluating by viewModel.isSmartEvaluating.collectAsStateWithLifecycle()
+    val edgeIpState by viewModel.edgeIpState.collectAsStateWithLifecycle()
     val feedGraphicMode by viewModel.feedGraphicMode.collectAsStateWithLifecycle()
     val feedDisplayMode by viewModel.feedDisplayMode.collectAsStateWithLifecycle()
     val listCoverGuardMode by viewModel.listCoverGuardMode.collectAsStateWithLifecycle()
@@ -2642,6 +3013,7 @@ private fun SettingsRoute(
         smartDirectLatency = smartDirectLatency,
         smartDohLatency = smartDohLatency,
         smartRouteSummary = smartRouteSummary,
+        edgeIpState = edgeIpState,
         isSmartEvaluating = isSmartEvaluating,
         onEvaluateSmartRoute = viewModel::evaluateSmartRoute,
         onAddCustomDohServer = viewModel::addCustomDohServer,

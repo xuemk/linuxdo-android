@@ -102,10 +102,17 @@ fun buildSharedHttpClient(
             SessionHeaderInterceptor(
                 store,
                 userAgent,
-                transportLabel = when {
-                    dohTransport != null -> if (!store.isDohEnabled() || routeMode == NetworkRouteMode.DIRECT) "Anycast直连" else "DoH解析"
-                    dns != null -> "DoH-DNS"
-                    else -> "系统网络"
+                transportLabelProvider = {
+                    when {
+                        dohTransport != null -> when {
+                            !store.isDohEnabled() -> "Anycast直连"
+                            routeMode == NetworkRouteMode.DIRECT ->
+                                if (anycastPool?.isUsingDohAlignedWinner() == true) "DoH对齐直连" else "Anycast直连"
+                            else -> "DoH解析"
+                        }
+                        dns != null -> "DoH-DNS"
+                        else -> "系统网络"
+                    }
                 },
             ),
         )
@@ -235,7 +242,7 @@ fun buildBootstrapClient(bypassNetwork: android.net.Network? = null): OkHttpClie
 private class SessionHeaderInterceptor(
     private val store: SessionStore,
     private val userAgent: String,
-    private val transportLabel: String,
+    private val transportLabelProvider: () -> String,
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response = try {
         interceptSession(chain)
@@ -414,6 +421,7 @@ private class SessionHeaderInterceptor(
             } else {
                 "-"
             }
+            val transportLabel = transportLabelProvider()
             Log.i(
                 CF_TRACE_TAG,
                 "HTTP ${original.method} $encodedPath -> ${response.code}" +
@@ -426,7 +434,7 @@ private class SessionHeaderInterceptor(
                     " body=$bodyFeatures route=$transportLabel",
             )
         }
-        runCatching { NetDiagnostics.traceOkHttp(chain, outgoing, response, cookieHeader, rawWebCookieHeader, transportLabel) }
+        runCatching { NetDiagnostics.traceOkHttp(chain, outgoing, response, cookieHeader, rawWebCookieHeader, transportLabelProvider()) }
         if (isPublicStaticIcon || isCookielessAsset) {
             return response
         }

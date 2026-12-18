@@ -199,6 +199,7 @@ internal class MessageBusConfiguration(
     val preloadedCategoriesJson: String? = null,
     val preloadedTopTags: List<DiscourseTag> = emptyList(),
     val preloadedCustomEmojis: Map<String, String> = emptyMap(),
+    val publicTurnstileSitekey: String? = null,
 ) {
     val sendCookies: Boolean get() {
         val site = Config.BASE_URL.toHttpUrl()
@@ -308,6 +309,12 @@ internal fun parseMessageBusConfiguration(html: String): MessageBusConfiguration
         }
     }.getOrDefault(emptyMap())
 
+    val publicTurnstileSitekey = if (!html.contains("_cf_chl_opt")) {
+        runCatching { extractPublicTurnstileSitekey(document) }.getOrNull()
+    } else {
+        null
+    }
+
     return MessageBusConfiguration(
         baseUrl = baseUrl,
         sharedSessionKey = meta("shared_session_key"),
@@ -325,7 +332,64 @@ internal fun parseMessageBusConfiguration(html: String): MessageBusConfiguration
         preloadedCategoriesJson = categoriesJson,
         preloadedTopTags = topTags,
         preloadedCustomEmojis = customEmojis,
+        publicTurnstileSitekey = publicTurnstileSitekey,
     )
+}
+
+private val TURNSTILE_SITEKEY_VALUE_REGEX = Regex("^0x4[0-9A-Za-z_-]{12,72}$")
+private val TURNSTILE_RENDER_CALL_REGEX = Regex("""\bturnstile\s*\.\s*render\s*\(""")
+private val TURNSTILE_RENDER_KEY_REGEX =
+    Regex("""(?:["']sitekey["']|\bsitekey)\s*:\s*(["'])(0x4[0-9A-Za-z_-]{12,72})\1""")
+private val CONTENT_CONTAINER_TAGS = setOf("article", "blockquote", "pre", "code")
+
+/** 按与 FluxDO 同源的正文隔离规则提取首页公开 Turnstile sitekey，存在多个时不猜测。 */
+private fun extractPublicTurnstileSitekey(document: org.jsoup.nodes.Document): String? {
+    fun inContent(element: org.jsoup.nodes.Element): Boolean {
+        var cursor: org.jsoup.nodes.Element? = element
+        while (cursor != null) {
+            if (cursor.tagName().lowercase() in CONTENT_CONTAINER_TAGS ||
+                cursor.hasClass("cooked") ||
+                cursor.hasClass("post-stream")
+            ) {
+                return true
+            }
+            cursor = cursor.parent()
+        }
+        return false
+    }
+
+    val originUrl = Config.BASE_URL.toHttpUrl()
+    val providerPresent = document.select("script[src]").any { script ->
+        val rawSrc = script.attr("src").trim()
+        val resolved = rawSrc.takeIf { it.isNotEmpty() }?.let { originUrl.resolve(it) }
+        resolved != null && resolved.isHttps &&
+            resolved.host.equals("challenges.cloudflare.com", ignoreCase = true) &&
+            resolved.encodedPath.startsWith("/turnstile/")
+    }
+
+    val candidates = linkedSetOf<String>()
+    for (el in document.select("[data-sitekey], [data-cf-turnstile-sitekey]")) {
+        if (inContent(el)) continue
+        val hasCfAttr = el.hasAttr("data-cf-turnstile-sitekey")
+        if (providerPresent || hasCfAttr || el.hasClass("cf-turnstile") ||
+            el.id().contains("turnstile", ignoreCase = true)
+        ) {
+            val raw = el.attr("data-sitekey").ifBlank { el.attr("data-cf-turnstile-sitekey") }.trim()
+            if (TURNSTILE_SITEKEY_VALUE_REGEX.matches(raw)) candidates.add(raw)
+        }
+    }
+    for (script in document.select("script:not([src])")) {
+        if (inContent(script)) continue
+        val type = script.attr("type").trim().lowercase()
+        if (type.isNotEmpty() && type != "text/javascript" && type != "module") continue
+        val body = script.data()
+        if (!TURNSTILE_RENDER_CALL_REGEX.containsMatchIn(body)) continue
+        for (match in TURNSTILE_RENDER_KEY_REGEX.findAll(body)) {
+            val raw = match.groupValues[2].trim()
+            if (TURNSTILE_SITEKEY_VALUE_REGEX.matches(raw)) candidates.add(raw)
+        }
+    }
+    return candidates.singleOrNull()
 }
 
 @Serializable
@@ -2007,6 +2071,9 @@ class TopicRepository(
         generation: Long,
     ) {
         sessionStore?.saveCdnConfig(config.cdnUrl, config.s3CdnUrl, config.s3BaseUrl)
+        config.publicTurnstileSitekey?.let { sitekey ->
+            sessionStore?.savePublicTurnstileSitekey(sitekey, "首页预加载HTML")
+        }
         if (!config.currentUsername.isNullOrBlank() && config.gamificationScore != null) {
             saveCachedGamificationScore(config.currentUsername, config.gamificationScore)
         }

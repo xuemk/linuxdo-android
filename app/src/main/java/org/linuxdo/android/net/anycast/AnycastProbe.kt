@@ -15,6 +15,7 @@ import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.linuxdo.android.net.DohPresets
+import org.linuxdo.android.net.DohServer
 import org.linuxdo.android.net.DohTransport
 import org.linuxdo.android.net.NativeTunnelCore
 import org.linuxdo.android.net.TunnelConfig
@@ -121,16 +122,21 @@ object AnycastProbe {
         targetHost: String = TunnelConfig.DEFAULT_TARGET_HOST,
         network: Network? = null,
         onBypassDenied: (() -> Unit)? = null,
+        dohServer: DohServer = DohPresets.SHIHUANG_DOH,
     ): Boolean {
         val cleanIp = ip.trim()
         if (cleanIp.isEmpty()) return false
         val fixedAddr = runCatching {
             InetAddress.getByAddress(targetHost, InetAddress.getByName(cleanIp).address)
         }.getOrNull() ?: return false
-        // 回源校验沿用默认节点调整前一直在用的始皇节点，避免改默认 DoH 连带改变节点池校验行为。
+        val netHandle = network?.networkHandle ?: 0L
         val transport = runCatching {
-            DohTransport(DohPresets.SHIHUANG_DOH, networkHandle = network?.networkHandle ?: 0L)
-        }.getOrNull() ?: return false
+            DohTransport(dohServer, networkHandle = netHandle)
+        }.getOrElse {
+            if (dohServer != DohPresets.SHIHUANG_DOH) {
+                runCatching { DohTransport(DohPresets.SHIHUANG_DOH, networkHandle = netHandle) }.getOrNull()
+            } else null
+        } ?: return false
         return try {
             val builder = OkHttpClient.Builder()
                 .cookieJar(CookieJar.NO_COOKIES)

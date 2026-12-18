@@ -8,6 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -15,7 +18,11 @@ import okhttp3.Call
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.linuxdo.android.Config
+import org.linuxdo.android.net.anycast.AnycastPool
+import org.linuxdo.android.net.anycast.AnycastProbe
 import java.net.ConnectException
+import java.net.Inet4Address
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
@@ -100,6 +107,9 @@ class DohFailoverCoordinator(
         /** 验证页在某节点下点选后反复被重新挑战：6 小时内定时优选与故障切换都不再选它 */
         private const val VERIFY_LOOP_PENALTY_MS = 6 * 60 * 60 * 1000L
         private const val FOREGROUND_PROBE_DELAY_MS = 30_000L
+        /** DoH 边缘对齐极慢节点保护：超过 1.8s 且慢于内置常青节点 2.5 倍以上时放弃锁定，回退常青节点。 */
+        private const val MAX_ALIGNED_EDGE_LATENCY_MS = 1_800L
+        private const val MAX_ALIGNED_VS_EVERGREEN_RATIO = 2.5
     }
 
     private val generationCounter = AtomicLong(1L)
@@ -143,6 +153,24 @@ class DohFailoverCoordinator(
         }
     }
 
+    /**
+     * GeckoView 与 OkHttp 边缘节点一致性实时状态（供设置页展示与诊断日志核对）。
+     */
+    data class EdgeIpConsistencyState(
+        val aligned: Boolean = false,
+        val activeIp: String? = null,
+        val latencyMs: Long? = null,
+        val dohServerName: String = "",
+        val summary: String = "",
+    )
+
+    private val _edgeIpState = MutableStateFlow(EdgeIpConsistencyState())
+    val edgeIpState: StateFlow<EdgeIpConsistencyState> = _edgeIpState.asStateFlow()
+
+    /** 已通过 `/cdn-cgi/trace` 验证 `h=linux.do` 的 DoH 候选 IP 缓存，避免进程内重复探测。 */
+    private val verifiedDohOriginIps = ConcurrentHashMap<String, Boolean>()
+    private var edgeIpSyncJob: Job? = null
+
     /** 验证循环惩罚表：serverId -> 截止时间戳 */
     private val verifyLoopPenalties = ConcurrentHashMap<String, Long>()
     private var autoOptimizeJob: Job? = null
@@ -155,6 +183,7 @@ class DohFailoverCoordinator(
         effectiveServer = AtomicReference(initialServer)
         val initialEpoch = buildEpoch(generationCounter.get(), initialServer)
         currentEpoch = AtomicReference(initialEpoch)
+        scheduleConsistentEdgeIpSync(initialEpoch)
         if (store.isDohAutoOptimizeEnabled()) startAutoOptimize()
     }
 
@@ -175,6 +204,10 @@ class DohFailoverCoordinator(
 
     val currentClient: OkHttpClient
         get() = currentEpoch.get().client
+
+    /** 当前实际生效的 DoH 节点（含故障转移或定时优选切换后的运行时节点），供诊断展示。 */
+    val activeServer: DohServer
+        get() = effectiveServer.get()
 
     private fun shouldPauseDohForProxy(state: NetworkSecurityState = networkMonitor.detect()): Boolean =
         state.shouldYieldToSystem(store.isDohForceOverProxyEnabled())
@@ -270,6 +303,7 @@ class DohFailoverCoordinator(
 
                 // 回调通知外部客户端
                 onEpochChanged(newEpoch)
+                scheduleConsistentEdgeIpSync(newEpoch)
             }
         }
         return true
@@ -312,6 +346,7 @@ class DohFailoverCoordinator(
                 val retiredEpoch = currentEpoch.getAndSet(newEpoch)
                 retireEpochGracefully(retiredEpoch)
                 onEpochChanged(newEpoch)
+                scheduleConsistentEdgeIpSync(newEpoch)
                 Log.i(TAG, "用户手动切换节点至: ${server.name} (gen $newGen)")
             }
         }
@@ -335,6 +370,7 @@ class DohFailoverCoordinator(
                 val retiredEpoch = currentEpoch.getAndSet(newEpoch)
                 retireEpochGracefully(retiredEpoch)
                 onEpochChanged(newEpoch)
+                scheduleConsistentEdgeIpSync(newEpoch)
                 Log.i(TAG, "$reason，生成新代次 (gen $newGen)")
             }
         }
@@ -349,6 +385,7 @@ class DohFailoverCoordinator(
                 val retiredEpoch = currentEpoch.getAndSet(newEpoch)
                 retireEpochGracefully(retiredEpoch)
                 onEpochChanged(newEpoch)
+                scheduleConsistentEdgeIpSync(newEpoch)
                 Log.i(TAG, "网络环境变化，刷新 TransportEpoch (gen $newGen)")
             }
         }
@@ -500,6 +537,7 @@ class DohFailoverCoordinator(
             val retiredEpoch = currentEpoch.getAndSet(newEpoch)
             retireEpochGracefully(retiredEpoch)
             onEpochChanged(newEpoch)
+            scheduleConsistentEdgeIpSync(newEpoch)
             gen
         } ?: return null
         NetDiagnostics.log("DoH 自动切换节点: ${server.name}，$reason")
@@ -728,6 +766,165 @@ class DohFailoverCoordinator(
                 val retiredEpoch = currentEpoch.getAndSet(newEpoch)
                 retireEpochGracefully(retiredEpoch)
                 onEpochChanged(newEpoch)
+                scheduleConsistentEdgeIpSync(newEpoch)
+            }
+        } else if (recommendedMode == NetworkRouteMode.DIRECT && anycastPool?.isUsingDohAlignedWinner() != true) {
+            scheduleConsistentEdgeIpSync(currentEpoch.get())
+        }
+    }
+
+    /**
+     * 将 OkHttp AnycastPool 与当前活跃 DoH 节点解析到的优选边缘 IP 对齐：
+     * - 对主站 DoH 候选 IP 做一次进程级 `/cdn-cgi/trace` 回源核验（严守 Zone 回源隔离）；
+     * - 为 `cdn.ldstatic.com` 单独解析 DoH 边缘 IP，防止始皇等分流场景混用不同 Zone 节点；
+     * - 校验并测速后选出唯一粘性赢家并刷新连接池，使 GeckoView 与 OkHttp 落入同一边缘 POP；
+     * - 任何异常均保留 AnycastPool 内置常青种子池作为兜底，不阻断访问。
+     */
+    fun scheduleConsistentEdgeIpSync(epoch: TransportEpoch = currentEpoch.get()) {
+        edgeIpSyncJob?.cancel()
+        val pool = anycastPool
+        if (!store.isDohEnabled() || epoch.transport == null || pool == null) {
+            pool?.clearDohAlignedIps()
+            val reason = when {
+                !store.isDohEnabled() -> "已使用内置常青节点"
+                shouldPauseDohForProxy() -> "已让渡系统网络"
+                else -> "系统网络直连"
+            }
+            _edgeIpState.value = EdgeIpConsistencyState(
+                aligned = false,
+                activeIp = if (epoch.transport != null) pool?.winner() else null,
+                latencyMs = if (epoch.transport != null) pool?.currentWinnerLatencyMs() else null,
+                dohServerName = if (store.isDohEnabled()) epoch.server.name else "",
+                summary = reason,
+            )
+            return
+        }
+
+        val targetGen = epoch.generation
+        val server = epoch.server
+        val transport = epoch.transport
+        val evergreen = (AnycastPool.DEFAULT_SEEDS + AnycastPool.FALLBACK_SEEDS).toSet()
+        if (pool.clearDohAlignedIpsIfServerDiffers(server.id)) {
+            runCatching { epoch.client.connectionPool.evictAll() }
+            _edgeIpState.value = EdgeIpConsistencyState(
+                aligned = false,
+                activeIp = pool.winner(),
+                latencyMs = pool.currentWinnerLatencyMs(),
+                dohServerName = server.name,
+                summary = "正在同步边缘节点…",
+            )
+        }
+        edgeIpSyncJob = scope.launch {
+            val prevWinner = pool.winner()
+            val mainCandidates = runCatching {
+                transport.dns.lookup(Config.HOST)
+                    .filterIsInstance<Inet4Address>()
+                    .mapNotNull { it.hostAddress }
+                    .distinct()
+            }.getOrDefault(emptyList())
+
+            if (targetGen != currentEpoch.get().generation || !store.isDohEnabled()) return@launch
+
+            val cdnCandidates = runCatching {
+                transport.dns.lookup("cdn.ldstatic.com")
+                    .filterIsInstance<Inet4Address>()
+                    .mapNotNull { it.hostAddress }
+                    .distinct()
+            }.getOrDefault(emptyList())
+
+            val bypassNet = if (!shouldPauseDohForProxy()) activeBypassNetwork() else null
+            val verifiedMain = mainCandidates.filter { ip ->
+                if (ip in evergreen) return@filter true
+                verifiedDohOriginIps[ip] ?: AnycastProbe.verifyZoneOrigin(
+                    ip = ip,
+                    targetHost = Config.HOST,
+                    network = bypassNet,
+                    onBypassDenied = { networkMonitor.noteVpnBypassRejected() },
+                    dohServer = server,
+                ).also { valid ->
+                    if (valid) {
+                        verifiedDohOriginIps[ip] = true
+                    } else {
+                        NetDiagnostics.log("边缘 IP 回源校验未通过，跳过对齐: $ip (${server.name})")
+                    }
+                }
+            }
+
+            if (targetGen != currentEpoch.get().generation || !store.isDohEnabled()) return@launch
+
+            if (verifiedMain.isEmpty()) {
+                pool.clearDohAlignedIps()
+                val fallbackIp = pool.winner()
+                val fallbackMs = pool.currentWinnerLatencyMs()
+                _edgeIpState.value = EdgeIpConsistencyState(
+                    aligned = false,
+                    activeIp = fallbackIp,
+                    latencyMs = fallbackMs,
+                    dohServerName = server.name,
+                    summary = "DoH 解析暂不可用，回退内置节点",
+                )
+                return@launch
+            }
+
+            // 先测速确认延迟，再决定是否切入 DoH 对齐集，避免测速期间或极慢节点污染线上请求
+            pool.refreshIps(verifiedMain, reselectStickyWinner = false)
+            if (targetGen != currentEpoch.get().generation || !store.isDohEnabled()) return@launch
+
+            val bestAligned = pool.bestLatencyAmong(verifiedMain)
+            var bestEvergreen = pool.bestLatencyAmong(evergreen)
+            if (bestAligned != null && bestAligned.second > MAX_ALIGNED_EDGE_LATENCY_MS && bestEvergreen == null) {
+                pool.refreshIps(AnycastPool.DEFAULT_SEEDS.take(2), reselectStickyWinner = false)
+                if (targetGen != currentEpoch.get().generation || !store.isDohEnabled()) return@launch
+                bestEvergreen = pool.bestLatencyAmong(evergreen)
+            }
+
+            val alignedTooSlow = bestAligned == null || (
+                bestAligned.second > MAX_ALIGNED_EDGE_LATENCY_MS &&
+                    bestEvergreen != null &&
+                    bestAligned.second >= (bestEvergreen.second * MAX_ALIGNED_VS_EVERGREEN_RATIO).toLong()
+                )
+            if (alignedTooSlow) {
+                pool.clearDohAlignedIps()
+                val fallbackIp = pool.winner()
+                val fallbackMs = pool.currentWinnerLatencyMs()
+                if (fallbackIp != null && fallbackIp != prevWinner) {
+                    runCatching { epoch.client.connectionPool.evictAll() }
+                }
+                _edgeIpState.value = EdgeIpConsistencyState(
+                    aligned = false,
+                    activeIp = fallbackIp,
+                    latencyMs = fallbackMs,
+                    dohServerName = server.name,
+                    summary = if (bestAligned != null) {
+                        "DoH 节点延迟偏高(${bestAligned.second}ms)，已回退内置节点"
+                    } else {
+                        "DoH 边缘节点暂不可达，已回退内置节点"
+                    },
+                )
+                val detail = bestAligned?.let {
+                    "${it.first} 延迟 ${it.second}ms 显著高于内置节点(${bestEvergreen?.second}ms)"
+                } ?: "候选 IP 均不可达"
+                NetDiagnostics.log("边缘 IP 对齐跳过(${server.name}): $detail，继续使用 ${fallbackIp ?: "-"}")
+                return@launch
+            }
+
+            pool.updateDohAlignedIps(server.id, verifiedMain, cdnCandidates)
+            val winnerIp = pool.winner()
+            val winnerLatency = pool.currentWinnerLatencyMs()
+            val isAligned = pool.isUsingDohAlignedWinner()
+            if (winnerIp != null && winnerIp != prevWinner) {
+                runCatching { epoch.client.connectionPool.evictAll() }
+            }
+            _edgeIpState.value = EdgeIpConsistencyState(
+                aligned = isAligned,
+                activeIp = winnerIp,
+                latencyMs = winnerLatency,
+                dohServerName = server.name,
+                summary = if (isAligned) "已与 GeckoView 统一边缘节点" else "内置节点兜底中",
+            )
+            if (isAligned && winnerIp != null) {
+                val latLabel = winnerLatency?.let { "${it}ms" } ?: "-"
+                NetDiagnostics.log("边缘 IP 一致性对齐(${server.name}): OkHttp 与 GeckoView 统一至 $winnerIp ($latLabel)")
             }
         }
     }

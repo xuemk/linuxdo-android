@@ -48,7 +48,7 @@ class AnycastDns(
             }
         }
 
-        val candidates = pool.ordered().mapNotNull { ip -> toInetAddress(hostname, ip) }
+        val candidates = pool.orderedForHost(hostname).mapNotNull { ip -> toInetAddress(hostname, ip) }
         // 全池耗尽时退回 fallback，而不是抛异常 —— 让上层编排器有机会降级（见 design §2.5）
         return candidates.ifEmpty { fallback.lookup(hostname) }
     }

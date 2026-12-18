@@ -27,7 +27,8 @@
   const page = window.wrappedJSObject;
   const callbackNames = [
     "onHcaptchaPass", "onAuthResult", "onAuthAborted", "onDiagnostic",
-    "onChallengeOriginReached", "onChallengeNavigating"
+    "onChallengeOriginReached", "onChallengeNavigating", "onTurnstileProbe",
+    "onPreclearanceEvent"
   ];
 
   function installPageBridge() {
@@ -571,6 +572,108 @@
     return publish();
   }
 
+  let preclearanceInjected = false;
+  let preclearanceWidgetId = null;
+
+  function stopPreclearanceAssist() {
+    const widgetId = preclearanceWidgetId;
+    preclearanceWidgetId = null;
+    try {
+      if (widgetId !== null && page && page.turnstile && typeof page.turnstile.remove === "function") {
+        page.turnstile.remove(widgetId);
+      }
+    } catch (_) {}
+    try {
+      const box = document.getElementById("__linuxdo_preclearance");
+      if (box) box.remove();
+    } catch (_) {}
+  }
+
+  function injectPreclearanceAssist(rawSitekey) {
+    if (!isMainForumOrigin || window.top !== window) return "not_main";
+    const sitekey = String(rawSitekey || "").trim();
+    if (!/^0x4[0-9A-Za-z_-]{12,72}$/.test(sitekey)) return "invalid_sitekey";
+    const isChallenge = Boolean(page && page._cf_chl_opt) ||
+      !!document.querySelector("#challenge-form, #challenge-running, #challenge-stage");
+    if (!isChallenge) return "not_challenge";
+    if (preclearanceInjected || document.getElementById("__linuxdo_preclearance")) return "already";
+    preclearanceInjected = true;
+
+    const report = (event, extra) => {
+      try {
+        port.postMessage({
+          type: "callback",
+          name: "onPreclearanceEvent",
+          payload: JSON.stringify({ event, ...(extra || {}) })
+        });
+      } catch (_) {}
+    };
+
+    const box = document.createElement("div");
+    box.id = "__linuxdo_preclearance";
+    box.setAttribute("aria-hidden", "true");
+    box.style.cssText = "position:fixed;left:0;bottom:0;width:300px;height:65px;overflow:hidden;";
+    (document.body || document.documentElement).appendChild(box);
+
+    const render = () => {
+      const currentBox = document.getElementById("__linuxdo_preclearance");
+      if (!currentBox) return;
+      if (document.body && currentBox.parentElement !== document.body) {
+        document.body.appendChild(currentBox);
+      }
+      if (!page || !page.turnstile || typeof page.turnstile.render !== "function") {
+        report("error", { error: "turnstile api missing" });
+        stopPreclearanceAssist();
+        return;
+      }
+      try {
+        const options = cloneInto({
+          sitekey,
+          appearance: "interaction-only",
+          callback: token => { report("token", { length: token ? String(token).length : 0 }); },
+          "before-interactive-callback": () => { report("interactive"); stopPreclearanceAssist(); },
+          "error-callback": error => {
+            report("error", { error: String(error || "unknown") });
+            stopPreclearanceAssist();
+            return true;
+          },
+          "unsupported-callback": () => {
+            report("error", { error: "unsupported" });
+            stopPreclearanceAssist();
+          }
+        }, page, { cloneFunctions: true });
+        preclearanceWidgetId = page.turnstile.render("#__linuxdo_preclearance", options);
+        report("rendered");
+      } catch (e) {
+        report("error", { error: String(e && e.message ? e.message : e) });
+        stopPreclearanceAssist();
+      }
+    };
+
+    if (page && page.turnstile && typeof page.turnstile.render === "function") {
+      render();
+      return "rendered";
+    }
+
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.async = true;
+    script.onload = () => {
+      try {
+        render();
+      } catch (e) {
+        report("error", { error: String(e && e.message ? e.message : e) });
+        stopPreclearanceAssist();
+      }
+    };
+    script.onerror = () => {
+      report("error", { error: "api load failed" });
+      stopPreclearanceAssist();
+    };
+    (document.head || document.documentElement).appendChild(script);
+    return "loading";
+  }
+
   installPageBridge();
   port.onMessage.addListener(async request => {
     if (request && request.command === "disconnect") {
@@ -616,6 +719,11 @@
       } else if (request.command === "trace") {
         const response = await fetch("https://linux.do/cdn-cgi/trace", { credentials: "include", cache: "no-store" });
         value = (await response.text()).slice(0, 2048);
+      } else if (request.command === "injectPreclearanceAssist") {
+        value = injectPreclearanceAssist(request.sitekey);
+      } else if (request.command === "stopPreclearanceAssist") {
+        stopPreclearanceAssist();
+        value = true;
       } else {
         value = await browser.runtime.sendMessage(request);
       }
@@ -625,9 +733,77 @@
     }
   });
 
+  let lastTurnstileProbeEncoded = "";
+
+  function probePublicTurnstileSitekey() {
+    if (!isMainForumOrigin || !document.documentElement) return;
+    try {
+      const html = ((document.documentElement && document.documentElement.innerHTML) || "") + " " + (document.title || "");
+      const lower = html.toLowerCase();
+      const titleLower = (document.title || "").trim().toLowerCase();
+      const isManagedChallenge =
+        !!document.querySelector("#challenge-running, #challenge-stage, form#challenge-form") ||
+        lower.indexOf("cf_chl_opt") !== -1 ||
+        /^(just a moment|checking your browser|verifying you are human|请稍候|请稍等|正在验证|attention required)/i.test(titleLower);
+      const isOrigin404 =
+        !isManagedChallenge && (
+          lower.indexOf("page-not-found") !== -1 ||
+          lower.indexOf("discourse-no-results") !== -1 ||
+          lower.indexOf('"errortype":"notfound"') !== -1 ||
+          lower.indexOf("404-body") !== -1
+        );
+      const pageType = isManagedChallenge ? "managed_challenge" : (isOrigin404 ? "origin_404" : "normal_origin");
+      const hasTurnstileScript = !!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]');
+      const keys = [];
+      const addKey = raw => {
+        const value = String(raw || "").trim();
+        if (/^0x4[0-9A-Za-z_-]{12,72}$/.test(value) && !keys.includes(value) && keys.length < 4) {
+          keys.push(value);
+        }
+      };
+      const inContent = el => !!(el && el.closest && el.closest("article, blockquote, pre, code, .cooked, .post-stream"));
+      for (const el of document.querySelectorAll(".cf-turnstile[data-sitekey], [data-cf-turnstile-sitekey], [data-sitekey]")) {
+        if (inContent(el)) continue;
+        addKey(el.getAttribute("data-sitekey") || el.getAttribute("data-cf-turnstile-sitekey"));
+      }
+      if (!isManagedChallenge) {
+        for (const frame of document.querySelectorAll('iframe[src*="challenges.cloudflare.com/turnstile"], iframe[src*="challenges.cloudflare.com/cdn-cgi/challenge-platform"]')) {
+          if (inContent(frame)) continue;
+          const match = String(frame.getAttribute("src") || "").match(/\/(0x4[0-9A-Za-z_-]{12,72})\b/);
+          if (match) addKey(match[1]);
+        }
+        for (const scriptEl of document.querySelectorAll("script:not([src])")) {
+          if (inContent(scriptEl)) continue;
+          const type = (scriptEl.getAttribute("type") || "").toLowerCase();
+          if (type && type !== "text/javascript" && type !== "module") continue;
+          const text = scriptEl.textContent || "";
+          if (!/\bturnstile\s*\.\s*render\s*\(/.test(text)) continue;
+          const scriptMatches = text.match(/sitekey['"]?\s*[:=]\s*['"](0x4[0-9A-Za-z_-]{12,72})['"]/g) || [];
+          for (const m of scriptMatches) {
+            const inner = m.match(/0x4[0-9A-Za-z_-]{12,72}/);
+            if (inner) addKey(inner[0]);
+          }
+        }
+      }
+      const payload = JSON.stringify({
+        path: location.pathname || "/",
+        pageType,
+        managedChallenge: isManagedChallenge,
+        hasTurnstileScript,
+        publicSitekeys: keys
+      });
+      if (payload !== lastTurnstileProbeEncoded && (hasTurnstileScript || keys.length > 0 || pageType !== "managed_challenge")) {
+        lastTurnstileProbeEncoded = payload;
+        port.postMessage({ type: "callback", name: "onTurnstileProbe", payload });
+      }
+    } catch (_) {}
+  }
+
   const ready = () => {
     if (isWebmailOrigin) installWebmailCapture();
     port.postMessage({ type: "ready", url: location.href });
+    probePublicTurnstileSitekey();
+    setTimeout(probePublicTurnstileSitekey, 1200);
   };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", ready, { once: true });
