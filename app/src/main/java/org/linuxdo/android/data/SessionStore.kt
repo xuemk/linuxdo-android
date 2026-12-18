@@ -213,6 +213,8 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     private val challengedClearances = LinkedHashSet<String>()
     private val challengedClearanceFps = LinkedHashSet<String>()
     private var challengedClearancePauseUntil = 0L
+    /** 永久作废凭据的 SHA-256（按加入顺序），首次访问时从磁盘懒加载；只受 [challengedClearanceLock] 保护。 */
+    private var revokedClearanceHashes: MutableList<String>? = null
     private val clearanceRecoveryLock = Any()
     private val clearanceRecoveryIds = mutableSetOf<Long>()
     private var nextClearanceRecoveryId = 0L
@@ -282,16 +284,53 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         }
     }
 
-    /** 判断某枚 cf_clearance（原始值或 6 位指纹）是否在本会话内已被挑战判死。 */
+    /** 判断某枚 cf_clearance（原始值或 6 位指纹）是否在本会话内已被挑战判死，或已被永久作废。 */
     fun isClearanceChallenged(valueOrFp: String?): Boolean {
         val trimmed = valueOrFp?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed == "-") return false
         val isFingerprint = trimmed.length == 6 && trimmed.all { it in '0'..'9' || it in 'a'..'f' }
         val fp = if (isFingerprint) trimmed else org.linuxdo.android.net.NetDiagnostics.fingerprint(trimmed)
+        val hash = if (isFingerprint) null else authTokenHash(trimmed)
         return synchronized(challengedClearanceLock) {
-            (!isFingerprint && trimmed in challengedClearances) || (fp != "-" && fp in challengedClearanceFps)
+            (!isFingerprint && trimmed in challengedClearances) || (fp != "-" && fp in challengedClearanceFps) ||
+                revokedClearanceHashesLocked().any { revoked -> if (hash != null) revoked == hash else revoked.startsWith(fp) }
         }
     }
+
+    /**
+     * 永久作废换新后仍删不掉的旧 cf_clearance（典型：有效期到 2027 年、CookieManager 清不掉的历史副本）。
+     * 与 [noteClearanceChallenged] 不同，这里只落盘 SHA-256，切网、进程被杀、取消验证都不会清掉，
+     * 避免 [clearChallengedClearances] 之后死值复活抢走换值重放与静默补签。只收删除失败的确定信号，不按有效期推断。
+     */
+    fun revokeClearancePermanently(value: String?, source: String) {
+        val trimmed = value?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed == "-") return
+        noteClearanceChallenged(trimmed, source = source)
+        val hash = authTokenHash(trimmed)
+        val added = synchronized(challengedClearanceLock) {
+            val hashes = revokedClearanceHashesLocked()
+            if (hash in hashes) return@synchronized false
+            hashes.add(hash)
+            while (hashes.size > MAX_REVOKED_CLEARANCES) hashes.removeAt(0)
+            plainPrefs.edit().putString(KEY_REVOKED_CLEARANCES, hashes.joinToString(",")).apply()
+            true
+        }
+        if (added) {
+            val safeSource = source.replace('\r', ' ').replace('\n', ' ').take(160)
+            org.linuxdo.android.net.NetDiagnostics.log(
+                "主站 cf_clearance 永久作废: fp=${hash.take(6)} source=$safeSource",
+            )
+        }
+    }
+
+    private fun revokedClearanceHashesLocked(): MutableList<String> =
+        revokedClearanceHashes ?: plainPrefs.getString(KEY_REVOKED_CLEARANCES, null).orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.length == 64 }
+            .distinct()
+            .toMutableList()
+            .also { revokedClearanceHashes = it }
 
     /** 验证前在主线程记录全部旧值，包含重复 Cookie 与已判废值，不能使用已过滤的有效值作为基线。 */
     fun cfClearancesForVerification(): Set<String> {
@@ -308,6 +347,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         return values
     }
 
+    /** 只清本会话/当前网络的判废记录；[revokeClearancePermanently] 的永久作废名单不受影响。 */
     fun clearChallengedClearances() {
         synchronized(challengedClearanceLock) {
             challengedClearances.clear()
@@ -942,10 +982,17 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         }
         manager.flush()
         val diagnostics = org.linuxdo.android.net.NetDiagnostics
-        val remaining = diagnostics.cookieFingerprints(manager.getCookie(Config.BASE_URL).orEmpty(), name)
+        val remainingRaw = manager.getCookie(Config.BASE_URL).orEmpty()
+        val remaining = diagnostics.cookieFingerprints(remainingRaw, name)
         if (remaining.isNotEmpty()) {
             if (name.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true)) {
-                remaining.forEach { fp -> noteClearanceChallenged(fp, source = "clearCookie残留淘汰") }
+                remainingRaw.split(';')
+                    .map { it.trim() }
+                    .filter { it.substringBefore('=') == name }
+                    .map { it.substringAfter('=') }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .forEach { value -> revokeClearancePermanently(value, source = "clearCookie残留淘汰") }
             }
             diagnostics.log("Cookie $name 清除后仍残留 ${remaining.size} 份(fp=${remaining.joinToString(",")})，已拉黑残留指纹(结构化指令 ${structured.size} 条)")
         }
@@ -1629,8 +1676,18 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         plainPrefs.edit().putBoolean(KEY_DOH_AUTO_FAILOVER, enabled).apply()
     }
 
-    /** 是否开启智能定时低延迟优选与自动切换（默认开启） */
-    fun isDohAutoOptimizeEnabled(): Boolean = plainPrefs.getBoolean(KEY_DOH_AUTO_OPTIMIZE, true)
+    /** 是否开启定时优选与自动切换（默认开启） */
+    override fun isDohAutoOptimizeEnabled(): Boolean = plainPrefs.getBoolean(KEY_DOH_AUTO_OPTIMIZE, true)
+
+    override fun isDohServerPinned(): Boolean = plainPrefs.getBoolean(KEY_DOH_SERVER_PINNED, false)
+
+    fun setDohServerPinned(pinned: Boolean) {
+        plainPrefs.edit().putBoolean(KEY_DOH_SERVER_PINNED, pinned).apply()
+    }
+
+    override fun saveAutoSelectedDohServer(url: String) {
+        plainPrefs.edit().putString(KEY_DOH_SERVER_URL, url).putBoolean(KEY_DOH_SERVER_PINNED, false).apply()
+    }
 
     fun setDohAutoOptimizeEnabled(enabled: Boolean) {
         plainPrefs.edit().putBoolean(KEY_DOH_AUTO_OPTIMIZE, enabled).apply()
@@ -1954,6 +2011,8 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         private const val KEY_APP_IN_FOREGROUND = "app_in_foreground"
         private const val MAX_NOTIFICATION_LEVELS = 1000
         private const val MAX_CHALLENGED_CLEARANCES = 16
+        private const val MAX_REVOKED_CLEARANCES = 32
+        private const val KEY_REVOKED_CLEARANCES = "revoked_cf_clearance_hashes_v1"
         private const val CHALLENGED_CLEARANCE_PAUSE_MS = 60_000L
         private const val MAX_REASONABLE_CF_CLEARANCE_TTL_MS = 7 * 86_400_000L
 
@@ -1962,6 +2021,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         const val KEY_DOH_SERVER_URL = "doh_server_url"
         const val KEY_DOH_AUTO_FAILOVER = "doh_auto_failover"
         const val KEY_DOH_AUTO_OPTIMIZE = "doh_auto_optimize"
+        const val KEY_DOH_SERVER_PINNED = "doh_server_pinned"
         const val KEY_DOH_SERVERS_JSON = "doh_servers_json"
         const val KEY_DOH_CUSTOM_SERVERS_JSON = "doh_custom_servers_json"
         const val KEY_DOH_FORCE_OVER_PROXY = "doh_force_over_proxy"

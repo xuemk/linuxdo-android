@@ -154,6 +154,7 @@ class LocalProxyServer(
                     .lineSequence().firstOrNull().orEmpty().trim()
                 val parts = firstLine.split(' ', limit = 3)
                 if (parts.size < 2 || !parts[0].equals("CONNECT", ignoreCase = true)) {
+                    logBypass("method", "物理网卡绕过中继拒绝非 CONNECT 请求: ${parts.firstOrNull().orEmpty().take(16)}")
                     rawOut.write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     rawOut.flush()
                     return
@@ -170,6 +171,7 @@ class LocalProxyServer(
 
                 val net = activeBypassNetwork
                 if (net == null) {
+                    logBypass("no-network", "物理网卡绕过中继未绑定物理网络，$host:$port 返回 503")
                     rawOut.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     rawOut.flush()
                     return
@@ -192,6 +194,7 @@ class LocalProxyServer(
 
                 var upstream: Socket? = null
                 var permissionDenied = false
+                val failures = mutableListOf<String>()
                 for (addr in candidateAddresses) {
                     val candidate = Socket()
                     try {
@@ -202,6 +205,7 @@ class LocalProxyServer(
                         break
                     } catch (error: Exception) {
                         runCatching { candidate.close() }
+                        failures += "${addr.hostAddress}→${error.javaClass.simpleName}(${error.message.orEmpty().take(60)})"
                         if (isPermissionDenied(error)) {
                             permissionDenied = true
                             bypassDeniedCallback?.invoke()
@@ -211,10 +215,21 @@ class LocalProxyServer(
                 }
                 if (upstream == null) {
                     val status = if (permissionDenied) "503 Service Unavailable" else "502 Bad Gateway"
+                    logBypass(
+                        "connect-failed",
+                        "物理网卡绕过中继连接 $host:$port 失败，返回 ${status.substringBefore(' ')}: " +
+                            "候选 ${candidateAddresses.size} 个，权限拒绝=$permissionDenied " +
+                            failures.joinToString("; ").ifEmpty { "无可用地址(Anycast 与物理网 DNS 均为空)" },
+                    )
                     rawOut.write("HTTP/1.1 $status\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     rawOut.flush()
                     return
                 }
+                logBypass(
+                    "connected-$host",
+                    "物理网卡绕过中继已连通 $host:$port via ${upstream.inetAddress?.hostAddress}" +
+                        if (failures.isEmpty()) "" else "（先失败: ${failures.joinToString("; ")}）",
+                )
 
                 upstream.use { remote ->
                     rawOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -224,19 +239,36 @@ class LocalProxyServer(
                     val remoteIn = remote.getInputStream()
                     val remoteOut = remote.getOutputStream()
                     if (isTunnelTarget && !relayInitialTlsRecordWithSplit(rawIn, remoteOut, host)) {
+                        logBypass("tls-head-$host", "物理网卡绕过中继未收到 $host 的 TLS 首包，客户端已断开")
                         return
                     }
                     val reversePump = bypassExecutor.submit {
-                        pumpHalfDuplex(remoteIn, rawOut, sock)
+                        pumpHalfDuplex(remoteIn, rawOut, sock, "upstream->client", host)
                     }
                     try {
-                        pumpHalfDuplex(rawIn, remoteOut, remote)
+                        pumpHalfDuplex(rawIn, remoteOut, remote, "client->upstream", host)
                     } finally {
                         runCatching { reversePump.get(2, TimeUnit.SECONDS) }
                     }
                 }
+            }.onFailure { error ->
+                // Gecko 的空闲预连接迟迟不发请求头会读超时，属正常现象，不记。
+                if (error is java.net.SocketTimeoutException) return@onFailure
+                logBypass("relay-error", "物理网卡绕过中继异常: ${error.javaClass.simpleName}(${error.message.orEmpty().take(80)})")
             }
         }
+    }
+
+    private val bypassLogThrottle = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** 中继结果写入诊断日志：Gecko 只会报出笼统的加载失败码，具体卡在哪一步只有这里知道。同类事件 10 秒内只记一次。 */
+    private fun logBypass(key: String, message: String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = bypassLogThrottle[key]
+        if (last != null && now - last < BYPASS_LOG_THROTTLE_MS) return
+        bypassLogThrottle[key] = now
+        if (bypassLogThrottle.size > 64) bypassLogThrottle.clear()
+        org.linuxdo.android.net.NetDiagnostics.log(message)
     }
 
     private fun relayInitialTlsRecordWithSplit(
@@ -319,7 +351,13 @@ class LocalProxyServer(
         return -1
     }
 
-    private fun pumpHalfDuplex(input: InputStream, output: OutputStream, targetSocket: Socket) {
+    private fun pumpHalfDuplex(
+        input: InputStream,
+        output: OutputStream,
+        targetSocket: Socket,
+        direction: String,
+        host: String,
+    ) {
         val buf = ByteArray(16384)
         try {
             while (true) {
@@ -330,7 +368,11 @@ class LocalProxyServer(
                 output.flush()
             }
             runCatching { targetSocket.shutdownOutput() }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            logBypass(
+                "pump-$direction-$host",
+                "物理网卡绕过中继传输中断($direction $host): ${error.javaClass.simpleName}: ${error.message.orEmpty().take(80)}",
+            )
             runCatching { targetSocket.close() }
         }
     }
@@ -379,6 +421,7 @@ class LocalProxyServer(
 
     companion object {
         private const val TAG = "LocalProxyServer"
+        private const val BYPASS_LOG_THROTTLE_MS = 10_000L
 
         /** Cloudflare Turnstile 挑战平台后缀，仅允许其根域及实际验证使用的子域。 */
         const val CHALLENGES_HOST = "challenges.cloudflare.com"

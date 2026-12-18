@@ -215,33 +215,57 @@ function removeCookie(cookie, store) {
   });
 }
 
+let bypassProxyMode = "off";
 let bypassProxyPort = 0;
 
 function proxyOnRequestListener(details) {
-  if (bypassProxyPort <= 0) return undefined;
+  if (bypassProxyMode === "off") return undefined;
   try {
     const url = new URL(details.url);
-    if (url.protocol !== "https:" ||
+    const isHttpProtocol = url.protocol === "https:" || url.protocol === "http:" ||
+      url.protocol === "wss:" || url.protocol === "ws:";
+    if (!isHttpProtocol ||
         url.hostname === "127.0.0.1" ||
         url.hostname === "localhost" ||
         url.hostname === "::1" ||
         url.hostname === "[::1]") {
       return undefined;
     }
-    return { type: "http", host: "127.0.0.1", port: bypassProxyPort };
+    if (bypassProxyMode === "direct") {
+      // ProxyChannelFilter 仅在返回 null 时剥离 defaultProxyInfo，返回 undefined 或 {type:"direct"} 仍会走系统代理
+      return null;
+    }
+    if (bypassProxyMode === "http" && bypassProxyPort > 0 && url.protocol === "https:") {
+      return { type: "http", host: "127.0.0.1", port: bypassProxyPort };
+    }
+    return undefined;
   } catch (error) {
     return undefined;
   }
 }
 
-function updateBypassProxy(port) {
-  const nextPort = Number.isInteger(port) && port > 0 ? port : 0;
+function updateBypassProxy(modeOrPort, portArg) {
+  let nextMode = "off";
+  let nextPort = 0;
+  if (typeof modeOrPort === "string") {
+    nextPort = Number.isInteger(portArg) && portArg > 0 ? portArg : 0;
+    if (modeOrPort === "direct") {
+      nextMode = "direct";
+      nextPort = 0;
+    } else if (modeOrPort === "http" && nextPort > 0) {
+      nextMode = "http";
+    }
+  } else {
+    nextPort = Number.isInteger(modeOrPort) && modeOrPort > 0 ? modeOrPort : 0;
+    nextMode = nextPort > 0 ? "http" : "off";
+  }
+  bypassProxyMode = nextMode;
   bypassProxyPort = nextPort;
   if (!browser.proxy || !browser.proxy.onRequest) return false;
   const registered = browser.proxy.onRequest.hasListener(proxyOnRequestListener);
-  if (nextPort > 0 && !registered) {
+  if (nextMode !== "off" && !registered) {
     browser.proxy.onRequest.addListener(proxyOnRequestListener, { urls: ["<all_urls>"] });
-  } else if (nextPort <= 0 && registered) {
+  } else if (nextMode === "off" && registered) {
     browser.proxy.onRequest.removeListener(proxyOnRequestListener);
   }
   return true;
@@ -352,7 +376,7 @@ function connectCookieControl() {
           }
           port.postMessage({ id: request.id, value: true, clearances: values });
         } else if (request.command === "setBypassProxy") {
-          const applied = updateBypassProxy(request.port);
+          const applied = updateBypassProxy(request.mode != null ? request.mode : request.port, request.port);
           port.postMessage({ id: request.id, value: applied });
         } else {
           throw new Error("Unsupported cookie control command");

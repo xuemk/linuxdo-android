@@ -22,6 +22,15 @@ interface DohConfigProvider {
     /** 是否在开启系统代理/VPN 时强制保持 DoH + ECH 直连 */
     fun isDohForceOverProxyEnabled(): Boolean = false
 
+    /** 是否开启定时优选（按优先级回到可用的更靠前节点） */
+    fun isDohAutoOptimizeEnabled(): Boolean = false
+
+    /** 当前节点是否由用户手动指定：手动指定的节点不会被定时优选换掉，故障切走后会优先切回 */
+    fun isDohServerPinned(): Boolean = false
+
+    /** 记录自动选出的节点（不算用户手动指定） */
+    fun saveAutoSelectedDohServer(url: String) {}
+
     /** 是否已完成新增预设节点的一次性迁移注入（防用户手动删除后被强行复活） */
     fun isBackupDohPresetMigrated(): Boolean = true
     fun markBackupDohPresetMigrated() {}

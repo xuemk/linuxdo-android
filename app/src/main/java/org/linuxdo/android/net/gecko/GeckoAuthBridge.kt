@@ -33,6 +33,12 @@ import kotlin.coroutines.resumeWithException
 
 internal const val LINKED_H5_CONTEXT_PREFIX = "linuxdo-h5-"
 
+internal enum class GeckoProxyMode(val wireValue: String) {
+    SYSTEM_DEFAULT("off"),
+    DIRECT_BYPASS("direct"),
+    HTTP_RELAY("http"),
+}
+
 /** 为现有认证 HTML 提供 Gecko 的脚本调用和 Native 回调，不改变登录协议。 */
 class GeckoAuthBridge private constructor(
     private val session: GeckoSession,
@@ -246,8 +252,9 @@ class GeckoAuthBridge private constructor(
         private val cookieRequests = mutableMapOf<String, CompletableDeferred<JSONObject>>()
         private val cookieScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
         private var boundSessionStore: SessionStore? = null
+        @Volatile private var desiredProxyMode: GeckoProxyMode = GeckoProxyMode.SYSTEM_DEFAULT
         @Volatile private var desiredBypassProxyPort: Int = 0
-        @Volatile private var lastSyncedBypassProxyPort: Int = -1
+        @Volatile private var lastSyncedProxyConfig: Pair<GeckoProxyMode, Int>? = null
 
         internal fun bindSessionStore(store: SessionStore) {
             boundSessionStore = store
@@ -400,7 +407,7 @@ class GeckoAuthBridge private constructor(
         private fun disconnectCookieControl(port: WebExtension.Port) {
             if (cookiePort !== port) return
             cookiePort = null
-            lastSyncedBypassProxyPort = -1
+            lastSyncedProxyConfig = null
             cookieConnection = CompletableDeferred()
             val waiting = cookieRequests.values.toList()
             cookieRequests.clear()
@@ -453,19 +460,21 @@ class GeckoAuthBridge private constructor(
 
                         override fun onDisconnect(port: WebExtension.Port) = disconnectCookieControl(port)
                     })
+                    val pendingMode = desiredProxyMode
                     val pendingBypassPort = desiredBypassProxyPort
-                    if (pendingBypassPort > 0) {
+                    if (pendingMode != GeckoProxyMode.SYSTEM_DEFAULT) {
                         val sent = runCatching {
                             port.postMessage(
                                 JSONObject()
                                     .put("id", "sync-bypass-${UUID.randomUUID()}")
                                     .put("command", "setBypassProxy")
+                                    .put("mode", pendingMode.wireValue)
                                     .put("port", pendingBypassPort),
                             )
                         }.isSuccess
-                        if (sent) lastSyncedBypassProxyPort = pendingBypassPort
+                        if (sent) lastSyncedProxyConfig = pendingMode to pendingBypassPort
                     } else {
-                        lastSyncedBypassProxyPort = 0
+                        lastSyncedProxyConfig = GeckoProxyMode.SYSTEM_DEFAULT to 0
                     }
                     if (!cookieConnection.isCompleted) cookieConnection.complete(port)
                 }
@@ -530,24 +539,32 @@ class GeckoAuthBridge private constructor(
         }
 
         /**
-         * 同步 GeckoView 本地物理网卡绕过代理端口（port<=0 表示取消绕过）。
-         * 仅记录期望端口并在已建立的扩展控制端口上直接投递，严禁反调 GeckoManager 触发重入死循环。
+         * 同步 GeckoView 代理模式（系统默认 / 剥离系统代理直连物理网卡 / 本地物理中继兜底）。
+         * 仅记录期望配置并在已建立的扩展控制端口上直接投递，严禁反调 GeckoManager 触发重入死循环。
          */
-        internal fun syncBypassProxyPort(port: Int) {
-            val targetPort = if (port > 0) port else 0
-            desiredBypassProxyPort = targetPort
+        internal fun syncProxyConfig(mode: GeckoProxyMode, port: Int = 0) {
+            val normalizedPort = if (mode == GeckoProxyMode.HTTP_RELAY && port > 0) port else 0
+            val normalizedMode = if (mode == GeckoProxyMode.HTTP_RELAY && normalizedPort <= 0) {
+                GeckoProxyMode.SYSTEM_DEFAULT
+            } else {
+                mode
+            }
+            desiredProxyMode = normalizedMode
+            desiredBypassProxyPort = normalizedPort
+            val targetConfig = normalizedMode to normalizedPort
             val activePort = cookiePort ?: return
-            if (lastSyncedBypassProxyPort == targetPort) return
+            if (lastSyncedProxyConfig == targetConfig) return
             val sent = runCatching {
                 activePort.postMessage(
                     JSONObject()
                         .put("id", "sync-bypass-${UUID.randomUUID()}")
                         .put("command", "setBypassProxy")
-                        .put("port", targetPort),
+                        .put("mode", normalizedMode.wireValue)
+                        .put("port", normalizedPort),
                 )
             }.isSuccess
             if (sent) {
-                lastSyncedBypassProxyPort = targetPort
+                lastSyncedProxyConfig = targetConfig
             }
         }
 

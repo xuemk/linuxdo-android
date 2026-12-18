@@ -127,8 +127,9 @@ object AnycastProbe {
         val fixedAddr = runCatching {
             InetAddress.getByAddress(targetHost, InetAddress.getByName(cleanIp).address)
         }.getOrNull() ?: return false
+        // 回源校验沿用默认节点调整前一直在用的始皇节点，避免改默认 DoH 连带改变节点池校验行为。
         val transport = runCatching {
-            DohTransport(DohPresets.DEFAULT, networkHandle = network?.networkHandle ?: 0L)
+            DohTransport(DohPresets.SHIHUANG_DOH, networkHandle = network?.networkHandle ?: 0L)
         }.getOrNull() ?: return false
         return try {
             val builder = OkHttpClient.Builder()

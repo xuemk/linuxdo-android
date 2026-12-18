@@ -19,6 +19,7 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
@@ -93,6 +94,11 @@ class DohFailoverCoordinator(
         private const val JITTER_THRESHOLD = 2
         /** 智能双轨定时探测周期：10 分钟（低频防 CF 风控） */
         private const val SMART_ROUTE_INTERVAL_MS = 10 * 60 * 1000L
+        /** 定时优选周期：10 分钟；与双轨测速错开首轮，避免同一时刻叠加探测 */
+        private const val AUTO_OPTIMIZE_INTERVAL_MS = 10 * 60 * 1000L
+        private const val AUTO_OPTIMIZE_INITIAL_DELAY_MS = 45_000L
+        /** 验证页在某节点下点选后反复被重新挑战：6 小时内定时优选与故障切换都不再选它 */
+        private const val VERIFY_LOOP_PENALTY_MS = 6 * 60 * 60 * 1000L
         private const val FOREGROUND_PROBE_DELAY_MS = 30_000L
     }
 
@@ -137,11 +143,19 @@ class DohFailoverCoordinator(
         }
     }
 
+    /** 验证循环惩罚表：serverId -> 截止时间戳 */
+    private val verifyLoopPenalties = ConcurrentHashMap<String, Long>()
+    private var autoOptimizeJob: Job? = null
+    private val isAutoOptimizing = AtomicBoolean(false)
+    /** 定时优选或验证循环自动换节点后回调新节点 URL，供设置页同步选中状态 */
+    var onServerAutoSwitched: ((url: String) -> Unit)? = null
+
     init {
         val initialServer = resolveInitialServer()
         effectiveServer = AtomicReference(initialServer)
         val initialEpoch = buildEpoch(generationCounter.get(), initialServer)
         currentEpoch = AtomicReference(initialEpoch)
+        if (store.isDohAutoOptimizeEnabled()) startAutoOptimize()
     }
 
     /** 作为业务 Call.Factory 分发；图片经 imageCallFactory 使用独立 Dispatcher。 */
@@ -287,6 +301,7 @@ class DohFailoverCoordinator(
         scope.launch {
             failoverMutex.withLock {
                 penalties.remove(server.id)
+                verifyLoopPenalties.remove(server.id)
                 synchronized(jitterLock) {
                     jitterCount = 0
                     jitterWindowStart = 0L
@@ -377,15 +392,119 @@ class DohFailoverCoordinator(
     /** 清除所有惩罚（供用户重置使用） */
     fun clearAllPenalties() {
         penalties.clear()
+        verifyLoopPenalties.clear()
         synchronized(jitterLock) {
             jitterCount = 0
             jitterWindowStart = 0L
         }
     }
 
-    /** 设置是否开启自动优选切优 */
+    /** 设置是否开启定时优选（v1.5.0 迁入 app 模块时这里只剩空实现，开关一直不起作用）。 */
     fun setAutoOptimizeEnabled(enabled: Boolean) {
-        // 保存或通知切优状态
+        autoOptimizeJob?.cancel()
+        autoOptimizeJob = null
+        if (enabled) startAutoOptimize()
+    }
+
+    private fun startAutoOptimize() {
+        autoOptimizeJob?.cancel()
+        autoOptimizeJob = scope.launch {
+            delay(AUTO_OPTIMIZE_INITIAL_DELAY_MS)
+            while (true) {
+                runCatching { optimizeDohServer() }.onFailure {
+                    Log.w(TAG, "定时优选异常: ${it.message}")
+                }
+                delay(AUTO_OPTIMIZE_INTERVAL_MS)
+            }
+        }
+    }
+
+    /**
+     * 定时优选：按优先级回到更靠前且可用的节点，而不是追求最低延迟（自建节点慢但稳定，不应因慢被换掉）。
+     * 当前已是目标节点时不发任何探测；否则按优先级逐个对排在当前节点之前的候选做一次 TLS+ECH 探测，
+     * 第一个可用的即切换。用户手动指定的节点只在被故障切走后才会被探测并切回。
+     */
+    suspend fun optimizeDohServer(): Boolean {
+        if (!store.isDohEnabled() || !store.isDohAutoOptimizeEnabled()) return false
+        val canProbe = {
+            isAppInForeground && !shouldPauseDohForProxy() && !shouldPauseBackgroundProbe() &&
+                !org.linuxdo.android.data.TopicRepository.isMainSiteGateBusy() &&
+                !org.linuxdo.android.data.TopicRepository.isSilentRevalidating() &&
+                !org.linuxdo.android.data.TopicRepository.isRateLimitCoolingDown()
+        }
+        if (!canProbe()) return false
+        if (!isAutoOptimizing.compareAndSet(false, true)) return false
+        try {
+            val current = effectiveServer.get()
+            val now = System.currentTimeMillis()
+            val pinnedId = if (store.isDohServerPinned()) store.getDohServerUrl()?.trimEnd('/') else null
+            val ordered = prioritizedServers()
+            val targets = if (pinnedId != null) ordered.filter { it.id == pinnedId } else ordered
+            val ahead = targets.takeWhile { it.id != current.id }
+                .filter { (penalties[it.id] ?: 0L) <= now && (verifyLoopPenalties[it.id] ?: 0L) <= now }
+            if (ahead.isEmpty()) return false
+            val bypassHandle = activeBypassNetwork()?.networkHandle ?: 0L
+            for (server in ahead) {
+                if (!canProbe()) return false
+                val result = DohProbeEngine.probeTlsHandshake(
+                    server, null, timeoutSeconds = 6,
+                    canProbe = canProbe, userAgent = probeUserAgentProvider(),
+                    networkHandle = bypassHandle,
+                )
+                if (result.latencyMs != null) {
+                    val reason = if (pinnedId != null) "切回手动指定的节点" else "按优先级切回"
+                    switchServerAutomatically(server, "$reason(探测 ${result.latencyMs}ms，原节点 ${current.name})", persist = pinnedId == null)
+                    return true
+                }
+                NetDiagnostics.log("DoH 定时优选: ${server.name} 暂不可用(${result.summary})，继续使用 ${current.name}")
+            }
+            return false
+        } finally {
+            isAutoOptimizing.set(false)
+        }
+    }
+
+    /**
+     * 验证页点选后又被重新挑战时换一个 DoH 节点再试，并让原节点 6 小时内不再被自动选中。
+     * Gecko 没在走 DoH（让渡系统网络或未走物理网卡进程直连的兜底中继）时换节点没有意义，返回 null；成功时返回新节点及代次。
+     */
+    suspend fun switchAfterVerificationLoop(): Pair<DohServer, Long>? {
+        if (!store.isDohEnabled()) return null
+        val state = networkMonitor.detect()
+        val forceOverProxy = store.isDohForceOverProxyEnabled()
+        if (state.shouldYieldToSystem(forceOverProxy)) return null
+        if (state.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) && !networkMonitor.isProcessBoundToPhysicalNetwork()) {
+            return null
+        }
+        val current = effectiveServer.get()
+        val next = selectNextHealthyServer(current)
+        if (next.id == current.id) return null
+        verifyLoopPenalties[current.id] = System.currentTimeMillis() + VERIFY_LOOP_PENALTY_MS
+        val newGen = switchServerAutomatically(next, "验证页点选后反复被重新挑战，原节点 ${current.name}", persist = true)
+            ?: return null
+        return next to newGen
+    }
+
+    private suspend fun switchServerAutomatically(server: DohServer, reason: String, persist: Boolean): Long? {
+        val newGen = failoverMutex.withLock {
+            if (effectiveServer.get().id == server.id) return@withLock null
+            penalties.remove(server.id)
+            synchronized(jitterLock) {
+                jitterCount = 0
+                jitterWindowStart = 0L
+            }
+            val gen = generationCounter.incrementAndGet()
+            effectiveServer.set(server)
+            if (persist) store.saveAutoSelectedDohServer(server.url)
+            val newEpoch = buildEpoch(gen, server)
+            val retiredEpoch = currentEpoch.getAndSet(newEpoch)
+            retireEpochGracefully(retiredEpoch)
+            onEpochChanged(newEpoch)
+            gen
+        } ?: return null
+        NetDiagnostics.log("DoH 自动切换节点: ${server.name}，$reason")
+        onServerAutoSwitched?.invoke(server.url)
+        return newGen
     }
 
     /**
@@ -413,18 +532,29 @@ class DohFailoverCoordinator(
     }
 
     private fun selectNextHealthyServer(current: DohServer): DohServer {
-        val allServers = loadDohServers(store)
+        val allServers = prioritizedServers()
         val now = System.currentTimeMillis()
 
-        // 优先在未受惩罚的健康节点中选择下一个
-        val healthyCandidates = allServers.filter { it.id != current.id && (penalties[it.id] ?: 0L) <= now }
+        // 按优先级在未受惩罚的节点中选择下一个
+        val healthyCandidates = allServers.filter {
+            it.id != current.id && (penalties[it.id] ?: 0L) <= now && (verifyLoopPenalties[it.id] ?: 0L) <= now
+        }
         if (healthyCandidates.isNotEmpty()) {
             return healthyCandidates.first()
         }
 
         // 若全部节点都处于惩罚期，选熔断最快到期的节点
-        val soonest = allServers.filter { it.id != current.id }.minByOrNull { penalties[it.id] ?: 0L }
+        val soonest = allServers.filter { it.id != current.id }
+            .minByOrNull { maxOf(penalties[it.id] ?: 0L, verifyLoopPenalties[it.id] ?: 0L) }
         return soonest ?: current
+    }
+
+    /** 内置节点按 [DohPresets.ALL] 的优先级在前，自定义节点按保存顺序排在后面。 */
+    private fun prioritizedServers(): List<DohServer> {
+        val presetOrder = DohPresets.ALL.map { it.id }
+        return loadDohServers(store).sortedBy { server ->
+            presetOrder.indexOf(server.id).let { if (it >= 0) it else presetOrder.size }
+        }
     }
 
     private fun buildEpoch(gen: Long, server: DohServer): TransportEpoch {

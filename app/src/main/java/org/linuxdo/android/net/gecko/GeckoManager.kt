@@ -41,6 +41,24 @@ object GeckoManager {
         "COALESCE(originAttributes, '') NOT LIKE '%userContextId=%' AND " +
         "COALESCE(originAttributes, '') NOT LIKE '%privateBrowsingId=%'"
     private var runtime: GeckoRuntime? = null
+    @Volatile private var lastAppliedNetworkSignature: String? = null
+
+    private data class GeckoNetworkDecision(
+        val dohUri: String,
+        val netState: org.linuxdo.android.net.NetworkSecurityState?,
+        val forceOverProxy: Boolean,
+        val bypassVpn: Boolean,
+        val processBound: Boolean,
+        val proxyMode: GeckoProxyMode,
+        val bypassPort: Int,
+        val useDoh: Boolean,
+    ) {
+        val trrMode: Int
+            get() = if (useDoh) GeckoRuntimeSettings.TRR_MODE_ONLY else GeckoRuntimeSettings.TRR_MODE_DISABLED
+
+        fun signature(boundHandle: Long): String =
+            "$useDoh|$processBound|$boundHandle|${netState?.isProxy == true}|$dohUri"
+    }
 
     /**
      * 取当前实际生效的 DoH 节点 URL：优先取故障转移协调器活跃代次绑定的健康节点，
@@ -52,6 +70,88 @@ object GeckoManager {
         return container?.sessionStore?.getDohServerUrl()?.takeIf { it.isNotBlank() } ?: DohPresets.DEFAULT.url
     }
 
+    private fun resolveGeckoNetworkDecision(
+        context: Context,
+        allowBindSync: Boolean,
+    ): GeckoNetworkDecision {
+        val container = (context.applicationContext as? App)?.container
+        val store = container?.sessionStore
+        val dohUri = resolveEffectiveDohUri(container)
+        val forceOverProxy = store?.isDohForceOverProxyEnabled() == true
+        val processBound = if (container != null) {
+            if (allowBindSync) {
+                container.networkMonitor.syncProcessNetworkBinding(forceOverProxy)
+            } else {
+                container.networkMonitor.isProcessBoundToPhysicalNetwork()
+            }
+        } else false
+        val netState = container?.networkMonitor?.detect()
+        val bypassVpn = netState?.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) == true
+        val dohEnabled = store?.isDohEnabled() != false
+        val yieldToSystem = netState?.shouldYieldToSystem(forceOverProxy) == true
+
+        var proxyMode = GeckoProxyMode.SYSTEM_DEFAULT
+        var bypassPort = 0
+        val useDoh: Boolean
+        when {
+            bypassVpn && processBound -> {
+                proxyMode = GeckoProxyMode.DIRECT_BYPASS
+                useDoh = dohEnabled
+            }
+            bypassVpn && allowBindSync -> {
+                val physNet = container?.networkMonitor?.activePhysicalNetwork(forceOverProxy)
+                val relayPort = if (physNet != null) {
+                    container.localProxyServer.updateBypassNetwork(physNet) {
+                        container.networkMonitor.noteVpnBypassRejected()
+                    }
+                } else 0
+                if (relayPort > 0) {
+                    proxyMode = GeckoProxyMode.HTTP_RELAY
+                    bypassPort = relayPort
+                }
+                useDoh = false
+            }
+            bypassVpn -> {
+                proxyMode = GeckoProxyMode.HTTP_RELAY
+                useDoh = false
+            }
+            else -> {
+                proxyMode = GeckoProxyMode.SYSTEM_DEFAULT
+                useDoh = dohEnabled && !yieldToSystem
+            }
+        }
+
+        return GeckoNetworkDecision(
+            dohUri = dohUri,
+            netState = netState,
+            forceOverProxy = forceOverProxy,
+            bypassVpn = bypassVpn,
+            processBound = processBound,
+            proxyMode = proxyMode,
+            bypassPort = bypassPort,
+            useDoh = useDoh,
+        )
+    }
+
+    private fun applyNetworkDecision(
+        rt: GeckoRuntime,
+        container: org.linuxdo.android.AppContainer?,
+        decision: GeckoNetworkDecision,
+    ) {
+        GeckoAuthBridge.syncProxyConfig(decision.proxyMode, decision.bypassPort)
+        val boundHandle = container?.networkMonitor?.currentBoundPhysicalNetworkHandle() ?: 0L
+        val nextSignature = decision.signature(boundHandle)
+        val prevSignature = lastAppliedNetworkSignature
+        // 进程绑网或系统代理状态切换但 DoH URI 未变时，Gecko 内部 TRRServiceBase 可能仍缓存着旧代理连接信息，
+        // 先清空再恢复 URI，触发 TRRService::SetURI 重新构建连接信息。
+        if (decision.useDoh && prevSignature != null && prevSignature != nextSignature) {
+            rt.settings.setTrustedRecursiveResolverUri("")
+        }
+        rt.settings.setTrustedRecursiveResolverUri(decision.dohUri)
+        rt.settings.setTrustedRecursiveResolverMode(decision.trrMode)
+        lastAppliedNetworkSignature = nextSignature
+    }
+
     fun refreshNetworkSettings(context: Context) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             Handler(Looper.getMainLooper()).post { refreshNetworkSettings(context.applicationContext) }
@@ -59,24 +159,8 @@ object GeckoManager {
         }
         val rt = runtime ?: return
         val container = (context.applicationContext as? App)?.container ?: return
-        val store = container.sessionStore
-        val dohUri = resolveEffectiveDohUri(container)
-        val forceOverProxy = store.isDohForceOverProxyEnabled()
-        val netState = container.networkMonitor.detect()
-        val bypassVpn = netState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)
-        val bypassPort = if (bypassVpn) {
-            val physNet = container.networkMonitor.activePhysicalNetwork(forceOverProxy)
-            container.localProxyServer.updateBypassNetwork(physNet) {
-                container.networkMonitor.noteVpnBypassRejected()
-            }
-        } else 0
-        val useBypassProxy = bypassVpn && bypassPort > 0
-        GeckoAuthBridge.syncBypassProxyPort(if (useBypassProxy) bypassPort else 0)
-        val useDoh = !useBypassProxy && store.isDohEnabled() && !netState.shouldYieldToSystem(forceOverProxy)
-        rt.settings.setTrustedRecursiveResolverUri(dohUri)
-        rt.settings.setTrustedRecursiveResolverMode(
-            if (useDoh) GeckoRuntimeSettings.TRR_MODE_ONLY else GeckoRuntimeSettings.TRR_MODE_DISABLED,
-        )
+        val decision = resolveGeckoNetworkDecision(context, allowBindSync = true)
+        applyNetworkDecision(rt, container, decision)
         org.linuxdo.android.net.NetDiagnostics.log("Gecko 网络设置已同步 " + runtimeNetworkSummary(context))
     }
 
@@ -87,36 +171,20 @@ object GeckoManager {
     fun getOrCreateRuntime(context: Context): GeckoRuntime {
         check(Looper.myLooper() == Looper.getMainLooper()) { "只能在主线程初始化 GeckoRuntime" }
         val container = (context.applicationContext as? App)?.container
-        val store = container?.sessionStore
-        val dohUri = resolveEffectiveDohUri(container)
-        val forceOverProxy = store?.isDohForceOverProxyEnabled() == true
-        val netState = container?.networkMonitor?.detect()
-        val bypassVpn = netState?.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) == true
-        val bypassPort = if (bypassVpn) {
-            container?.let { c ->
-                val physNet = c.networkMonitor.activePhysicalNetwork(forceOverProxy)
-                c.localProxyServer.updateBypassNetwork(physNet) {
-                    c.networkMonitor.noteVpnBypassRejected()
-                }
-            } ?: 0
-        } else 0
-        val useBypassProxy = bypassVpn && bypassPort > 0
-        val useDoh = !useBypassProxy && store?.isDohEnabled() != false &&
-            netState?.shouldYieldToSystem(forceOverProxy) != true
-        val trrMode = if (useDoh) GeckoRuntimeSettings.TRR_MODE_ONLY else GeckoRuntimeSettings.TRR_MODE_DISABLED
+        val decision = resolveGeckoNetworkDecision(context, allowBindSync = true)
         runtime?.let {
-            GeckoAuthBridge.syncBypassProxyPort(if (useBypassProxy) bypassPort else 0)
-            it.settings.setTrustedRecursiveResolverUri(dohUri)
-            it.settings.setTrustedRecursiveResolverMode(trrMode)
+            applyNetworkDecision(it, container, decision)
             return it
         }
 
         val configFile = File(context.filesDir, "geckoview-config.yaml")
         // prefs 的键是原始 Gecko 参数名；类型由 YAML 值决定，不追加类型后缀。
+        // network.process.enabled=false：锁定 Necko 在主进程内运行以继承 bindProcessToNetwork，避免独立 :socket 子进程绕回 VPN。
         // disableIPv6：OkHttp 直连只走 Anycast IPv4，双栈网络下 Gecko 走 IPv6 过盾拿到的 cf_clearance 交给 OkHttp 会被判为另一访客。
         // 该配置只在创建 GeckoRuntime 时读取，改动需重启进程生效。
         val configContent = """
             prefs:
+              network.process.enabled: false
               network.proxy.type: 5
               security.tls.version.max: 4
               security.tls.version.min: 3
@@ -130,8 +198,8 @@ object GeckoManager {
 
         val settings = GeckoRuntimeSettings.Builder()
             .configFilePath(configFile.absolutePath)
-            .trustedRecursiveResolverUri(dohUri)
-            .trustedRecursiveResolverMode(trrMode)
+            .trustedRecursiveResolverUri(decision.dohUri)
+            .trustedRecursiveResolverMode(decision.trrMode)
             .javaScriptEnabled(true)
             .consoleOutput(false)
             .debugLogging(false)
@@ -146,36 +214,42 @@ object GeckoManager {
 
         val rt = GeckoRuntime.create(context.applicationContext, settings)
         runtime = rt
-        GeckoAuthBridge.syncBypassProxyPort(if (useBypassProxy) bypassPort else 0)
+        val boundHandle = container?.networkMonitor?.currentBoundPhysicalNetworkHandle() ?: 0L
+        lastAppliedNetworkSignature = decision.signature(boundHandle)
+        GeckoAuthBridge.syncProxyConfig(decision.proxyMode, decision.bypassPort)
         GeckoAuthBridge.warmUpExtension(rt)
-        Log.d(TAG, "GeckoRuntime 已启用 ECH，TRR mode=$trrMode，bypassVpn=$useBypassProxy，DoH host=${Uri.parse(dohUri).host}")
+        Log.d(
+            TAG,
+            "GeckoRuntime 已启用 ECH，TRR mode=${decision.trrMode}，proxyMode=${decision.proxyMode}，" +
+                "processBound=${decision.processBound}，DoH host=${Uri.parse(decision.dohUri).host}",
+        )
         return rt
     }
 
+    /** 当前 GeckoRuntime 是否正在使用内置 DoH + ECH（包含物理网卡进程绑定直连）。 */
+    fun isUsingDoh(context: Context): Boolean =
+        resolveGeckoNetworkDecision(context, allowBindSync = false).useDoh
+
     /** 当前 GeckoRuntime 生效的 DNS/TRR 与代理让渡摘要，供验证页与静默补签诊断对照。 */
     fun runtimeNetworkSummary(context: Context): String {
-        val container = (context.applicationContext as? App)?.container
-        val store = container?.sessionStore
-        val dohUri = resolveEffectiveDohUri(container)
-        val netState = container?.networkMonitor?.detect()
-        val pauseDoh = netState?.shouldPauseDoh == true
-        val forceOverProxy = store?.isDohForceOverProxyEnabled() == true
-        val bypassVpn = netState?.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) == true
-        val useDoh = !bypassVpn && store?.isDohEnabled() != false &&
-            netState?.shouldYieldToSystem(forceOverProxy) != true
+        val decision = resolveGeckoNetworkDecision(context, allowBindSync = false)
+        val pauseDoh = decision.netState?.shouldPauseDoh == true
         val trrLabel = when {
-            bypassVpn -> "BYPASS_VPN(物理网卡直连)"
-            useDoh -> "ONLY(DoH+ECH)"
+            decision.bypassVpn && decision.processBound && decision.useDoh -> "ONLY(DoH+ECH/物理网卡直连)"
+            decision.bypassVpn && !decision.processBound -> "BYPASS_VPN(物理中继兜底)"
+            decision.useDoh -> "ONLY(DoH+ECH)"
             else -> "DISABLED(系统/代理)"
         }
-        val dohHost = runCatching { Uri.parse(dohUri).host }.getOrNull() ?: "-"
-        return "TRR=$trrLabel doh=$dohHost pauseDoh=$pauseDoh bypassVpn=$bypassVpn forceOverProxy=$forceOverProxy"
+        val dohHost = runCatching { Uri.parse(decision.dohUri).host }.getOrNull() ?: "-"
+        return "TRR=$trrLabel doh=$dohHost pauseDoh=$pauseDoh bypassVpn=${decision.bypassVpn} " +
+            "processBound=${decision.processBound} forceOverProxy=${decision.forceOverProxy}"
     }
 
     /** 验证视图共用 TextureView，并兼容宿主转发的非标准触摸序列。 */
     fun createGeckoView(
         context: Context,
         allowTouchInterceptOverride: Boolean? = null,
+        onUserTouchDown: (() -> Unit)? = null,
     ): GeckoView {
         return object : GeckoView(context) {
             private var gestureDownTime: Long? = null
@@ -189,6 +263,7 @@ object GeckoManager {
 
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    onUserTouchDown?.invoke()
                     gestureDownTime = event.downTime
                     if (allowTouchInterceptOverride == true) {
                         parent?.requestDisallowInterceptTouchEvent(true)

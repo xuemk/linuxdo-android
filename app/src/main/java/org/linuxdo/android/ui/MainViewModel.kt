@@ -226,6 +226,8 @@ private const val SCROLL_IDLE_DELAY_MS = 400L
 private const val UNREAD_CHALLENGE_BACKOFF_MS = 3 * 60 * 1_000L
 private const val APP_PATH_PROBE_FIRST_DELAY_MS = 2_500L
 private const val APP_PATH_PROBE_INTERVAL_MS = 3_000L
+/** 登录后等待后台过盾收口的上限：覆盖验证视图预热的最长 30s，再留 2s 余量。 */
+private const val LOGIN_CLEARANCE_WAIT_MS = 32_000L
 
 data class DetailUiState(
     val topic: TopicDetail? = null,
@@ -1937,8 +1939,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(getApplication())
     }
 
-    fun setDohServerSelected(server: org.linuxdo.android.net.DohServer) {
+    /** [pinned] 为 true 表示用户手动指定：定时优选不会把它换掉，被故障切走后会优先切回。 */
+    fun setDohServerSelected(server: org.linuxdo.android.net.DohServer, pinned: Boolean = true) {
         store.setDohServerUrl(server.url)
+        store.setDohServerPinned(pinned)
         _selectedDohServerUrl.value = server.url
         container.dohCoordinator.manualSelect(server)
         org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(getApplication())
@@ -1965,6 +1969,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDohForceOverProxy(enabled: Boolean) {
         store.setDohForceOverProxyEnabled(enabled)
         _dohForceOverProxy.value = enabled
+        container.syncProcessNetworkBinding()
         container.dohCoordinator.refresh()
         container.updateWebViewProxyState()
         org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(getApplication())
@@ -2189,7 +2194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newList = existing.map { if (it.id == oldServer.id) updatedServer else it }
         saveDohServers(newList)
         if (_selectedDohServerUrl.value.trimEnd('/') == oldServer.id) {
-            setDohServerSelected(updatedServer)
+            setDohServerSelected(updatedServer, pinned = store.isDohServerPinned())
         }
     }
 
@@ -2198,7 +2203,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val finalList = if (newList.isEmpty()) org.linuxdo.android.net.DohPresets.ALL else newList
         saveDohServers(finalList)
         if (_selectedDohServerUrl.value.trimEnd('/') == server.id) {
-            setDohServerSelected(finalList.first())
+            setDohServerSelected(finalList.first(), pinned = false)
         }
     }
 
@@ -2208,7 +2213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.markBackupDohPresetMigrated()
         val defaultList = org.linuxdo.android.net.DohPresets.ALL
         _dohServers.value = defaultList
-        setDohServerSelected(org.linuxdo.android.net.DohPresets.DEFAULT)
+        setDohServerSelected(org.linuxdo.android.net.DohPresets.DEFAULT, pinned = false)
         container.rebuildHttpClient()
     }
 
@@ -3672,6 +3677,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                         boot()
+                        guideVerificationAfterLogin("密码登录", bootJob)
                     }
                     need2FA -> {
                         diagnostics.log("安全验证通过，需要进行二步验证 (2FA)")
@@ -3847,6 +3853,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         _loginUiState.update { LoginUiState() }
                         boot()
+                        guideVerificationAfterLogin("邮件登录", bootJob)
                     }
                     need2FA -> {
                         diagnostics.log("邮件登录安全验证通过，需要进行二步验证 (2FA)")
@@ -4016,6 +4023,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _loginUiState.update { it.copy(webAuthMessage = null) }
                 _loginUiState.update { LoginUiState() }
                 boot()
+                guideVerificationAfterLogin("网页授权登录", bootJob)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: NeedsInteractiveVerification) {
@@ -4120,6 +4128,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 diagnostics.log("扫码登录兑换成功，重新加载会话")
                 _loginUiState.update { LoginUiState() }
                 boot()
+                guideVerificationAfterLogin("扫码登录", bootJob)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: NeedsInteractiveVerification) {
@@ -4147,6 +4156,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 diagnostics.log("扫码登录兑换失败: ${error.javaClass.simpleName}")
                 _loginUiState.update {
                     it.copy(webAuthLoading = false, webAuthMessage = null, error = error.message ?: "扫码登录失败，请重试")
+                }
+            }
+        }
+    }
+
+    private var loginClearanceGuideJob: Job? = null
+
+    /**
+     * 密码、邮件、网页授权或扫码等登录链路收口后可能还没有可用的 cf_clearance（hCaptcha/API 兑换不会签发 CF 凭据）；
+     * 而阅读进度上报（/topics/timings）、写请求与 CDK 等子站授权都需要有效凭据。
+     * 进入登录页或启动时拉起的后台预热若还在静默过盾，先等它收口（验证页一打开它就会让行中止）；
+     * 收口后仍无可用凭据且用户停在列表时，趁刚登录补签一次安全凭据。
+     * 已经点进帖子就不打断，交由后续撞盾提示处理。验证页遇到非交互挑战会自动通过，仅需要点选时才露出验证框。
+     */
+    private fun guideVerificationAfterLogin(source: String, startupJob: Job?) {
+        loginClearanceGuideJob?.cancel()
+        loginClearanceGuideJob = viewModelScope.launch {
+            startupJob?.join()
+            if (_state.value.screen != Screen.List || !store.hasSessionCookie()) return@launch
+            val generation = store.sessionGeneration
+            val waitStartedAt = SystemClock.elapsedRealtime()
+            while (browser.isSilentClearanceWorkActive() &&
+                SystemClock.elapsedRealtime() - waitStartedAt < LOGIN_CLEARANCE_WAIT_MS
+            ) {
+                delay(300L)
+            }
+            val waitedMs = SystemClock.elapsedRealtime() - waitStartedAt
+            if (generation != store.sessionGeneration || _state.value.screen != Screen.List || !store.hasSessionCookie()) {
+                return@launch
+            }
+            when {
+                browser.hasHealthyCfClearance() ->
+                    diagnostics.log("${source}后已持有可用 cf_clearance(等待后台过盾 ${waitedMs}ms)，无需补验证")
+                browser.isSilentClearanceWorkActive() ->
+                    diagnostics.log("${source}后后台过盾 ${waitedMs}ms 仍未收口，交由后续请求按需提示")
+                _readSyncVerifyBanner.value -> Unit
+                !store.isAppInForeground() ->
+                    diagnostics.log("${source}后应用已退后台，暂不主动弹验证页，交由后续请求按需提示")
+                activeTopicIds.isNotEmpty() ->
+                    diagnostics.log("${source}后无可用 cf_clearance，正在看帖不打断，交由后续请求按需提示")
+                else -> {
+                    diagnostics.log("${source}后无可用 cf_clearance(等待后台过盾 ${waitedMs}ms)，进入安全验证")
+                    openLoginClearanceVerification(source)
                 }
             }
         }
@@ -9890,6 +9942,9 @@ fun openTopicSearch(topicId: Long, title: String) {
             _dohSummaries.value = summaries
             _selectedDohServerUrl.value = selectedUrl
         }
+        container.dohCoordinator.onServerAutoSwitched = { url ->
+            _selectedDohServerUrl.value = url
+        }
         container.dohCoordinator.onSmartRouteUpdated = { mode, directMs, dohMs, summary ->
             _smartRouteMode.value = mode
             _smartDirectLatency.value = directMs.takeIf { it >= 0 }
@@ -10631,6 +10686,9 @@ fun openTopicSearch(topicId: Long, title: String) {
                     }
                 }
             } else {
+                // 阅读同步/扫码补盾进验证页就是为了换发新 cf_clearance；只读接口 /session/current.json 零凭据也常返回 200，
+                // 放行旁路探测会在慢网加载 >2.5s 或 Turnstile 刚过完等待落库的 1s 窗口内误关验证页并丢弃新凭据。
+                if (verificationFromReadSync) return
                 // 验证页尚未收口：用户可能已开代理/换了网络，App 通道不再被挑战，页面却停在 404 或加载失败上。
                 // 正在人工交互挑战组件或处于 429 冷却时不探测，避免对 CF 额外发请求。
                 val now = SystemClock.elapsedRealtime()
@@ -11535,6 +11593,12 @@ fun openTopicSearch(topicId: Long, title: String) {
         val probePath = readSyncVerificationProbePath
         viewModelScope.launch { enterWebScreen(Screen.Verify, "阅读同步 CF 风控", probePath) }
     }
+
+    /** 登录后补签首次 cf_clearance：复用 verificationFromReadSync 屏蔽零凭据 GET 旁路误收口，确保拿到真实凭据再返回。 */
+    private fun openLoginClearanceVerification(source: String) {
+        verificationFromReadSync = true
+        viewModelScope.launch { enterWebScreen(Screen.Verify, "${source}后补签安全凭据", null) }
+    }
     private var verificationDismissed = false
 
     /** 有限次数的 App 复核仍未确认恢复；停止自动请求，等待用户重试或返回。 */
@@ -11645,8 +11709,13 @@ fun openTopicSearch(topicId: Long, title: String) {
     }
 
     private fun restartVerificationIfNetworkChanged(): Boolean {
+        if (browser.isVerifyDohSwitchInProgress()) return false
         val generation = container.dohCoordinator.currentEpoch.get().generation
         if (generation == verificationNetworkGeneration) return false
+        if (browser.consumeAutoDohSwitchedGeneration(generation)) {
+            verificationNetworkGeneration = generation
+            return false
+        }
         if (TopicRepository.isRateLimitCoolingDown()) return true
         diagnostics.log("验证期间网络已切换(gen=$verificationNetworkGeneration->$generation)，保留原请求并重新加载验证页")
         retryVerification()

@@ -60,9 +60,13 @@ object DohPresets {
         bootstrapIps = listOf("172.64.146.66", "172.67.169.112", "172.64.149.44"),
     )
 
-    /** 全部内置预置节点，按优先级排列 */
-    val ALL: List<DohServer> = listOf(SHIHUANG_DOH, LINUXDO_EDGE, SELF_BUILT_BACKUP_DOH)
+    /**
+     * 全部内置预置节点，按优先级排列：一摩尔氚优先；自建备灾虽慢但稳定，排第二；始皇放最后，
+     * 实测部分网络下它把挑战页与 Turnstile 解析到不同地址段，会让验证页点选后反复重新挑战。
+     * 定时优选与故障切换都按这个顺序挑选。
+     */
+    val ALL: List<DohServer> = listOf(LINUXDO_EDGE, SELF_BUILT_BACKUP_DOH, SHIHUANG_DOH)
 
     /** 默认启用的节点（首选） */
-    val DEFAULT: DohServer = SHIHUANG_DOH
+    val DEFAULT: DohServer = LINUXDO_EDGE
 }

@@ -6,7 +6,9 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.ProxyInfo
 import android.net.RouteInfo
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -97,11 +99,25 @@ class NetworkStateMonitor(
                 byteArrayOf(162.toByte(), 159.toByte(), 128.toByte(), 1.toByte()),
             ).mapNotNull { raw -> runCatching { InetAddress.getByAddress(raw) }.getOrNull() }
         }
+        private val JAVA_PROXY_PROPERTY_KEYS = listOf(
+            "http.proxyHost",
+            "http.proxyPort",
+            "http.nonProxyHosts",
+            "https.proxyHost",
+            "https.proxyPort",
+            "https.nonProxyHosts",
+            "proxyHost",
+            "proxyPort",
+            "socksProxyHost",
+            "socksProxyPort",
+        )
     }
 
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private val physicalNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
+    private val processBindLock = Any()
+    @Volatile private var boundPhysicalNetworkHandle = 0L
     @Volatile private var vpnBypassBlocked = false
     @Volatile private var lastActiveVpnHandle = 0L
     @Volatile private var rejectedVpnNetworkHandle = 0L
@@ -151,6 +167,15 @@ class NetworkStateMonitor(
 
         override fun onLost(network: Network) {
             physicalNetworks.remove(network)
+            if (boundPhysicalNetworkHandle == network.networkHandle) {
+                synchronized(processBindLock) {
+                    if (boundPhysicalNetworkHandle == network.networkHandle) {
+                        runCatching { connectivity?.bindProcessToNetwork(null) }
+                        boundPhysicalNetworkHandle = 0L
+                        syncJavaProxyProperties(runCatching { connectivity?.defaultProxy }.getOrNull())
+                    }
+                }
+            }
             scheduleRefresh()
         }
     }
@@ -298,6 +323,99 @@ class NetworkStateMonitor(
         return allowed
     }
 
+    fun isProcessBoundToPhysicalNetwork(): Boolean = boundPhysicalNetworkHandle != 0L
+
+    fun currentBoundPhysicalNetworkHandle(): Long = boundPhysicalNetworkHandle
+
+    /**
+     * 在「开启接管公网的 VPN + 允许绕过 + 开启代理环境保持 DoH」时将当前进程默认网络绑定到物理网卡，
+     * 让同进程的 GeckoView 与原生请求共享同一物理出口，从而保持原生 DoH + ECH 直连；
+     * 条件不满足、物理网卡丢失或遇 EPERM 时立即解绑并恢复代理系统属性。
+     */
+    fun syncProcessNetworkBinding(forceOverProxy: Boolean): Boolean {
+        val cm = connectivity ?: return false
+        val state = detect()
+        synchronized(processBindLock) {
+            if (state.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) && !vpnBypassBlocked) {
+                val physNet = resolveBestPhysicalNetwork(cm)
+                if (physNet != null) {
+                    val targetHandle = physNet.networkHandle
+                    val currentBoundHandle = runCatching { cm.boundNetworkForProcess?.networkHandle ?: 0L }.getOrDefault(0L)
+                    if (boundPhysicalNetworkHandle == targetHandle && currentBoundHandle == targetHandle) {
+                        val physProxy = runCatching { cm.getLinkProperties(physNet)?.httpProxy }.getOrNull()
+                        syncJavaProxyProperties(physProxy)
+                        return true
+                    }
+                    val ok = runCatching { cm.bindProcessToNetwork(physNet) }.getOrDefault(false)
+                    if (ok) {
+                        boundPhysicalNetworkHandle = targetHandle
+                        val physProxy = runCatching { cm.getLinkProperties(physNet)?.httpProxy }.getOrNull()
+                        syncJavaProxyProperties(physProxy)
+                        NetDiagnostics.log("进程网络已绑定物理网卡(handle=$targetHandle)，GeckoView 保持 DoH+ECH 直连")
+                        return true
+                    }
+                    runCatching { cm.bindProcessToNetwork(null) }
+                    boundPhysicalNetworkHandle = 0L
+                    syncJavaProxyProperties(runCatching { cm.defaultProxy }.getOrNull())
+                    NetDiagnostics.log("进程绑定物理网卡失败，GeckoView 回退本地中继模式")
+                    return false
+                }
+            }
+            val wasBound = boundPhysicalNetworkHandle != 0L ||
+                runCatching { cm.boundNetworkForProcess != null }.getOrDefault(false)
+            if (wasBound) {
+                runCatching { cm.bindProcessToNetwork(null) }
+                boundPhysicalNetworkHandle = 0L
+                syncJavaProxyProperties(runCatching { cm.defaultProxy }.getOrNull())
+                NetDiagnostics.log("进程网络已解绑物理网卡，恢复跟随系统网络")
+            } else if (!state.isProxy && runCatching { cm.defaultProxy == null }.getOrDefault(false)) {
+                if (!System.getProperty("http.proxyHost").isNullOrBlank() ||
+                    !System.getProperty("https.proxyHost").isNullOrBlank() ||
+                    !System.getProperty("proxyHost").isNullOrBlank() ||
+                    !System.getProperty("socksProxyHost").isNullOrBlank()
+                ) {
+                    syncJavaProxyProperties(null)
+                }
+            }
+            return false
+        }
+    }
+
+    private fun syncJavaProxyProperties(proxyInfo: ProxyInfo?) {
+        if (proxyInfo != null) {
+            val pacUrl = runCatching { proxyInfo.pacFileUrl }.getOrNull()
+            if (pacUrl != null && pacUrl != Uri.EMPTY) return
+        }
+        val host = proxyInfo?.host?.trim().takeIf { !it.isNullOrEmpty() }
+        val port = proxyInfo?.port ?: -1
+        if (host != null && port > 0) {
+            val portText = port.toString()
+            val exclusions = runCatching { proxyInfo?.exclusionList }.getOrNull()
+                ?.mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+                ?.joinToString("|")
+                .orEmpty()
+            System.setProperty("http.proxyHost", host)
+            System.setProperty("http.proxyPort", portText)
+            System.setProperty("https.proxyHost", host)
+            System.setProperty("https.proxyPort", portText)
+            if (exclusions.isNotEmpty()) {
+                System.setProperty("http.nonProxyHosts", exclusions)
+                System.setProperty("https.nonProxyHosts", exclusions)
+            } else {
+                System.clearProperty("http.nonProxyHosts")
+                System.clearProperty("https.nonProxyHosts")
+            }
+            System.clearProperty("proxyHost")
+            System.clearProperty("proxyPort")
+            System.clearProperty("socksProxyHost")
+            System.clearProperty("socksProxyPort")
+        } else {
+            JAVA_PROXY_PROPERTY_KEYS.forEach { key ->
+                runCatching { System.clearProperty(key) }
+            }
+        }
+    }
+
     /** 当前开启 VPN 且允许绕过时返回底层活跃物理网络，否则返回 null。 */
     fun activePhysicalNetwork(forceOverProxy: Boolean): Network? {
         val state = detect()
@@ -315,6 +433,13 @@ class NetworkStateMonitor(
             vpnBypassBlocked = true
             cachedBindProbe = (lastActiveVpnHandle to current.physicalNetworkHandle) to false
         }
+        synchronized(processBindLock) {
+            if (boundPhysicalNetworkHandle != 0L || runCatching { connectivity?.boundNetworkForProcess != null }.getOrDefault(false)) {
+                runCatching { connectivity?.bindProcessToNetwork(null) }
+                boundPhysicalNetworkHandle = 0L
+                syncJavaProxyProperties(runCatching { connectivity?.defaultProxy }.getOrNull())
+            }
+        }
         Log.w(TAG, "当前 VPN 不允许应用绕过（EPERM），自动回退让渡/隧道内策略")
         scheduleRefresh()
     }
@@ -322,9 +447,15 @@ class NetworkStateMonitor(
     @Synchronized
     fun detect(): NetworkSecurityState {
         val cm = connectivity
-        // 其他 UID 使用的 VPN 不代表本 App 的出口；状态暂不可读时避免切换传输策略。
+        val bound = runCatching { cm?.boundNetworkForProcess }.getOrNull()
+        // 其他 UID 使用的 VPN 不代表本 App 的出口；进程绑定物理网时部分系统查询会受影响，需优先读取系统默认网络。
         val activeInfo = if (cm == null) null else runCatching {
-            val active = cm.activeNetwork
+            val rawActive = cm.activeNetwork
+            val active = if (bound != null && rawActive == bound) {
+                lastDefaultNetwork?.takeUnless { it == bound } ?: rawActive
+            } else {
+                rawActive
+            }
             val caps = active?.let { cm.getNetworkCapabilities(it) }
             active to (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
         }.onFailure {
@@ -335,7 +466,11 @@ class NetworkStateMonitor(
         val isVpn = activeInfo?.second
 
         val isProxy = if (cm == null) null else runCatching {
-            cm.defaultProxy != null
+            if (bound != null) {
+                activeNetwork?.let { cm.getLinkProperties(it)?.httpProxy != null } ?: false
+            } else {
+                cm.defaultProxy != null
+            }
         }.onFailure {
             Log.w(TAG, "读取系统代理失败，保留上次代理状态: ${it.javaClass.simpleName}")
         }.getOrNull()

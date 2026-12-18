@@ -263,6 +263,41 @@ class BrowserSession(
     /** 首次探测到活跃挑战元素的时间戳，给自动过盾留出短暂窗口，避免非交互挑战一闪而过。 */
     @Volatile private var activeChallengeDetectedAt = 0L
 
+    /**
+     * 识别「点选后又被重新挑战」：当前这一页出现挑战标题的时间、出现后用户是否点过页面、
+     * 上一页是否「出过挑战且被点过」。上一页满足而新一页又是挑战页，就是 Cloudflare 拒收了这次点选。
+     */
+    @Volatile private var verifyLoadChallengeShownAt = 0L
+    @Volatile private var verifyTouchedSinceChallenge = false
+    @Volatile private var verifyPrevLoadChallengedAfterTouch = false
+    /** 每轮验证最多自动换一次 DoH，避免在多个节点间来回重载。 */
+    @Volatile private var verifyDohSwitchUsed = false
+    private var verifyLoopReloadJob: Job? = null
+    private var verifyProxyRetryJob: Job? = null
+    @Volatile private var verifyProxyErrorRetried = false
+    @Volatile private var verifyDohSwitchInProgress = false
+    @Volatile private var verifyAutoSwitchedGeneration = -1L
+
+    /** 验证页点选后反复被重新挑战时换一个 DoH 节点；返回新节点名称及代次，无法切换时返回 null。 */
+    var onVerifyChallengeLoop: (suspend () -> Pair<String, Long>?)? = null
+
+    fun isVerifyDohSwitchInProgress(): Boolean = verifyDohSwitchInProgress
+
+    fun consumeAutoDohSwitchedGeneration(generation: Long): Boolean {
+        if (verifyAutoSwitchedGeneration != generation) return false
+        verifyAutoSwitchedGeneration = -1L
+        return true
+    }
+
+    /**
+     * 后台过盾停在需要点选的挑战页而超时的时间与当时的网络代次。同一代次 5 分钟内不再重复静默补签，
+     * 直接交给验证提示：再跑一次也只会再等 14 秒、再多打一次 /challenge。
+     */
+    @Volatile private var interactiveChallengeSeenAt = 0L
+    @Volatile private var interactiveChallengeNetworkGeneration = -1L
+    /** 由宿主提供当前网络代次（DoH 节点、线路或网络变化都会推进），用于判断上面的记录是否还适用。 */
+    var networkGenerationProvider: (() -> Long)? = null
+
     fun isChallengeOriginReached(): Boolean = challengeOriginReached
 
     /** 最近一次静默重验证的结论；TIMEOUT 仅表示等待内未取得凭据，不证明需要人工交互。 */
@@ -1098,15 +1133,10 @@ class BrowserSession(
     /** 把 Gecko 签发的 cf_clearance 写进系统 CookieManager 并同步到加密存储，OkHttp 从那里取。只搬 cf_clearance，不动会话 Cookie。 */
     private fun adoptGeckoClearance(clearance: String) {
         val manager = CookieManager.getInstance()
-        val existingRaw = manager.getCookie(Config.BASE_URL).orEmpty()
-        existingRaw.split(';')
-            .map { it.trim() }
-            .filter { it.substringBefore('=').trim().equals(CF_CLEARANCE_COOKIE, ignoreCase = true) }
-            .map { it.substringAfter('=').trim() }
-            .filter { it.isNotBlank() && it != clearance }
-            .forEach { old ->
-                store.noteClearanceChallenged(old, host = Config.HOST, source = "adoptGeckoClearance替换")
-            }
+        val oldValues = cfClearanceValues(manager.getCookie(Config.BASE_URL)).filter { it != clearance }
+        oldValues.forEach { old ->
+            store.noteClearanceChallenged(old, host = Config.HOST, source = "adoptGeckoClearance替换")
+        }
         manager.setCookie(
             Config.BASE_URL,
             "$CF_CLEARANCE_COOKIE=$clearance; Path=/; Domain=${Config.HOST}; Max-Age=0; Secure; HttpOnly",
@@ -1116,8 +1146,25 @@ class BrowserSession(
             "$CF_CLEARANCE_COOKIE=$clearance; Path=/; Domain=.${Config.HOST}; Max-Age=86400; Secure; HttpOnly; SameSite=None",
         )
         manager.flush()
+        interactiveChallengeSeenAt = 0L
+        if (oldValues.isNotEmpty()) {
+            // 被新值覆盖掉的旧值已不存在；覆盖后仍残留的是删不掉的僵尸副本，必须永久作废，否则切网清判废记录后会复活。
+            val survivors = cfClearanceValues(manager.getCookie(Config.BASE_URL)).toSet()
+            oldValues.filter { it in survivors }.forEach { old ->
+                store.revokeClearancePermanently(old, source = "adoptGeckoClearance替换后残留")
+            }
+        }
         store.syncFromWebView()
     }
+
+    /** 原始 Cookie 头里所有 cf_clearance 值（含根域/子域/分区副本），去重保序。 */
+    private fun cfClearanceValues(rawHeader: String?): List<String> =
+        rawHeader.orEmpty().split(';')
+            .map { it.trim() }
+            .filter { it.substringBefore('=').trim().equals(CF_CLEARANCE_COOKIE, ignoreCase = true) }
+            .map { it.substringAfter('=').trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
 
     /**
      * 内置同域网页 / 帖内预览页面完成时，若 Gecko 持有未判废的新 cf_clearance，同步回 SessionStore。
@@ -1307,6 +1354,17 @@ class BrowserSession(
 
     private fun currentHealthyCfClearance(): String? =
         currentCfClearance()?.takeUnless { store.isClearanceChallenged(it) }
+
+    /** 当前是否持有未判废的 cf_clearance。需在主线程调用。 */
+    fun hasHealthyCfClearance(): Boolean = currentHealthyCfClearance() != null
+
+    /**
+     * 自动预热或静默补签是否仍在进行。可见验证页一打开，进行中的静默过盾会立即让行中止，
+     * 主动拉起验证页前要先等它收口，否则可能打断一次本可成功的无感过盾。需在主线程调用。
+     */
+    fun isSilentClearanceWorkActive(): Boolean =
+        prewarmJob?.isActive == true || solveMutex.isLocked ||
+            (verifyPhase != VerifyPhase.RUNNING && verifyProbeJob?.isActive == true)
 
     private fun isFreshCfClearance(value: String?): Boolean =
         !value.isNullOrBlank() &&
@@ -3093,10 +3151,15 @@ class BrowserSession(
             return view
         }
 
-        val geckoView = org.linuxdo.android.net.gecko.GeckoManager.createGeckoView(activityContext)
+        val geckoView = org.linuxdo.android.net.gecko.GeckoManager.createGeckoView(
+            activityContext,
+            onUserTouchDown = { if (verifyLoadChallengeShownAt != 0L) verifyTouchedSinceChallenge = true },
+        )
         val geckoSession = org.linuxdo.android.net.gecko.GeckoManager.createChallengeSession(
             context = activityContext,
             onLocationChanged = { url -> onVerifyGeckoLocation(geckoView, url) },
+            onPageStarted = { _ -> onVerifyGeckoPageStarted(geckoView) },
+            onTitleChanged = { title -> onVerifyGeckoTitle(geckoView, title) },
             onPageFinished = { url -> onVerifyGeckoPageFinished(geckoView, url) },
             onPageError = { url, error -> onVerifyGeckoLoadError(geckoView, url, error) },
             onDiagnostic = { message ->
@@ -3159,6 +3222,13 @@ class BrowserSession(
             return
         }
         if (store.sessionChanging || org.linuxdo.android.data.TopicRepository.isMainSiteGateBusy()) return
+        recentInteractiveChallengeElapsedMs()?.let { elapsed ->
+            diagnostics.logThrottled(
+                "automatic-cf-prewarm-interactive",
+                "后台过盾 ${elapsed / 1_000L}s 前已确认需要手动点选，跳过后台预热 ($reason)",
+            )
+            return
+        }
         val remaining = automaticPrewarmBackoff.remainingMs(generation, now)
         if (remaining > 0L) {
             diagnostics.logThrottled("automatic-cf-prewarm-backoff", "自动凭据预热退避中，还剩 ${remaining / 1_000L}s ($reason)")
@@ -3181,6 +3251,16 @@ class BrowserSession(
                 }
             }
         }
+    }
+
+    /** 最近 5 分钟内且网络代次未变时，若后台无头过盾已确认需要人工点选，返回距今毫秒数；否则返回 null。 */
+    private fun recentInteractiveChallengeElapsedMs(): Long? {
+        val seenAt = interactiveChallengeSeenAt
+        if (seenAt <= 0L) return null
+        val elapsed = SystemClock.elapsedRealtime() - seenAt
+        if (elapsed >= INTERACTIVE_CHALLENGE_SKIP_MS) return null
+        if (interactiveChallengeNetworkGeneration != (networkGenerationProvider?.invoke() ?: -1L)) return null
+        return elapsed
     }
 
     private fun finishAutomaticPrewarm(generation: Long, succeeded: Boolean, reason: String) {
@@ -3323,6 +3403,11 @@ class BrowserSession(
         mainGeckoInitJob = null
         verifyProbeJob?.cancel()
         verifyProbeJob = null
+        verifyLoopReloadJob?.cancel()
+        verifyLoopReloadJob = null
+        verifyProxyRetryJob?.cancel()
+        verifyProxyRetryJob = null
+        verifyDohSwitchInProgress = false
         mainGeckoView?.let { geckoBridges.remove(it)?.close() }
         mainGeckoView?.releaseSession()
         mainGeckoSession?.close()
@@ -3338,6 +3423,7 @@ class BrowserSession(
     private fun startVerifyLoad(view: GeckoView) {
         verifyProbeJob?.cancel()
         resetVerifyPageFlags()
+        verificationStartedAt = SystemClock.elapsedRealtime()
         verifyProbeJob = scope.launch(Dispatchers.Main) {
             val generation = store.sessionGeneration
             val session = view.session ?: return@launch
@@ -3389,6 +3475,60 @@ class BrowserSession(
         verificationNeedsInteraction = false
         verificationSawChallenge = false
         activeChallengeDetectedAt = 0L
+        verifyLoadChallengeShownAt = 0L
+        verifyTouchedSinceChallenge = false
+        verifyPrevLoadChallengedAfterTouch = false
+    }
+
+    private fun onVerifyGeckoPageStarted(view: GeckoView) {
+        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
+        verifyPrevLoadChallengedAfterTouch = verifyLoadChallengeShownAt != 0L && verifyTouchedSinceChallenge
+        verifyLoadChallengeShownAt = 0L
+        verifyTouchedSinceChallenge = false
+    }
+
+    private fun onVerifyGeckoTitle(view: GeckoView, title: String) {
+        if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
+        // 同一页内「Just a moment...」变成「请稍候…」只算一次
+        if (verifyLoadChallengeShownAt != 0L || !HEADLESS_CHALLENGE_TITLE_REGEX.containsMatchIn(title.trim())) return
+        verifyLoadChallengeShownAt = SystemClock.elapsedRealtime()
+        if (!verifyPrevLoadChallengedAfterTouch) return
+        verifyPrevLoadChallengedAfterTouch = false
+        if (verifyDohSwitchUsed) {
+            diagnostics.log("验证页点选后再次出现挑战，本轮已换过 DoH，不再自动切换")
+            return
+        }
+        verifyDohSwitchUsed = true
+        verifyDohSwitchInProgress = true
+        verifyLoopReloadJob?.cancel()
+        verifyLoopReloadJob = scope.launch(Dispatchers.Main) {
+            val switched = try {
+                withContext(Dispatchers.IO) {
+                    val result = onVerifyChallengeLoop?.invoke()
+                    if (result != null) {
+                        verifyAutoSwitchedGeneration = result.second
+                    }
+                    result
+                }
+            } finally {
+                verifyDohSwitchInProgress = false
+            }
+            if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return@launch
+            if (switched == null) {
+                diagnostics.log("验证页点选后再次出现挑战，当前网络未走 DoH 或没有可换的节点，未自动切换")
+                return@launch
+            }
+            diagnostics.log("验证页点选后再次出现挑战，已自动换用 DoH「${switched.first}」，稍后重新加载验证页")
+            verificationNeedsInteraction = false
+            verificationStartedAt = SystemClock.elapsedRealtime()
+            view.alpha = 0f
+            // 等新节点的 DoH 设置同步到 Gecko 再重载
+            delay(VERIFY_LOOP_RELOAD_DELAY_MS)
+            if (mainGeckoView === view && verifyPhase == VerifyPhase.RUNNING) {
+                verificationStartedAt = SystemClock.elapsedRealtime()
+                startVerifyLoad(view)
+            }
+        }
     }
 
     private fun onVerifyGeckoLocation(view: GeckoView, url: String) {
@@ -3414,6 +3554,30 @@ class BrowserSession(
 
     private fun onVerifyGeckoLoadError(view: GeckoView, url: String, error: org.mozilla.geckoview.WebRequestError) {
         if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return
+        if (error.code == org.mozilla.geckoview.WebRequestError.ERROR_PROXY_CONNECTION_REFUSED && !verifyProxyErrorRetried) {
+            verifyProxyErrorRetried = true
+            activeChallengeDetectedAt = 0L
+            verificationNeedsInteraction = false
+            verificationStartedAt = SystemClock.elapsedRealtime()
+            view.alpha = 0f
+            diagnostics.log("验证页遇代理端口切换 [6/38]，等待 1.2s 刷新网络配置后自动重试: ${GeckoManager.diagnosticUrl(url)}")
+            verifyProxyRetryJob?.cancel()
+            verifyProxyRetryJob = scope.launch(Dispatchers.Main) {
+                delay(1_200L)
+                if (verifyPhase != VerifyPhase.RUNNING || mainGeckoView !== view) return@launch
+                val context = attachedActivityContext ?: appContext
+                GeckoManager.refreshNetworkSettings(context)
+                resetVerifyPageFlags()
+                verificationStartedAt = SystemClock.elapsedRealtime()
+                view.session?.let { session ->
+                    session.stop()
+                    session.loadUri("${Config.BASE_URL}$CF_CHALLENGE_PATH")
+                }
+            }
+            return
+        }
+        verifyProxyRetryJob?.cancel()
+        verifyProxyRetryJob = null
         verifyLoadFailed = true
         verifyStallReason = when (error.code) {
             org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_HOST ->
@@ -3422,6 +3586,10 @@ class BrowserSession(
                 "连接验证服务超时，请检查网络或代理设置后重试"
             org.mozilla.geckoview.WebRequestError.ERROR_OFFLINE ->
                 "当前网络已断开，请连接网络后重试"
+            org.mozilla.geckoview.WebRequestError.ERROR_PROXY_CONNECTION_REFUSED ->
+                "代理连接被拒绝，切换代理或网络时可能短暂出现，请重试"
+            org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_PROXY_HOST ->
+                "无法连接代理服务器，请检查代理设置后重试"
             org.mozilla.geckoview.WebRequestError.ERROR_SECURITY_SSL,
             org.mozilla.geckoview.WebRequestError.ERROR_SECURITY_BAD_CERT,
             org.mozilla.geckoview.WebRequestError.ERROR_BAD_HSTS_CERT ->
@@ -3569,6 +3737,10 @@ class BrowserSession(
             verificationClearance = null
             verificationClearanceUserAgent = null
         }
+        verifyLoopReloadJob?.cancel()
+        verifyLoopReloadJob = null
+        verifyProxyRetryJob?.cancel()
+        verifyProxyRetryJob = null
         verifyPhase = VerifyPhase.DONE
         verificationNeedsInteraction = false
         mainGeckoView?.alpha = 0f
@@ -3816,10 +3988,11 @@ class BrowserSession(
     suspend fun beginInteractiveVerification() = withContext(Dispatchers.Main) {
         prewarmJob?.cancel()
         prewarmJob = null
-        // 重试时现场已无 clearance，保留首次进入时记下的那枚，供放弃验证时回填
+        // 重试时现场已无 clearance，保留首次进入时记下的那枚，供放弃验证时回填；
+        // 基线里混有已判废/永久作废的死值，不能拿来当备份，否则取消验证会把死值写回去再撞一次。
         verifyStaleClearances = store.cfClearancesForVerification()
         val backupClearance = store.syncFromWebView()[Config.CF_CLEARANCE_COOKIE]?.takeIf { it.isNotBlank() }
-            ?: verifyStaleClearances.lastOrNull { it.isNotBlank() }
+            ?: verifyStaleClearances.lastOrNull { it.isNotBlank() && !store.isClearanceChallenged(it) }
         backupClearance?.let {
             verificationClearance = it
             verificationClearanceUserAgent = store.userAgentOrNull()
@@ -3827,6 +4000,14 @@ class BrowserSession(
         verifyPhase = VerifyPhase.RUNNING
         verificationStartedAt = SystemClock.elapsedRealtime()
         resetVerifyPageFlags()
+        verifyLoopReloadJob?.cancel()
+        verifyLoopReloadJob = null
+        verifyProxyRetryJob?.cancel()
+        verifyProxyRetryJob = null
+        verifyDohSwitchInProgress = false
+        verifyAutoSwitchedGeneration = -1L
+        verifyDohSwitchUsed = false
+        verifyProxyErrorRetried = false
         store.clearCookie(Config.CF_CLEARANCE_COOKIE)
         val view = mainGeckoView
         if (view == null) {
@@ -3912,18 +4093,23 @@ class BrowserSession(
         verificationClearanceUserAgent = null
         val current = store.syncFromWebView()[Config.CF_CLEARANCE_COOKIE]
         if (!current.isNullOrBlank()) return@withContext
+        // 只回填仍然可用的值：已在当前网络撞过挑战或已永久作废的不回填（也不洗白判废记录），
+        // CookieManager 里还留着同值时也不再写第二份副本。
+        if (store.isClearanceChallenged(previous)) {
+            diagnostics.log("验证已取消，进入验证前的 cf_clearance(指纹 ${NetDiagnostics.fingerprint(previous)}) 已判废，不回填")
+            return@withContext
+        }
+        val manager = CookieManager.getInstance()
+        if (previous in cfClearanceValues(manager.getCookie(Config.BASE_URL))) return@withContext
         if (previousUserAgent != store.userAgentOrNull()) {
             diagnostics.log("验证已取消，旧 cf_clearance 的浏览器标识已变化，不回填不匹配的安全凭据")
             return@withContext
         }
-        CookieManager.getInstance().apply {
-            setCookie(
-                Config.BASE_URL,
-                "${Config.CF_CLEARANCE_COOKIE}=$previous; Domain=.${Config.HOST}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=86400",
-            )
-            flush()
-        }
-        store.clearChallengedClearances()
+        manager.setCookie(
+            Config.BASE_URL,
+            "${Config.CF_CLEARANCE_COOKIE}=$previous; Domain=.${Config.HOST}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=86400",
+        )
+        manager.flush()
         diagnostics.log("验证已取消，回填进入验证前的 cf_clearance(指纹 ${NetDiagnostics.fingerprint(previous)})")
     }
 
@@ -3937,6 +4123,12 @@ class BrowserSession(
             verifyPhase = VerifyPhase.IDLE
             verifyProbeJob?.cancel()
             verifyProbeJob = null
+            verifyLoopReloadJob?.cancel()
+            verifyLoopReloadJob = null
+            verifyProxyRetryJob?.cancel()
+            verifyProxyRetryJob = null
+            verifyDohSwitchInProgress = false
+            verifyAutoSwitchedGeneration = -1L
             prewarmJob?.cancel()
             prewarmJob = null
             resetVerifyPageFlags()
@@ -4265,6 +4457,11 @@ class BrowserSession(
             if (outcome != SilentOutcome.CLEARED && clearanceAdoptedAt > 0L) {
                 outcome = SilentOutcome.CLEARED
             }
+            if (outcome == SilentOutcome.TIMEOUT && headlessInChallengePage && !isTargetSpecific) {
+                // 超时时仍停在挑战页：Cloudflare 要求人工点选，同一网络代次内再静默跑也是白等
+                interactiveChallengeSeenAt = SystemClock.elapsedRealtime()
+                interactiveChallengeNetworkGeneration = networkGenerationProvider?.invoke() ?: -1L
+            }
             if (outcome == SilentOutcome.CLEARED && captureExternalStream) {
                 // 若在刚收割到 cf_clearance 后还未来得及记录 Cookie 或流尚在写入，补做一次同步与等待
                 val extraCandidates = runCatching { GeckoManager.liveCfClearances(context) }.getOrDefault(emptySet())
@@ -4389,6 +4586,13 @@ class BrowserSession(
         }
         if (invalidateBeforeAcquire && effectiveFailedFp != "-") {
             store.noteClearanceChallenged(effectiveFailedFp, host = Config.HOST)
+        }
+        if (targetUrl.isNullOrBlank()) {
+            recentInteractiveChallengeElapsedMs()?.let { elapsed ->
+                lastSilentOutcome = SilentOutcome.CHALLENGE
+                diagnostics.log("后台过盾 ${elapsed / 1_000L}s 前已确认需要手动点选，本次跳过静默补签，直接提示验证: $reason")
+                return@withLock false
+            }
         }
         // 在免梯环境下，系统 WebView 无法走 ECH，统一委派给 GeckoSession 静默补签
         return@withLock acquireCfClearanceLocked(reason, targetUrl = targetUrl)
@@ -4614,6 +4818,9 @@ class BrowserSession(
         /** Gecko 首次打开要冷启动、走 DoH 并取 ECH 配置，3.5 秒会把正常加载误报成连不上。 */
         const val VERIFY_STALL_MS = 8_000L
         const val VERIFY_REVEAL_DELAY_MS = 600L
+        const val VERIFY_LOOP_RELOAD_DELAY_MS = 1_500L
+        /** 后台过盾确认需要点选后，同一网络代次内跳过重复静默补签的时长 */
+        const val INTERACTIVE_CHALLENGE_SKIP_MS = 5 * 60 * 1000L
         const val VERIFY_FALLBACK_REVEAL_MS = 1_800L
         const val VERIFY_PROBE_INTERVAL_MS = 500L
         const val VERIFY_BRIDGE_TIMEOUT_MS = 1_500L

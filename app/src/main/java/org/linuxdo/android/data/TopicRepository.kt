@@ -1762,21 +1762,28 @@ class TopicRepository(
                 }
             }
 
-            var failureResult = primaryResult
+            var failureResult: TransportResult = primaryResult
             if (primaryResult.challenged) {
                 if (isRateLimitCoolingDown()) return false
-                // Gecko 补签只更新共享 Cookie，不代表系统 WebView 已具备同源 fetch 环境。
-                val cleared = if (isCarriedClearanceStale(primaryResult.sentClearanceFp)) {
-                    diagnostics.log("阅读进度携带过期 cf_clearance 撞盾(sent=${primaryResult.sentClearanceFp})，直接换新值重试 ${primaryTransport.name}")
-                    true
-                } else {
-                    diagnostics.log("阅读进度遭遇 Cloudflare 挑战，静默补签后重试 ${primaryTransport.name}")
-                    primaryTransport.revalidate("timings 挑战重试", primaryResult.sentClearanceFp, requestHost = Config.HOST).also {
-                        diagnostics.log("[诊断] timings 静默补签结果 ready=$it")
+                // 换值重放最多一次、静默补签最多一次：换上的值若同样是死值，重放失败后仍要给静默补签机会，不能直接弹验证。
+                var staleReplayed = false
+                var revalidated = false
+                while (failureResult.challenged && !revalidated) {
+                    // Gecko 补签只更新共享 Cookie，不代表系统 WebView 已具备同源 fetch 环境。
+                    val cleared = if (!staleReplayed && isCarriedClearanceStale(failureResult.sentClearanceFp)) {
+                        staleReplayed = true
+                        diagnostics.log("阅读进度携带过期 cf_clearance 撞盾(sent=${failureResult.sentClearanceFp})，直接换新值重试 ${primaryTransport.name}")
+                        true
+                    } else {
+                        if (staleReplayed && isRateLimitCoolingDown()) return false
+                        revalidated = true
+                        diagnostics.log("阅读进度遭遇 Cloudflare 挑战，静默补签后重试 ${primaryTransport.name}")
+                        primaryTransport.revalidate("timings 挑战重试", failureResult.sentClearanceFp, requestHost = Config.HOST).also {
+                            diagnostics.log("[诊断] timings 静默补签结果 ready=$it")
+                        }
                     }
-                }
-                ensureReadingActive()
-                if (cleared) {
+                    ensureReadingActive()
+                    if (!cleared) break
                     // 补签可能同时更新 _forum_session，必须在写闸门外重新获取与会话匹配的 CSRF。
                     clearCachedCsrfToken()
                     val retryCsrf = cachedCsrf(allowBootstrap = true)
@@ -3770,6 +3777,7 @@ class TopicRepository(
         val expectedUserId = sessionStore?.currentUserId()
         val expectedGeneration = sessionStore?.sessionGeneration
         var revalidated = false
+        var staleReplayed = false
         var csrfRefreshed = false
         var rateLimitRetried = false
         var authRestored = false
@@ -3812,7 +3820,7 @@ class TopicRepository(
                         // 服务端已给出等待时间时不换值重放、不补签，直接按截止时间冷却。
                         val serverWait = (result.retryAfterSeconds ?: 0L) > 0L
                         if (requestHost(path) == Config.HOST && !revalidated && !serverWait && sessionStore?.sessionChanging != true) {
-                            if (isCarriedClearanceStale(result.sentClearanceFp)) {
+                            if (!staleReplayed && isCarriedClearanceStale(result.sentClearanceFp)) {
                                 clearCachedCsrfToken()
                                 revalidated = true
                                 csrfRefreshed = true
@@ -3878,9 +3886,10 @@ class TopicRepository(
                     throw HttpStatusException(result.status, "子站安全验证未通过，请稍后重试", result.retryAfterSeconds)
                 }
                 clearCachedCsrfToken()
-                if (!revalidated && isCarriedClearanceStale(result.sentClearanceFp)) {
+                // 换值重放只占自己的一次机会，不占静默补签：换上的值同样被挑战时，下一轮仍会走 revalidate。
+                if (!staleReplayed && !revalidated && isCarriedClearanceStale(result.sentClearanceFp)) {
                     diagnostics.log("写请求携带过期 cf_clearance 撞盾(sent=${result.sentClearanceFp})，直接换新值并重取 CSRF 重放: $path")
-                    revalidated = true
+                    staleReplayed = true
                     csrfRefreshed = true
                     continue
                 }

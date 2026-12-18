@@ -200,6 +200,7 @@ class AppContainer(context: Context) {
     )
 
     val networkMonitor = NetworkStateMonitor(context) {
+        syncProcessNetworkBinding()
         // 当开启/关闭 VPN 或系统代理时，通知协调器刷新代次以暂停或恢复 DoH 直连
         dohCoordinator.refresh()
         // VPN / 系统代理智能让渡：有真实 VPN 时清除 WebView 代理，无 VPN 时挂载本地代理
@@ -372,6 +373,10 @@ class AppContainer(context: Context) {
     @Volatile private var lastShouldPauseDoh: Boolean? = null
 
     init {
+        browser.networkGenerationProvider = { dohCoordinator.currentEpoch.get().generation }
+        browser.onVerifyChallengeLoop = {
+            dohCoordinator.switchAfterVerificationLoop()?.let { (server, gen) -> server.name to gen }
+        }
         DohTransport.onVpnBypassDenied = { networkMonitor.noteVpnBypassRejected() }
         anycastPool.boundNetworkProvider = { networkMonitor.activePhysicalNetwork(sessionStore.isDohForceOverProxyEnabled()) }
         anycastPool.onBypassDenied = { networkMonitor.noteVpnBypassRejected() }
@@ -383,6 +388,7 @@ class AppContainer(context: Context) {
             diagnostics.log("网络链路: 切换到 $label")
         }
         networkMonitor.onDefaultNetworkChanged = {
+            syncProcessNetworkBinding()
             diagnostics.log("网络链路: 默认网络已切换，回收连接")
             sessionStore.clearChallengedClearances()
             anycastPool.clearStickyWinner()
@@ -393,9 +399,14 @@ class AppContainer(context: Context) {
         // 挑战型 429 不再换线降温：换 Anycast 节点不改变出口 IP，实测换线后立即再次被挑战，改由 TopicRepository 递增冷却与熔断处理。
         // 内置浏览器打开期间暂停自动轮询只在 App 处于前台时生效，避免切后台后长期压住后台通知。
         org.linuxdo.android.data.ApiQuotaPool.appForegroundProvider = { sessionStore.isAppInForeground() }
+        syncProcessNetworkBinding()
         updateWebViewProxyState()
         dohCoordinator.warmUpAnycastIfNeeded()
     }
+
+    /** 按当前「代理环境保持 DoH」策略同步进程级物理网络绑定状态。 */
+    fun syncProcessNetworkBinding(): Boolean =
+        networkMonitor.syncProcessNetworkBinding(sessionStore.isDohForceOverProxyEnabled())
 
     /**
      * 根据当前网络环境自动更新 WebView 代理挂载状态（Task 3.1 / 3.5）。
@@ -403,6 +414,7 @@ class AppContainer(context: Context) {
      * 纯直连时挂载本地分片代理。并在代理与直连策略切换时仅清理旧网络出口的判废标记，避免误删原凭据。
      */
     fun updateWebViewProxyState() {
+        syncProcessNetworkBinding()
         val netState = networkMonitor.detect()
         val forceOverProxy = sessionStore.isDohForceOverProxyEnabled()
         val shouldPause = netState.shouldYieldToSystem(forceOverProxy)
