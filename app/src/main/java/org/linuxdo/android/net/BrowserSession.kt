@@ -216,8 +216,8 @@ class BrowserSession(
     @Volatile private var verifyStallReason: String? = null
     @Volatile private var lastVerifyEgressTraceAt: Long = 0L
 
-    /** 静默安全验证的胶囊状态：用于长耗时静默校验时的磨玻璃浮卡、原地升格及通过后瞬时微反馈。 */
-    enum class SilentVerifyPhase { IDLE, VERIFYING, NEEDS_MANUAL, SUCCEEDED }
+    /** 静默安全验证阶段：静默验证中保持无感状态，仅确认过不了时转为 NEEDS_MANUAL 提示手工点选。 */
+    enum class SilentVerifyPhase { IDLE, VERIFYING, NEEDS_MANUAL }
 
     data class SilentVerifyUiState(
         val phase: SilentVerifyPhase = SilentVerifyPhase.IDLE,
@@ -252,7 +252,6 @@ class BrowserSession(
     @Volatile private var promotableChallengeLoaded = false
     @Volatile private var promotableChallengeTitleShownAt = 0L
     private var promotableCleanupJob: Job? = null
-    private var silentSuccessHideJob: Job? = null
 
     private enum class PreclearanceState { IDLE, PENDING, RENDERED, TOKEN, STOPPED }
     @Volatile private var preclearanceState = PreclearanceState.IDLE
@@ -324,6 +323,9 @@ class BrowserSession(
 
     /** 验证页点选后反复被重新挑战时换一个 DoH 节点；返回新节点名称及代次，无法切换时返回 null。 */
     var onVerifyChallengeLoop: (suspend () -> Pair<String, Long>?)? = null
+
+    /** 离屏静默或预热保活页自动过盾拿到新 cf_clearance 时通知上层静默收口（如收起手工验证卡片、恢复阅读上报）。 */
+    var onSilentChallengeCleared: (() -> Unit)? = null
 
     fun isVerifyDohSwitchInProgress(): Boolean = verifyDohSwitchInProgress
 
@@ -1515,8 +1517,6 @@ class BrowserSession(
             scope.launch(Dispatchers.Main) { dismissSilentVerifyUi() }
             return
         }
-        silentSuccessHideJob?.cancel()
-        silentSuccessHideJob = null
         clearPromotableChallenge(unloadSession = true)
         if (!silentMainActive && _silentVerifyUiState.value.phase != SilentVerifyPhase.IDLE) {
             _silentVerifyUiState.value = SilentVerifyUiState()
@@ -1555,22 +1555,6 @@ class BrowserSession(
                         mainGeckoSession?.loadUri("about:blank")
                     }
                 }
-            }
-        }
-    }
-
-    private fun showSilentVerifySucceededBanner(startedAt: Long, reason: String) {
-        silentSuccessHideJob?.cancel()
-        _silentVerifyUiState.value = SilentVerifyUiState(
-            phase = SilentVerifyPhase.SUCCEEDED,
-            startedAtElapsed = startedAt,
-            promotableReady = false,
-            reason = reason,
-        )
-        silentSuccessHideJob = scope.launch(Dispatchers.Main) {
-            delay(SILENT_SUCCESS_BANNER_MS)
-            if (_silentVerifyUiState.value.phase == SilentVerifyPhase.SUCCEEDED) {
-                _silentVerifyUiState.value = SilentVerifyUiState()
             }
         }
     }
@@ -1637,14 +1621,18 @@ class BrowserSession(
                     val markers = probeGeckoMarkers(view)
                     val originNotFound = markers?.get(MARKER_ORIGIN_NOT_FOUND) == true
                     val activeChallenge = markers?.get(MARKER_CHALLENGE) == true && !originNotFound
-                    if (!activeChallenge && (markers != null || silentMainOriginReachedAt > 0L || !silentMainInChallengeTitle)) {
+                    val preclearanceHint = preclearanceTokenReceivedAt > 0L &&
+                        now - preclearanceTokenReceivedAt in 0L..30_000L
+                    if (preclearanceHint || (!activeChallenge && (markers != null || silentMainOriginReachedAt > 0L || !silentMainInChallengeTitle))) {
                         adoptGeckoClearance(fresh)
                         if (currentCfClearance() == fresh) {
                             lastClearedAtElapsed = now
                             interactiveChallengeSeenAt = 0L
-                            diagnostics.log("离屏预热验证页延后完成过盾，已自动收取 cf_clearance: ${clearanceFingerprint(fresh)}")
+                            resetPreclearanceState()
+                            diagnostics.log("离屏预热验证页延后完成过盾，已静默收取 cf_clearance: ${clearanceFingerprint(fresh)}")
                             clearPromotableChallenge(unloadSession = true)
-                            showSilentVerifySucceededBanner(startedAt, reason)
+                            _silentVerifyUiState.value = SilentVerifyUiState()
+                            onSilentChallengeCleared?.invoke()
                             break
                         }
                     }
@@ -3708,8 +3696,6 @@ class BrowserSession(
         verifyProxyRetryJob = null
         promotableCleanupJob?.cancel()
         promotableCleanupJob = null
-        silentSuccessHideJob?.cancel()
-        silentSuccessHideJob = null
         silentMainActive = false
         resetSilentMainFlags()
         resetPreclearanceState()
@@ -4389,8 +4375,6 @@ class BrowserSession(
     suspend fun beginInteractiveVerification(forceReload: Boolean = false) = withContext(Dispatchers.Main) {
         prewarmJob?.cancel()
         prewarmJob = null
-        silentSuccessHideJob?.cancel()
-        silentSuccessHideJob = null
         // 重试时现场已无 clearance，保留首次进入时记下的那枚，供放弃验证时回填；
         // 基线里混有已判废/永久作废的死值，不能拿来当备份，否则取消验证会把死值写回去再撞一次。
         val existingClearances = store.cfClearancesForVerification()
@@ -4582,10 +4566,9 @@ class BrowserSession(
             verifyProxyRetryJob = null
             promotableCleanupJob?.cancel()
             promotableCleanupJob = null
-            silentSuccessHideJob?.cancel()
-            silentSuccessHideJob = null
             silentMainActive = false
             resetSilentMainFlags()
+            resetPreclearanceState()
             clearPromotableChallenge(unloadSession = false)
             _silentVerifyUiState.value = SilentVerifyUiState()
             verifyDohSwitchInProgress = false
@@ -5049,8 +5032,6 @@ class BrowserSession(
                 if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
                 if (verifyPhase == VerifyPhase.RUNNING) return@withContext true
                 clearPromotableChallenge(unloadSession = false)
-                silentSuccessHideJob?.cancel()
-                silentSuccessHideJob = null
                 resetSilentMainFlags()
                 resetPreclearanceState()
                 silentMainStaleClearances = staleClearances.toSet()
@@ -5235,7 +5216,8 @@ class BrowserSession(
                             view.session?.stop()
                             view.session?.loadUri("about:blank")
                         }
-                        showSilentVerifySucceededBanner(startedAt, reason)
+                        _silentVerifyUiState.value = SilentVerifyUiState()
+                        onSilentChallengeCleared?.invoke()
                     }
                     (outcome == SilentOutcome.TIMEOUT && (silentMainInChallengeTitle || silentMainSawChallenge) && !silentMainLoadFailed) -> {
                         parkedForManualPromotion = true
@@ -5642,8 +5624,6 @@ class BrowserSession(
         const val CF_UNCONFIRMED_SETTLE_MS = 4_500L
         /** 预热待升格挑战页的最大保活时长（超时自动卸载回 about:blank）。 */
         const val PROMOTABLE_CHALLENGE_TTL_MS = 90_000L
-        /** 静默自动过盾成功后胶囊短暂绿勾展示时长。 */
-        const val SILENT_SUCCESS_BANNER_MS = 1_400L
         /** 页面加载完成后的无凭据等待预算；耗尽仅表示验证结果未确认。 */
         const val HEADLESS_LOADED_WAIT_MS = 5_500L
         val HEADLESS_CHALLENGE_TITLE_REGEX = Regex(

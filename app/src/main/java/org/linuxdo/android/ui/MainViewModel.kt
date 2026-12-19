@@ -9922,6 +9922,17 @@ fun openTopicSearch(topicId: Long, title: String) {
             _readSyncVerifyBanner.value = false
             readSyncVerificationProbePath = null
         }
+        browser.onSilentChallengeCleared = {
+            if (_readSyncVerifyBanner.value) {
+                diagnostics.log("后台静默过盾已自动恢复，收起手工验证提示")
+                _readSyncVerifyBanner.value = false
+                readSyncVerificationProbePath = null
+                repository.onManualVerificationCompleted()
+                if (_state.value.screen == Screen.List) {
+                    activeTopicIds.toList().forEach { tid -> beginReadTracking(tid) }
+                }
+            }
+        }
         repository.onUserSeeSignaturesSynced = { syncedUserId, enabled ->
             if (syncedUserId > 0L && store.currentUserId() == syncedUserId) {
                 _seeSignatures.value = enabled

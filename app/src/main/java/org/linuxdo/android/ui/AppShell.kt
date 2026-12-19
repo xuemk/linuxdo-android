@@ -6,7 +6,6 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -20,7 +19,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Spacer
@@ -236,19 +234,6 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
     }
     val readSyncVerifyBanner by viewModel.readSyncVerifyBanner.collectAsStateWithLifecycle()
     val silentVerifyUiState by viewModel.silentVerifyUiState.collectAsStateWithLifecycle()
-    var silentPillDelayElapsed by remember { mutableStateOf(false) }
-    LaunchedEffect(silentVerifyUiState.phase, silentVerifyUiState.startedAtElapsed) {
-        when (silentVerifyUiState.phase) {
-            BrowserSession.SilentVerifyPhase.VERIFYING -> {
-                silentPillDelayElapsed = false
-                delay(1_800L)
-                silentPillDelayElapsed = true
-            }
-            BrowserSession.SilentVerifyPhase.NEEDS_MANUAL,
-            BrowserSession.SilentVerifyPhase.SUCCEEDED -> silentPillDelayElapsed = true
-            BrowserSession.SilentVerifyPhase.IDLE -> silentPillDelayElapsed = false
-        }
-    }
     val challengeCircuitUntil by viewModel.challengeCircuitUntil.collectAsStateWithLifecycle()
     var challengeCircuitRemainingSec by remember { mutableStateOf(0L) }
     LaunchedEffect(challengeCircuitUntil) {
@@ -314,30 +299,19 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
                 .imePadding()
                 .clipToBounds(),
         ) {
-            // 顶部单槽位互斥提示区：429 熔断 > 静默验证灵动胶囊（VERIFYING 满 1.8s / SUCCEEDED） > 手动验证融合卡片
+            // 顶部单槽位互斥提示区：429 熔断 > 手工验证卡片（后台静默期间完全无感，仅静默过不了时才弹出）
             val showCircuitBanner = challengeCircuitRemainingSec > 0L && state.screen == Screen.List
-            val showSilentCapsule = state.screen == Screen.List &&
-                challengeCircuitRemainingSec <= 0L &&
-                silentPillDelayElapsed &&
-                (silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.VERIFYING ||
-                    silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.SUCCEEDED)
             val showVerifyPrompt = state.screen == Screen.List &&
                 challengeCircuitRemainingSec <= 0L &&
-                !showSilentCapsule &&
-                (readSyncVerifyBanner || (silentPillDelayElapsed && silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.NEEDS_MANUAL))
+                (readSyncVerifyBanner || silentVerifyUiState.phase == BrowserSession.SilentVerifyPhase.NEEDS_MANUAL)
             val activeTopOverlayKind = when {
                 showCircuitBanner -> 1
-                showSilentCapsule -> 2
-                showVerifyPrompt -> 3
+                showVerifyPrompt -> 2
                 else -> 0
             }
             var topOverlayHeightDp by remember(activeTopOverlayKind) { mutableStateOf(0.dp) }
             val density = LocalDensity.current
-            val topOverlayFallbackHeight = when (activeTopOverlayKind) {
-                1, 3 -> 60.dp
-                2 -> 40.dp
-                else -> 0.dp
-            }
+            val topOverlayFallbackHeight = if (activeTopOverlayKind != 0) 60.dp else 0.dp
             val topOverlayBottomDp = if (activeTopOverlayKind != 0) {
                 IosMetrics.navBarHeight + 8.dp + (if (topOverlayHeightDp > 0.dp) topOverlayHeightDp else topOverlayFallbackHeight)
             } else {
@@ -372,33 +346,6 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
             }
 
             AnimatedVisibility(
-                visible = showSilentCapsule,
-                enter = slideInVertically(
-                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-                    initialOffsetY = { -it - 24 },
-                ) + fadeIn(animationSpec = tween(durationMillis = 220)),
-                exit = slideOutVertically(
-                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                    targetOffsetY = { -it - 24 },
-                ) + fadeOut(animationSpec = tween(durationMillis = 160)),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = IosMetrics.navBarHeight + 8.dp, start = 16.dp, end = 16.dp)
-                    .zIndex(6f),
-            ) {
-                SilentVerifyCapsule(
-                    uiState = silentVerifyUiState,
-                    onPromote = { viewModel.promoteSilentVerification(fromReadSync = readSyncVerifyBanner) },
-                    hazeState = mainHaze,
-                    modifier = Modifier.onSizeChanged {
-                        if (activeTopOverlayKind == 2 && it.height > 0) {
-                            topOverlayHeightDp = with(density) { it.height.toDp() }
-                        }
-                    },
-                )
-            }
-
-            AnimatedVisibility(
                 visible = showVerifyPrompt,
                 enter = slideInVertically(
                     animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
@@ -427,7 +374,7 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
                     dark = dark,
                     hazeState = mainHaze,
                     modifier = Modifier.onSizeChanged {
-                        if (activeTopOverlayKind == 3 && it.height > 0) {
+                        if (activeTopOverlayKind == 2 && it.height > 0) {
                             topOverlayHeightDp = with(density) { it.height.toDp() }
                         }
                     },
@@ -636,130 +583,6 @@ private fun ChallengeCircuitBanner(
             contentAlignment = Alignment.Center,
         ) {
             Text("重试", fontSize = 12.5.sp, color = warnAccent, fontWeight = FontWeight.SemiBold)
-        }
-    }
-}
-
-/** 离屏静默过盾灵动悬浮胶囊：仅在静默校验耗时 > 1.8s 或通过瞬时反馈时现身，不遮挡主列表。 */
-@Composable
-private fun SilentVerifyCapsule(
-    uiState: BrowserSession.SilentVerifyUiState,
-    onPromote: () -> Unit,
-    hazeState: HazeState? = null,
-    modifier: Modifier = Modifier,
-) {
-    val accent = IosTheme.colors.accent
-    val successGreen = if (IosTheme.colors.isDark) Color(0xFF30D158) else Color(0xFF2E7D32)
-    val pillShape = RoundedCornerShape(50)
-    val infiniteTransition = rememberInfiniteTransition(label = "silent-verify-ring")
-    val ringAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1150, easing = LinearEasing), RepeatMode.Restart),
-        label = "ringAngle",
-    )
-
-    Box(
-        modifier = modifier
-            .shadow(12.dp, pillShape, ambientColor = accent.copy(alpha = 0.22f))
-            .appFloatingGlassEffect(hazeState, pillShape)
-            .clickable(enabled = uiState.phase == BrowserSession.SilentVerifyPhase.VERIFYING, onClick = onPromote)
-            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-    ) {
-        AnimatedContent(
-            targetState = uiState.phase,
-            transitionSpec = {
-                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
-            },
-            label = "silentVerifyCapsulePhase",
-        ) { phase ->
-            when (phase) {
-                BrowserSession.SilentVerifyPhase.SUCCEEDED -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(successGreen.copy(alpha = 0.16f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Canvas(Modifier.size(13.dp)) {
-                                drawPath(
-                                    path = Path().apply {
-                                        moveTo(size.width * 0.18f, size.height * 0.52f)
-                                        lineTo(size.width * 0.42f, size.height * 0.76f)
-                                        lineTo(size.width * 0.84f, size.height * 0.26f)
-                                    },
-                                    color = successGreen,
-                                    style = Stroke(width = 2.2f * density, cap = StrokeCap.Round, join = StrokeJoin.Round),
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "安全验证已通过",
-                            style = IosTheme.type.footnote.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                            color = IosTheme.colors.label,
-                            modifier = Modifier.padding(end = 6.dp),
-                        )
-                    }
-                }
-                else -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(accent.copy(alpha = 0.12f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Canvas(Modifier.size(22.dp)) {
-                                drawArc(
-                                    color = accent.copy(alpha = 0.20f),
-                                    startAngle = 0f,
-                                    sweepAngle = 360f,
-                                    useCenter = false,
-                                    style = Stroke(width = 1.6f * density),
-                                )
-                                drawArc(
-                                    color = accent,
-                                    startAngle = ringAngle,
-                                    sweepAngle = 110f,
-                                    useCenter = false,
-                                    style = Stroke(width = 1.8f * density, cap = StrokeCap.Round),
-                                )
-                            }
-                            VerifyShieldCanvasIcon(color = accent, modifier = Modifier.size(12.dp))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "正在自动安全验证…",
-                            style = IosTheme.type.footnote.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                            color = IosTheme.colors.label,
-                            maxLines = 1,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(accent.copy(alpha = 0.13f))
-                                .clickable(onClick = onPromote)
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "查看",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = accent,
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 }
