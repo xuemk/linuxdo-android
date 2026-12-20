@@ -33,8 +33,8 @@ internal class DohNoReplayInterceptor : Interceptor {
 }
 
 internal fun normalizeNativeConnectFailure(error: IOException): IOException {
-    if (error.javaClass == IOException::class.java && error.message == "DoH: connection_failed") {
-        return ConnectException("DoH: connection_failed").apply { initCause(error) }
+    if (error.javaClass == IOException::class.java && error.message?.contains("connection_failed") == true) {
+        return ConnectException(error.message).apply { initCause(error) }
     }
     return error
 }
@@ -149,7 +149,7 @@ class DohTransport(
 private class RustSocket(
     val handle: Long,
     private val dns: Dns,
-    private val onBypassDenied: () -> Unit,
+    val onBypassDenied: () -> Unit,
     private val onClose: (RustSocket) -> Unit,
 ) : Socket() {
     private val closed = AtomicBoolean(false)
@@ -161,7 +161,11 @@ private class RustSocket(
             checkBounds(bytes, offset, length)
             if (length == 0) return 0
             if (closed.get()) throw SocketException("Socket closed")
-            return NativeDoh.read(handle, bytes, offset, minOf(length, 65536))
+            return try {
+                NativeDoh.read(handle, bytes, offset, minOf(length, 65536))
+            } catch (error: IOException) {
+                throw normalizeNativeConnectFailure(error)
+            }
         }
         override fun close() = this@RustSocket.close()
     }
@@ -173,7 +177,11 @@ private class RustSocket(
             while (position < offset + length) {
                 if (closed.get()) throw SocketException("Socket closed")
                 val count = minOf(offset + length - position, 65536)
-                NativeDoh.write(handle, bytes, position, count)
+                try {
+                    NativeDoh.write(handle, bytes, position, count)
+                } catch (error: IOException) {
+                    throw normalizeNativeConnectFailure(error)
+                }
                 position += count
             }
         }
@@ -233,7 +241,14 @@ private class RustTlsSocket(
     private val listeners = mutableSetOf<HandshakeCompletedListener>()
     override fun startHandshake() {
         if (activeSession != null) return
-        val metadata = JSONObject(NativeDoh.handshake(raw.handle, host, offeredAlpn.joinToString(",")))
+        val metadata = try {
+            JSONObject(NativeDoh.handshake(raw.handle, host, offeredAlpn.joinToString(",")))
+        } catch (error: IOException) {
+            if (error.message?.contains("vpn_bypass_denied") == true) {
+                raw.onBypassDenied()
+            }
+            throw normalizeNativeConnectFailure(error)
+        }
         val session = RustSession(metadata, host, remotePort)
         if (session.protocol !in enabledProtocols || session.cipherSuite !in enabledCiphers) {
             raw.close(); throw SSLHandshakeException("DoH: tls_negotiation_mismatch")

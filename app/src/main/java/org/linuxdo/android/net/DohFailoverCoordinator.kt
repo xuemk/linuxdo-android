@@ -106,6 +106,8 @@ class DohFailoverCoordinator(
         private const val AUTO_OPTIMIZE_INITIAL_DELAY_MS = 45_000L
         /** 验证页在某节点下点选后反复被重新挑战：6 小时内定时优选与故障切换都不再选它 */
         private const val VERIFY_LOOP_PENALTY_MS = 6 * 60 * 60 * 1000L
+        /** 验证页/离屏静默遇连接重置等网络错误时，对当前 DoH 施加 10 分钟短惩罚 */
+        private const val VERIFY_LOAD_ERROR_PENALTY_MS = 10 * 60 * 1000L
         private const val FOREGROUND_PROBE_DELAY_MS = 30_000L
         /** DoH 边缘对齐极慢节点保护：超过 1.8s 且慢于内置常青节点 2.5 倍以上时放弃锁定，回退常青节点。 */
         private const val MAX_ALIGNED_EDGE_LATENCY_MS = 1_800L
@@ -288,6 +290,10 @@ class DohFailoverCoordinator(
                 }
 
                 Log.w(TAG, "触发 DoH 自动故障转移 [gen ${latestEpoch.generation}]: ${latestEpoch.server.name} -> ${nextServer.name}，原因: ${error.message}")
+                NetDiagnostics.log(
+                    "DoH 自动故障转移 [gen ${latestEpoch.generation}]: ${latestEpoch.server.name} -> ${nextServer.name}，" +
+                        "原因: ${error.javaClass.simpleName}${error.message?.take(80)?.let { " ($it)" } ?: ""}",
+                )
 
                 // 对故障节点施加 2 分钟熔断惩罚
                 penalties[latestEpoch.server.id] = System.currentTimeMillis() + PENALTY_DURATION_MS
@@ -501,23 +507,44 @@ class DohFailoverCoordinator(
         }
     }
 
+    private fun canGeckoUseDohForSwitch(): Boolean {
+        if (!store.isDohEnabled()) return false
+        val state = networkMonitor.detect()
+        val forceOverProxy = store.isDohForceOverProxyEnabled()
+        if (state.shouldYieldToSystem(forceOverProxy)) return false
+        if (state.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) && !networkMonitor.isProcessBoundToPhysicalNetwork()) {
+            return false
+        }
+        return true
+    }
+
     /**
      * 验证页点选后又被重新挑战时换一个 DoH 节点再试，并让原节点 6 小时内不再被自动选中。
      * Gecko 没在走 DoH（让渡系统网络或未走物理网卡进程直连的兜底中继）时换节点没有意义，返回 null；成功时返回新节点及代次。
      */
     suspend fun switchAfterVerificationLoop(): Pair<DohServer, Long>? {
-        if (!store.isDohEnabled()) return null
-        val state = networkMonitor.detect()
-        val forceOverProxy = store.isDohForceOverProxyEnabled()
-        if (state.shouldYieldToSystem(forceOverProxy)) return null
-        if (state.shouldBypassVpnWithPhysicalNetwork(forceOverProxy) && !networkMonitor.isProcessBoundToPhysicalNetwork()) {
-            return null
-        }
+        if (!canGeckoUseDohForSwitch()) return null
         val current = effectiveServer.get()
         val next = selectNextHealthyServer(current)
         if (next.id == current.id) return null
         verifyLoopPenalties[current.id] = System.currentTimeMillis() + VERIFY_LOOP_PENALTY_MS
         val newGen = switchServerAutomatically(next, "验证页点选后反复被重新挑战，原节点 ${current.name}", persist = true)
+            ?: return null
+        return next to newGen
+    }
+
+    /**
+     * 验证页或离屏静默遇连接重置、DNS 等网络错误时切换下一个可用 DoH 节点，
+     * 对原节点施加 10 分钟短惩罚，但不覆盖用户持久化的手动首选配置。
+     */
+    suspend fun switchAfterVerificationLoadError(reason: String): Pair<DohServer, Long>? {
+        if (!canGeckoUseDohForSwitch()) return null
+        val current = effectiveServer.get()
+        val next = selectNextHealthyServer(current)
+        if (next.id == current.id) return null
+        val now = System.currentTimeMillis()
+        penalties[current.id] = maxOf(penalties[current.id] ?: 0L, now + VERIFY_LOAD_ERROR_PENALTY_MS)
+        val newGen = switchServerAutomatically(next, "$reason，原节点 ${current.name}", persist = false)
             ?: return null
         return next to newGen
     }
@@ -641,10 +668,14 @@ class DohFailoverCoordinator(
     }
 
     private fun isJitterError(t: Throwable): Boolean {
+        val msg = t.message.orEmpty()
         return t is SocketTimeoutException ||
             t is ConnectException ||
             (t is SSLHandshakeException && !isDefinitiveDohEchError(t)) ||
-            (t is SSLException && !isDefinitiveDohEchError(t))
+            (t is SSLException && !isDefinitiveDohEchError(t)) ||
+            msg.contains("connection_failed") ||
+            msg.contains("connect_timeout") ||
+            msg.contains("handshake_timeout")
     }
 
     /**

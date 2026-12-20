@@ -209,7 +209,10 @@ class GeckoAuthBridge private constructor(
 
     /** 安全卸载当前挑战页已挂载的 Preclearance Assist widget。 */
     suspend fun stopPreclearanceAssist() {
-        runCatching { request("stopPreclearanceAssist") }
+        if (!isConnected()) return
+        runCatching {
+            withTimeoutOrNull(1_500L) { request("stopPreclearanceAssist") }
+        }
     }
 
     /** 用 Gecko 自己的网络栈请求 /cdn-cgi/trace，供与 OkHttp 出口对照。 */

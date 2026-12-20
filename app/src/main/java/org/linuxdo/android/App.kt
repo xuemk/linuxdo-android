@@ -377,6 +377,9 @@ class AppContainer(context: Context) {
         browser.onVerifyChallengeLoop = {
             dohCoordinator.switchAfterVerificationLoop()?.let { (server, gen) -> server.name to gen }
         }
+        browser.onVerifyLoadErrorSwitchDoh = { reason ->
+            dohCoordinator.switchAfterVerificationLoadError(reason)?.let { (server, gen) -> server.name to gen }
+        }
         DohTransport.onVpnBypassDenied = { networkMonitor.noteVpnBypassRejected() }
         anycastPool.boundNetworkProvider = { networkMonitor.activePhysicalNetwork(sessionStore.isDohForceOverProxyEnabled()) }
         anycastPool.onBypassDenied = { networkMonitor.noteVpnBypassRejected() }

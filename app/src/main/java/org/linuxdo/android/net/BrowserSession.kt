@@ -236,6 +236,8 @@ class BrowserSession(
     /** 离屏真实视口 mainGeckoView 静默补签与超时保活预热态（供原地升格零重载复用）。 */
     @Volatile private var silentMainActive = false
     @Volatile private var silentMainLoadFailed = false
+    @Volatile private var silentMainLoadErrorCategory = 0
+    @Volatile private var silentMainLoadErrorCode = 0
     @Volatile private var silentMainPageLoaded = false
     @Volatile private var silentMainInChallengeTitle = false
     @Volatile private var silentMainSawChallenge = false
@@ -312,9 +314,14 @@ class BrowserSession(
      */
     @Volatile private var verifyLoadChallengeShownAt = 0L
     @Volatile private var verifyTouchedSinceChallenge = false
+    @Volatile private var verifyTouchedInSession = false
     @Volatile private var verifyPrevLoadChallengedAfterTouch = false
     /** 每轮验证最多自动换一次 DoH，避免在多个节点间来回重载。 */
     @Volatile private var verifyDohSwitchUsed = false
+    /** 单轮验证页遇连接重置/超时等网络错误时已自动切换 DoH 的次数。 */
+    @Volatile private var verifyLoadErrorDohSwitchCount = 0
+    /** 上一次前台验证页加载失败是否属于可尝试换 DoH 节点恢复的网络错误。 */
+    @Volatile private var lastVerifyLoadErrorDohSwitchable = false
     private var verifyLoopReloadJob: Job? = null
     private var verifyProxyRetryJob: Job? = null
     @Volatile private var verifyProxyErrorRetried = false
@@ -323,6 +330,9 @@ class BrowserSession(
 
     /** 验证页点选后反复被重新挑战时换一个 DoH 节点；返回新节点名称及代次，无法切换时返回 null。 */
     var onVerifyChallengeLoop: (suspend () -> Pair<String, Long>?)? = null
+
+    /** 验证页或离屏静默遇连接重置/DNS 等网络错误时尝试切换 DoH 节点；返回新节点名称及代次，无法切换返回 null。 */
+    var onVerifyLoadErrorSwitchDoh: (suspend (reason: String) -> Pair<String, Long>?)? = null
 
     /** 离屏静默或预热保活页自动过盾拿到新 cf_clearance 时通知上层静默收口（如收起手工验证卡片、恢复阅读上报）。 */
     var onSilentChallengeCleared: (() -> Unit)? = null
@@ -1499,7 +1509,8 @@ class BrowserSession(
                 preclearanceState = PreclearanceState.TOKEN
                 preclearanceTokenReceivedAt = SystemClock.elapsedRealtime()
                 val length = obj.optInt("length", 0)
-                diagnostics.log("[Preclearance] 静默预签获发 token (len=$length)，等待 cf_clearance 稳定定稿")
+                val touchTag = if (verifyPhase == VerifyPhase.RUNNING && verifyTouchedInSession) "，点击后" else ""
+                diagnostics.log("[Preclearance] 静默预签获发 token (len=$length$touchTag)，等待 cf_clearance 稳定定稿")
             }
             "interactive", "error" -> {
                 preclearanceState = PreclearanceState.STOPPED
@@ -1525,6 +1536,8 @@ class BrowserSession(
 
     private fun resetSilentMainFlags() {
         silentMainLoadFailed = false
+        silentMainLoadErrorCategory = 0
+        silentMainLoadErrorCode = 0
         silentMainPageLoaded = false
         silentMainInChallengeTitle = false
         silentMainSawChallenge = false
@@ -3439,7 +3452,15 @@ class BrowserSession(
 
         val geckoView = org.linuxdo.android.net.gecko.GeckoManager.createGeckoView(
             activityContext,
-            onUserTouchDown = { if (verifyLoadChallengeShownAt != 0L) verifyTouchedSinceChallenge = true },
+            onUserTouchDown = {
+                if (verifyPhase == VerifyPhase.RUNNING && (verifyLoadChallengeShownAt != 0L || verificationSawChallenge)) {
+                    verifyTouchedSinceChallenge = true
+                    if (!verifyTouchedInSession) {
+                        verifyTouchedInSession = true
+                        diagnostics.log("验证页收到用户点击操作")
+                    }
+                }
+            },
         )
         val geckoSession = org.linuxdo.android.net.gecko.GeckoManager.createChallengeSession(
             context = activityContext,
@@ -3449,8 +3470,15 @@ class BrowserSession(
             onPageFinished = { url -> onVerifyGeckoPageFinished(geckoView, url) },
             onPageError = { url, error -> onVerifyGeckoLoadError(geckoView, url, error) },
             onDiagnostic = { message ->
-                if (mainGeckoView === geckoView && verifyPhase == VerifyPhase.RUNNING) {
-                    diagnostics.log("验证页 Gecko $message")
+                if (mainGeckoView === geckoView) {
+                    when {
+                        verifyPhase == VerifyPhase.RUNNING -> diagnostics.log("验证页 Gecko $message")
+                        silentMainActive && (
+                            message.startsWith("开始加载") ||
+                                message.startsWith("加载结束") ||
+                                message.startsWith("页面标题")
+                            ) -> diagnostics.log("离屏验证 Gecko $message")
+                    }
                 }
             },
         )
@@ -3772,6 +3800,7 @@ class BrowserSession(
         activeChallengeDetectedAt = 0L
         verifyLoadChallengeShownAt = 0L
         verifyTouchedSinceChallenge = false
+        verifyTouchedInSession = false
         verifyPrevLoadChallengedAfterTouch = false
     }
 
@@ -3817,31 +3846,52 @@ class BrowserSession(
             return
         }
         verifyDohSwitchUsed = true
+        launchVerifyDohReload(
+            view = view,
+            delayMs = VERIFY_LOOP_RELOAD_DELAY_MS,
+            switchAction = { onVerifyChallengeLoop?.invoke() },
+            onSwitched = { serverName ->
+                diagnostics.log("验证页点选后再次出现挑战，已自动换用 DoH「$serverName」，稍后重新加载验证页")
+                verificationNeedsInteraction = false
+                verificationStartedAt = SystemClock.elapsedRealtime()
+                view.alpha = 0f
+            },
+            onNotSwitched = {
+                diagnostics.log("验证页点选后再次出现挑战，当前网络未走 DoH 或没有可换的节点，未自动切换")
+            },
+        )
+    }
+
+    private fun launchVerifyDohReload(
+        view: GeckoView,
+        delayMs: Long,
+        switchAction: suspend () -> Pair<String, Long>?,
+        onSwitched: (serverName: String) -> Unit,
+        onNotSwitched: (() -> Unit)? = null,
+        reloadIfNotSwitched: Boolean = false,
+    ) {
         verifyDohSwitchInProgress = true
         verifyLoopReloadJob?.cancel()
         verifyLoopReloadJob = scope.launch(Dispatchers.Main) {
             val switched = try {
                 withContext(Dispatchers.IO) {
-                    val result = onVerifyChallengeLoop?.invoke()
-                    if (result != null) {
-                        verifyAutoSwitchedGeneration = result.second
-                    }
-                    result
+                    switchAction()?.also { verifyAutoSwitchedGeneration = it.second }
                 }
             } finally {
                 verifyDohSwitchInProgress = false
             }
             if (mainGeckoView !== view || verifyPhase != VerifyPhase.RUNNING) return@launch
             if (switched == null) {
-                diagnostics.log("验证页点选后再次出现挑战，当前网络未走 DoH 或没有可换的节点，未自动切换")
+                onNotSwitched?.invoke()
+                if (reloadIfNotSwitched && mainGeckoView === view && verifyPhase == VerifyPhase.RUNNING) {
+                    startVerifyLoad(view)
+                }
                 return@launch
             }
-            diagnostics.log("验证页点选后再次出现挑战，已自动换用 DoH「${switched.first}」，稍后重新加载验证页")
-            verificationNeedsInteraction = false
-            verificationStartedAt = SystemClock.elapsedRealtime()
-            view.alpha = 0f
-            // 等新节点的 DoH 设置同步到 Gecko 再重载
-            delay(VERIFY_LOOP_RELOAD_DELAY_MS)
+            onSwitched(switched.first)
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
             if (mainGeckoView === view && verifyPhase == VerifyPhase.RUNNING) {
                 verificationStartedAt = SystemClock.elapsedRealtime()
                 startVerifyLoad(view)
@@ -3882,14 +3932,49 @@ class BrowserSession(
             verificationPageLoaded = true
             verifyLoadFailed = false
             verifyStallReason = null
+            lastVerifyLoadErrorDohSwitchable = false
             diagnostics.log("验证页 Gecko 加载完成: ${GeckoManager.diagnosticUrl(url)}")
         }
+    }
+
+    private fun isDohSwitchableLoadError(errorCode: Int): Boolean =
+        errorCode == org.mozilla.geckoview.WebRequestError.ERROR_NET_RESET ||
+            errorCode == org.mozilla.geckoview.WebRequestError.ERROR_NET_INTERRUPT ||
+            errorCode == org.mozilla.geckoview.WebRequestError.ERROR_NET_TIMEOUT ||
+            errorCode == org.mozilla.geckoview.WebRequestError.ERROR_CONNECTION_REFUSED ||
+            errorCode == org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_HOST
+
+    private fun verifyLoadErrorMessage(error: org.mozilla.geckoview.WebRequestError): String = when (error.code) {
+        org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_HOST ->
+            "无法解析验证服务地址 (DNS 失败)，请检查网络或 DoH 设置后重试"
+        org.mozilla.geckoview.WebRequestError.ERROR_NET_RESET ->
+            "验证连接被网络重置，请重试或切换网络/DoH 节点"
+        org.mozilla.geckoview.WebRequestError.ERROR_NET_INTERRUPT ->
+            "验证连接意外中断，请检查网络后重试"
+        org.mozilla.geckoview.WebRequestError.ERROR_CONNECTION_REFUSED ->
+            "验证连接被拒绝，请检查网络或切换 DoH 节点后重试"
+        org.mozilla.geckoview.WebRequestError.ERROR_NET_TIMEOUT ->
+            "连接验证服务超时，请检查网络或代理设置后重试"
+        org.mozilla.geckoview.WebRequestError.ERROR_OFFLINE ->
+            "当前网络已断开，请连接网络后重试"
+        org.mozilla.geckoview.WebRequestError.ERROR_PROXY_CONNECTION_REFUSED ->
+            "代理连接被拒绝，切换代理或网络时可能短暂出现，请重试"
+        org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_PROXY_HOST ->
+            "无法连接代理服务器，请检查代理设置后重试"
+        org.mozilla.geckoview.WebRequestError.ERROR_SECURITY_SSL,
+        org.mozilla.geckoview.WebRequestError.ERROR_SECURITY_BAD_CERT,
+        org.mozilla.geckoview.WebRequestError.ERROR_BAD_HSTS_CERT ->
+            "安全连接握手失败 (SSL/TLS 异常)，请检查网络环境或设备时间后重试"
+        else ->
+            "验证页面加载失败 (错误码 ${error.category}/${error.code})，请检查网络后重试"
     }
 
     private fun onVerifyGeckoLoadError(view: GeckoView, url: String, error: org.mozilla.geckoview.WebRequestError) {
         if (mainGeckoView !== view) return
         if (verifyPhase != VerifyPhase.RUNNING) {
             if (silentMainActive || promotableChallengeActive) {
+                silentMainLoadErrorCategory = error.category
+                silentMainLoadErrorCode = error.code
                 silentMainLoadFailed = true
                 diagnostics.log("离屏验证 Gecko 加载失败 [${error.category}/${error.code}]: ${GeckoManager.diagnosticUrl(url)}")
             }
@@ -3917,27 +4002,45 @@ class BrowserSession(
             }
             return
         }
+        if (isDohSwitchableLoadError(error.code) &&
+            verifyLoadErrorDohSwitchCount < VERIFY_MAX_LOAD_ERROR_DOH_SWITCHES &&
+            onVerifyLoadErrorSwitchDoh != null
+        ) {
+            verifyLoadErrorDohSwitchCount++
+            verifyProxyRetryJob?.cancel()
+            verifyProxyRetryJob = null
+            verifyLoadFailed = false
+            verifyStallReason = null
+            lastVerifyLoadErrorDohSwitchable = false
+            activeChallengeDetectedAt = 0L
+            verificationNeedsInteraction = false
+            verificationStartedAt = SystemClock.elapsedRealtime()
+            view.alpha = 0f
+            launchVerifyDohReload(
+                view = view,
+                delayMs = VERIFY_LOOP_RELOAD_DELAY_MS,
+                switchAction = { onVerifyLoadErrorSwitchDoh?.invoke("验证页加载失败 [${error.category}/${error.code}]") },
+                onSwitched = { serverName ->
+                    diagnostics.log("验证页遇连接异常 [${error.category}/${error.code}]，已自动换用 DoH「$serverName」，稍后重新加载")
+                    verificationStartedAt = SystemClock.elapsedRealtime()
+                },
+                onNotSwitched = {
+                    lastVerifyLoadErrorDohSwitchable = false
+                    verifyLoadFailed = true
+                    verifyStallReason = verifyLoadErrorMessage(error)
+                    activeChallengeDetectedAt = 0L
+                    verificationNeedsInteraction = false
+                    view.alpha = 0f
+                    diagnostics.log("验证页 Gecko 加载失败 [${error.category}/${error.code}]: ${GeckoManager.diagnosticUrl(url)} (当前未走 DoH 或无可切换节点)")
+                },
+            )
+            return
+        }
         verifyProxyRetryJob?.cancel()
         verifyProxyRetryJob = null
+        lastVerifyLoadErrorDohSwitchable = isDohSwitchableLoadError(error.code)
         verifyLoadFailed = true
-        verifyStallReason = when (error.code) {
-            org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_HOST ->
-                "无法解析验证服务地址 (DNS 失败)，请检查网络或 DoH 设置后重试"
-            org.mozilla.geckoview.WebRequestError.ERROR_NET_TIMEOUT ->
-                "连接验证服务超时，请检查网络或代理设置后重试"
-            org.mozilla.geckoview.WebRequestError.ERROR_OFFLINE ->
-                "当前网络已断开，请连接网络后重试"
-            org.mozilla.geckoview.WebRequestError.ERROR_PROXY_CONNECTION_REFUSED ->
-                "代理连接被拒绝，切换代理或网络时可能短暂出现，请重试"
-            org.mozilla.geckoview.WebRequestError.ERROR_UNKNOWN_PROXY_HOST ->
-                "无法连接代理服务器，请检查代理设置后重试"
-            org.mozilla.geckoview.WebRequestError.ERROR_SECURITY_SSL,
-            org.mozilla.geckoview.WebRequestError.ERROR_SECURITY_BAD_CERT,
-            org.mozilla.geckoview.WebRequestError.ERROR_BAD_HSTS_CERT ->
-                "安全连接握手失败 (SSL/TLS 异常)，请检查网络环境或设备时间后重试"
-            else ->
-                "验证页面加载失败 (错误码 ${error.category}/${error.code})，请检查网络后重试"
-        }
+        verifyStallReason = verifyLoadErrorMessage(error)
         activeChallengeDetectedAt = 0L
         verificationNeedsInteraction = false
         view.alpha = 0f
@@ -4028,7 +4131,12 @@ class BrowserSession(
                     }
                     val settledMs = now - candidateStableSince
                     if (settledMs >= CF_SETTLE_DELAY_MS) {
-                        if (finishVerify(fresh, "Preclearance 预签 cf_clearance 且稳定 ${settledMs}ms")) return
+                        val finishReason = if (verifyTouchedInSession) {
+                            "人工点选过盾取得 cf_clearance (稳定 ${settledMs}ms，伴随 Preclearance token)"
+                        } else {
+                            "Preclearance 预签 cf_clearance 且稳定 ${settledMs}ms"
+                        }
+                        if (finishVerify(fresh, finishReason)) return
                     }
                     continue
                 }
@@ -4144,7 +4252,7 @@ class BrowserSession(
         view: GeckoView,
         excludeClearances: Set<String> = verifyStaleClearances,
     ): String? {
-        val bridge = geckoBridges[view]
+        val bridge = geckoBridges[view]?.takeIf { it.isConnected() }
         if (bridge != null) {
             val snapshot = try {
                 withTimeoutOrNull(VERIFY_BRIDGE_TIMEOUT_MS) { bridge.readCookies() }
@@ -4177,7 +4285,7 @@ class BrowserSession(
      * 不走 page.eval：页面 CSP 不允许 eval 时它只会返回 null，按"仍有挑战"处理就永远收不了口。
      */
     private suspend fun probeGeckoMarkers(view: View): Map<String, Boolean>? {
-        val bridge = geckoBridges[view] ?: return null
+        val bridge = geckoBridges[view]?.takeIf { it.isConnected() } ?: return null
         return try {
             withTimeoutOrNull(VERIFY_BRIDGE_TIMEOUT_MS) { bridge.probeMarkers(VERIFY_MARKER_GROUPS) }
         } catch (cancelled: CancellationException) {
@@ -4418,7 +4526,9 @@ class BrowserSession(
 
         verifyPhase = VerifyPhase.RUNNING
         verificationStartedAt = SystemClock.elapsedRealtime()
+        val shouldSwitchDohOnRetry = forceReload && lastVerifyLoadErrorDohSwitchable && onVerifyLoadErrorSwitchDoh != null
         resetVerifyPageFlags()
+        lastVerifyLoadErrorDohSwitchable = false
         if (!promoteInFlight && !promoteWarm) {
             resetPreclearanceState()
         }
@@ -4429,6 +4539,7 @@ class BrowserSession(
         verifyDohSwitchInProgress = false
         verifyAutoSwitchedGeneration = -1L
         verifyDohSwitchUsed = false
+        verifyLoadErrorDohSwitchCount = 0
         verifyProxyErrorRetried = false
         store.clearCookie(Config.CF_CLEARANCE_COOKIE)
         mainGeckoSession?.setActive(true)
@@ -4451,7 +4562,19 @@ class BrowserSession(
                 verifyProbeJob = scope.launch(Dispatchers.Main) { runVerifyProbe(view) }
             }
         } else if (mainGeckoInitJob?.isActive != true) {
-            startVerifyLoad(view)
+            if (shouldSwitchDohOnRetry) {
+                launchVerifyDohReload(
+                    view = view,
+                    delayMs = VERIFY_RETRY_DOH_SWITCH_DELAY_MS,
+                    switchAction = { onVerifyLoadErrorSwitchDoh?.invoke("验证页手动重试(上次网络错误)") },
+                    onSwitched = { serverName ->
+                        diagnostics.log("手动重试验证页，已换用 DoH「$serverName」重新加载")
+                    },
+                    reloadIfNotSwitched = true,
+                )
+            } else {
+                startVerifyLoad(view)
+            }
         }
     }
 
@@ -4573,6 +4696,8 @@ class BrowserSession(
             _silentVerifyUiState.value = SilentVerifyUiState()
             verifyDohSwitchInProgress = false
             verifyAutoSwitchedGeneration = -1L
+            verifyLoadErrorDohSwitchCount = 0
+            lastVerifyLoadErrorDohSwitchable = false
             prewarmJob?.cancel()
             prewarmJob = null
             resetVerifyPageFlags()
@@ -5015,7 +5140,7 @@ class BrowserSession(
         generation: Long,
     ): AttachmentPrewarmResult {
         val hasPublicSitekey = store.getPublicTurnstileSitekey() != null
-        val maxSilentMs = if (hasPublicSitekey) PRECLEARANCE_SILENT_MAX_MS else HEADLESS_REVALIDATE_MAX_MS
+        val maxSilentMs = if (hasPublicSitekey) PRECLEARANCE_SILENT_MAX_MS else OFFSCREEN_SILENT_MAX_MS
         var deadline = startedAt + timeoutMs.coerceAtMost(maxSilentMs)
         val hardDeadline = startedAt + PRECLEARANCE_SILENT_MAX_MS + PRECLEARANCE_TOKEN_GRACE_MS
         val loadStartedEpochMs = System.currentTimeMillis() - 500L
@@ -5026,6 +5151,7 @@ class BrowserSession(
         var candidateClearance: String? = null
         var candidateStableSince = 0L
         var quietRounds = 0
+        var silentDohRetried = false
 
         try {
             val earlyPromoted = withContext(Dispatchers.Main) {
@@ -5074,6 +5200,55 @@ class BrowserSession(
                     break
                 }
                 if (silentMainLoadFailed) {
+                    val remainingBudgetMs = deadline - SystemClock.elapsedRealtime()
+                    if (!silentDohRetried &&
+                        isDohSwitchableLoadError(silentMainLoadErrorCode) &&
+                        onVerifyLoadErrorSwitchDoh != null &&
+                        remainingBudgetMs >= 4_000L
+                    ) {
+                        silentDohRetried = true
+                        val errCat = silentMainLoadErrorCategory
+                        val errCode = silentMainLoadErrorCode
+                        val switched = withContext(Dispatchers.IO) {
+                            onVerifyLoadErrorSwitchDoh?.invoke("离屏静默加载失败 [$errCat/$errCode]")
+                        }
+                        if (switched != null) {
+                            diagnostics.log("离屏静默遇连接异常 [$errCat/$errCode]，已切换 DoH「${switched.first}」重试")
+                            deadline = minOf(hardDeadline, maxOf(deadline, SystemClock.elapsedRealtime() + 8_000L))
+                            delay(VERIFY_RETRY_DOH_SWITCH_DELAY_MS)
+                            val relaunched = withContext(Dispatchers.Main) {
+                                if (generation != store.sessionGeneration || store.sessionChanging) {
+                                    throw CancellationException("会话已切换")
+                                }
+                                if (verifyPhase == VerifyPhase.RUNNING) {
+                                    promotedInFlight = true
+                                    false
+                                } else if (mainGeckoView !== view) {
+                                    false
+                                } else {
+                                    silentMainLoadFailed = false
+                                    silentMainLoadErrorCategory = 0
+                                    silentMainLoadErrorCode = 0
+                                    silentMainPageLoaded = false
+                                    resetPreclearanceForNewDocument()
+                                    view.session?.let { session ->
+                                        session.stop()
+                                        session.loadUri(loadTargetUrl)
+                                    }
+                                    true
+                                }
+                            }
+                            if (promotedInFlight) {
+                                outcome = SilentOutcome.CHALLENGE
+                                break
+                            }
+                            if (!relaunched) {
+                                outcome = SilentOutcome.UNREACHABLE
+                                break
+                            }
+                            continue
+                        }
+                    }
                     outcome = SilentOutcome.UNREACHABLE
                     break
                 }
@@ -5565,6 +5740,8 @@ class BrowserSession(
         const val VERIFY_STALL_MS = 8_000L
         const val VERIFY_REVEAL_DELAY_MS = 600L
         const val VERIFY_LOOP_RELOAD_DELAY_MS = 1_500L
+        const val VERIFY_MAX_LOAD_ERROR_DOH_SWITCHES = 1
+        const val VERIFY_RETRY_DOH_SWITCH_DELAY_MS = 600L
         /** 后台过盾确认需要点选后，同一网络代次内跳过重复静默补签的时长 */
         const val INTERACTIVE_CHALLENGE_SKIP_MS = 5 * 60 * 1000L
         const val VERIFY_FALLBACK_REVEAL_MS = 1_800L
@@ -5610,8 +5787,10 @@ class BrowserSession(
         const val POLL_INTERVAL_MS = 700L
         /** 无头静默补签总等待预算，耗尽后交由可见验证页处理。 */
         const val HEADLESS_REVALIDATE_MAX_MS = 14_000L
-        /** 已缓存站点公开 Turnstile sitekey 时，离屏静默预签等待预算（覆盖 6~13s 签发 + 1.5s 稳定期）。 */
-        const val PRECLEARANCE_SILENT_MAX_MS = 16_000L
+        /** 无公开 sitekey 时，离屏真实视口静默过盾等待预算。 */
+        const val OFFSCREEN_SILENT_MAX_MS = 18_000L
+        /** 已缓存站点公开 Turnstile sitekey 时，离屏静默预签等待预算（覆盖慢网 10~20s 自动签发 + 1.5s 稳定期）。 */
+        const val PRECLEARANCE_SILENT_MAX_MS = 22_000L
         /** Preclearance 获发 token 后预留的 Cookie 落盘与稳定定稿窗口。 */
         const val PRECLEARANCE_TOKEN_GRACE_MS = 3_500L
         /** 离屏真实视口确认停在交互式挑战组件后，转为待点选原地升格态的静默宽限期。 */
