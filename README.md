@@ -1,3 +1,124 @@
+<div align="center">
+
+# LinuxDo EN (unofficial)
+
+**An unofficial English derivative of [xuemk/linuxdo-android](https://github.com/xuemk/linuxdo-android) — the native Android client for [linux.do](https://linux.do), with whole-app English translation, on-device post translation, and offline saved topics.**
+
+[![Version](https://img.shields.io/badge/version-v1.7.0--en.4-blue)](https://github.com/YuuHiroko/linuxdo-android/releases/tag/v1.7.0-en.4)
+[![Platform](https://img.shields.io/badge/platform-Android%208.0%2B%20(API%2026%2B)-3ddc84)](#download--install)
+[![License](https://img.shields.io/badge/license-non--commercial%20(custom)-orange)](./LICENSE)
+[![Upstream](https://img.shields.io/badge/upstream-xuemk%2Flinuxdo--android-lightgrey)](https://github.com/xuemk/linuxdo-android)
+[![Upstream PR](https://img.shields.io/badge/upstream%20PR-%2318%20English%20i18n-purple)](https://github.com/xuemk/linuxdo-android/pull/18)
+
+[Download](#download--install) · [Features](#features) · [Language switching](#language-switching) · [Build](#build-it-yourself) · [License & compliance](#license--compliance) · [中文摘要](#中文摘要)
+
+</div>
+
+> [!IMPORTANT]
+> **Unofficial derivative.** This is **not** the official app and is **not affiliated with xuemk or linux.do**. It is made under the upstream custom non-commercial [LICENSE](./LICENSE), which is kept verbatim in this repo. No ads, no commercial use, no tracking injection. All credit for the original client goes to **[xuemk](https://github.com/xuemk)** — please star and support the [upstream repo](https://github.com/xuemk/linuxdo-android).
+
+## Why this fork?
+
+The upstream client is excellent, but its UI is Chinese-only. This derivative adds a complete English layer so non-Chinese readers can use linux.do comfortably, while keeping every upstream feature (multi-account switching, DoH + ECH direct connect, long-lived sessions, themes, bookmarks, and more — see the [original upstream README](#original-upstream-readme) below).
+
+English support is also being contributed back upstream: **[PR #18 — English (values-en) string resources + language switcher (batch 1)](https://github.com/xuemk/linuxdo-android/pull/18)**, following the discussion in [issue #16](https://github.com/xuemk/linuxdo-android/issues/16). If/when upstream merges full English support, prefer the official app.
+
+## Features
+
+Everything from upstream v1.7.0, plus:
+
+- 🌐 **In-app language pill** — a floating `🌐 English` / `🌐 中文` toggle above the tab bar on every main tab (Home / Categories / Discover / Messages / Profile). One tap switches the whole UI instantly, no logout or restart.
+- 🇬🇧 **Whole-app English UI** — 3,200+ UI strings translated: home tabs, Me-page grid, settings, dialogs, relative times ("Just now", "5 min ago"), and more. Settings switcher: **System / English / 中文** (English phone locale = English UI by default).
+- 🏷️ **Translated server labels** — linux.do category names （开发调优 → Development & Tuning, 积分乐园 → Points Paradise, …), badge names （自传作者 → Autobiographer, 基本用户 → Basic User, …) and tags are display-translated, with machine translation as fallback for unknown labels.
+- 📝 **On-device post translation (ML Kit)** — topic titles, excerpts, and post bodies auto-translate to English in English mode, preserving images, links, code blocks, and polls. Per-post `🌐 Translate` ⇄ `🌐 Translated · Show original` toggle. Free, no API key, runs on-device after a one-time ~30 MB model download, then works offline. Toggles in Settings.
+- 📥 **Offline saved topics** — save any topic from its menu for offline reading, plus a bounded auto-cache of recently viewed topics. Manage them in **Settings → Offline topics** (list, sizes, delete, read offline).
+- 🔖 **Bookmarks** — Discourse-synced bookmark toggle + My Bookmarks list (already implemented upstream in v1.7.0, kept as-is).
+- 🆔 **Installs beside the original** — changed `applicationId` (`org.yuuhiroko.linuxdo.en`), differentiated name/icon, upstream in-app update endpoints disabled/repointed to this fork, as the LICENSE requires.
+
+### Screenshots
+
+<!-- TODO: add real screenshots of LinuxDo EN (home in English, language pill, translated post, offline topics). No placeholder/fake images are used. -->
+_Screenshots coming soon. In the meantime, the upstream screenshots in the [original README](#original-upstream-readme) below show the base UI this derivative builds on._
+
+## Download & install
+
+- **Latest release:** [v1.7.0-en.4](https://github.com/YuuHiroko/linuxdo-android/releases/tag/v1.7.0-en.4) · [All releases](https://github.com/YuuHiroko/linuxdo-android/releases)
+- **APK:** `LinuxDo-EN-unofficial-debug.apk` (121,949,619 bytes)
+- **SHA-256:** `8b63477fe64d7416e07bdec86c4887c201a5fd3c247566aa550640abee5512d3`
+- **Package:** `org.yuuhiroko.linuxdo.en` · **Version:** 1.7.0-en.4 (versionCode 103) · **Requires:** Android 8.0+ (API 26+)
+
+Install steps:
+
+1. Download the APK from the release page and verify the SHA-256 above.
+2. Allow "install unknown apps" for your browser/file manager when Android asks.
+3. Install — it sits **beside** the official app, it does not replace it. Newer en.x builds install over older en.x builds.
+4. Log in with **your own** linux.do account. First switch to English downloads the ~30 MB ML Kit translation model once (needs internet + Google Play services); after that, post translation works offline.
+
+> [!NOTE]
+> This is a debug-signed personal build, not a Play Store release. Only download it from this repo's Releases page.
+
+## Language switching
+
+Three ways, all persisted:
+
+1. **Floating pill** — tap `🌐 English` / `🌐 中文` above the tab bar inside the app.
+2. **Settings → Language** — System / English / 中文.
+3. **Auto-translation toggles** — Settings → Auto-translate titles / Auto-translate posts (both ON by default in English mode), with translation-model status shown there.
+
+Chinese mode is the original upstream UI, unchanged.
+
+## Build it yourself
+
+Requirements: JDK 17/21, Android SDK 36.
+
+```bash
+git clone https://github.com/YuuHiroko/linuxdo-android.git
+cd linuxdo-android
+./gradlew assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+Or build with **GitHub Actions** on your own fork: the fork's GitHub Actions workflow builds `assembleDebug` and uploads the APK as a workflow artifact.
+
+## License & compliance
+
+This derivative follows the upstream **custom non-commercial license** ([LICENSE](./LICENSE), kept verbatim):
+
+- ✅ Free, non-commercial, **no ads**, no paywalled features, no tracking/telemetry injection
+- ✅ Attribution kept: original author **xuemk**, original repo https://github.com/xuemk/linuxdo-android, modifications listed in this README
+- ✅ Clearly marked **unofficial** derivative, differentiated name (**LinuxDo EN (unofficial)**) and icon
+- ✅ `applicationId` changed to `org.yuuhiroko.linuxdo.en` (does not reuse `org.linuxdo.android`)
+- ✅ Upstream in-app update endpoints disabled; releases/update checks repointed to this fork
+- ❌ Do not sell it, rebrand it commercially, or present it as official
+
+Third-party components (GeckoView / OkHttp / AndroidX / Jsoup / ML Kit, etc.) remain under their own licenses.
+
+## Please use it responsibly
+
+- Use **your own account only** — never lend, buy, or sell linux.do accounts.
+- **No automation:** no auto-posting, auto-replying, scraping, or bulk harvesting. Auto-replying is a zero-tolerance red line on linux.do and can get your account permanently banned. This client adds translation and offline reading only — post like a human, manually.
+- Respect the [linux.do guidelines](https://linux.do/guidelines). This project is not affiliated with or endorsed by linux.do.
+
+## Credits
+
+- **[xuemk](https://github.com/xuemk)** — author of the original [linuxdo-android](https://github.com/xuemk/linuxdo-android). All core client work is theirs.
+- The [LINUX DO](https://linux.do/) community.
+- English translation, post-translation, and offline additions in this derivative by [YuuHiroko](https://github.com/YuuHiroko), contributed back upstream in [PR #18](https://github.com/xuemk/linuxdo-android/pull/18).
+
+## 中文摘要
+
+**LinuxDo EN（非官方）** 是 [xuemk/linuxdo-android](https://github.com/xuemk/linuxdo-android) 的非官方英文衍生版，遵循上游自定义非商业 [LICENSE](./LICENSE)（原文保留）：免费、无广告、非商业，保留原作者署名与原仓库链接，显著标注非官方，`applicationId` 已改为 `org.yuuhiroko.linuxdo.en`，应用名称/图标已区分，上游应用内更新地址已关闭并指向本 Fork。
+
+主要改动：应用内悬浮语言切换按钮（English/中文）、全应用英文界面（3200+ 文案）、分类/徽章等服务器标签翻译、ML Kit 设备端帖子/标题翻译（可查看原文）、离线保存话题。英文国际化也已通过 [PR #18](https://github.com/xuemk/linuxdo-android/pull/18) 回馈上游（见 [issue #16](https://github.com/xuemk/linuxdo-android/issues/16)）。
+
+下载见 [Releases](https://github.com/YuuHiroko/linuxdo-android/releases)。请使用自己的账号，禁止自动发帖/自动回复/抓取，遵守 [linux.do 社区准则](https://linux.do/guidelines)。本项目与 xuemk 及 linux.do 无隶属关系。
+
+---
+
+## Original upstream README
+
+_The following is the original README from [xuemk/linuxdo-android](https://github.com/xuemk/linuxdo-android), kept for reference and attribution. Download links and version info below refer to the **official** app, not this derivative._
+
 # LinuxDo Android
 
 专为 L 站（`linux.do`）打造的 Android 原生客户端，兼顾极致流畅度与长效会话稳定性。
