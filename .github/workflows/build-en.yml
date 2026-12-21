@@ -1,0 +1,35 @@
+name: Build LinuxDo EN (unofficial) debug APK
+on:
+  workflow_dispatch:
+    inputs:
+      source_zip_url:
+        description: "URL of LinuxDo-EN-unofficial-source.zip"
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and unzip source
+        run: |
+          curl -L -o source.zip "${{ inputs.source_zip_url }}"
+          mkdir -p src && unzip -q source.zip -d src
+          if [ ! -f src/gradlew ]; then d=$(find src -maxdepth 2 -name gradlew | head -1); mv "$(dirname "$d")"/* src/ 2>/dev/null || true; fi
+          ls src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install SDK 36
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - name: Build debug APK
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxDo-EN-unofficial-debug
+          path: src/app/build/outputs/apk/debug/*.apk
