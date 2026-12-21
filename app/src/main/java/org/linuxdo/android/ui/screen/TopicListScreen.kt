@@ -1,5 +1,7 @@
 package org.linuxdo.android.ui.screen
 
+import androidx.compose.ui.res.stringResource
+import org.linuxdo.android.R
 import org.linuxdo.android.ui.html.CookedParser
 
 import androidx.compose.foundation.lazy.LazyColumn
@@ -1272,6 +1274,7 @@ private fun TopicSortFab(
     val isDefault = sortOrder == TopicSortOrder.Default
     val activeColor = IosTheme.colors.accent
     val tintColor = if (isDefault) IosTheme.colors.secondaryLabel else activeColor
+    val sortContentDescription = stringResource(R.string.sort_list_content_description, stringResource(sortOrder.labelRes))
     val bgBase = IosTheme.colors.card.copy(alpha = 0.94f)
 
     Box(
@@ -1281,7 +1284,7 @@ private fun TopicSortFab(
             .shadow(elevation = (3f * idleAlpha).dp, shape = CircleShape, clip = false)
             .appFloatingGlassEffect(state = hazeState, shape = CircleShape, fallbackColor = bgBase)
             .clickable(onClick = onClick)
-            .semantics { contentDescription = "列表排序：${sortOrder.label}" },
+            .semantics { contentDescription = sortContentDescription },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(19.dp)) {
@@ -1454,10 +1457,10 @@ private fun TopicSortDialog(
                 )
                 Spacer(Modifier.width(12.dp))
                 val sortSuffix = if (currentOrder != TopicSortOrder.Default) {
-                    if (ascending) " (升序)" else " (降序)"
+                    " (" + stringResource(if (ascending) R.string.sort_ascending else R.string.sort_descending) + ")"
                 } else ""
                 Text(
-                    text = "排序：${currentOrder.label}$sortSuffix",
+                    text = stringResource(R.string.sort_by, stringResource(currentOrder.labelRes)) + sortSuffix,
                     style = IosTheme.type.headline.copy(fontWeight = FontWeight.SemiBold),
                     color = IosTheme.colors.label,
                     modifier = Modifier.weight(1f),
@@ -1494,7 +1497,7 @@ private fun TopicSortDialog(
                     )
                     Spacer(Modifier.width(14.dp))
                     Text(
-                        text = order.label,
+                        text = stringResource(order.labelRes),
                         style = IosTheme.type.body.copy(
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                         ),
@@ -1504,7 +1507,7 @@ private fun TopicSortDialog(
                     if (isSelected) {
                         if (order != TopicSortOrder.Default) {
                             Text(
-                                text = if (ascending) "↑ 升序" else "↓ 降序",
+                                text = (if (ascending) "↑ " else "↓ ") + stringResource(if (ascending) R.string.sort_ascending else R.string.sort_descending),
                                 style = IosTheme.type.caption.copy(fontWeight = FontWeight.Medium),
                                 color = itemColor,
                                 modifier = Modifier.padding(end = 8.dp),
@@ -1805,7 +1808,7 @@ private fun TopicPreviewDialog(
                             Text("·", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
                         }
                         Text(
-                            text = RelativeTime.format(first?.createdAt ?: topic.createdAt),
+                            text = RelativeTime.format(LocalContext.current, first?.createdAt ?: topic.createdAt),
                             style = IosTheme.type.caption,
                             color = IosTheme.colors.secondaryLabel
                         )
@@ -3275,7 +3278,7 @@ private fun TopicCardMetaBar(
             ClockGlyph(iconColor, iconSize = iconSize)
             Spacer(Modifier.width(iconTextGap))
             Text(
-                text = RelativeTime.format(topic.bumpedAt ?: topic.lastPostedAt ?: topic.createdAt),
+                text = RelativeTime.format(LocalContext.current, topic.bumpedAt ?: topic.lastPostedAt ?: topic.createdAt),
                 style = textStyle,
                 color = textColor,
                 maxLines = 1,
@@ -3610,7 +3613,7 @@ private fun HomeFeedTitleBar(
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = feed.label,
+                        text = stringResource(feed.labelRes),
                         fontSize = (15f + 2.5f * weight).sp,
                         fontWeight = if (weight >= 0.5f) FontWeight.Bold else FontWeight.Normal,
                         color = lerp(inactiveColor, activeColor, weight),
@@ -3683,7 +3686,7 @@ private fun HomeFeedCollapsedBar(
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = feed.label,
+                        text = stringResource(feed.labelRes),
                         fontSize = (14f + 1.5f * weight).sp,
                         fontWeight = if (weight >= 0.5f) FontWeight.Bold else FontWeight.Normal,
                         color = lerp(inactiveColor, activeColor, weight),

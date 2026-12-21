@@ -1,5 +1,6 @@
 package org.linuxdo.android.ui.screen
 
+import androidx.compose.ui.platform.LocalContext
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -486,7 +487,7 @@ private fun PublicChannelRow(
             Spacer(Modifier.width(8.dp))
 
             Text(
-                text = RelativeTime.format(lastMessage?.createdAt),
+                text = RelativeTime.format(LocalContext.current, lastMessage?.createdAt),
                 style = TextStyle(fontSize = 12.sp, color = IosTheme.colors.tertiaryLabel),
             )
         }
@@ -565,7 +566,7 @@ private fun DirectMessageRow(
 
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = RelativeTime.format(lastMessage?.createdAt),
+                    text = RelativeTime.format(LocalContext.current, lastMessage?.createdAt),
                     style = TextStyle(fontSize = 12.sp, color = IosTheme.colors.tertiaryLabel),
                 )
                 if (channel.unreadCount > 0) {
@@ -1196,7 +1197,8 @@ private fun ChatMessageBubble(
         )
     }
     val hasText = richContent.text.isNotBlank() || inlineEmojis.isNotEmpty()
-    val timeStr = remember(message.createdAt) { RelativeTime.format(message.createdAt) }
+    val relativeTimeContext = LocalContext.current
+    val timeStr = remember(message.createdAt) { RelativeTime.format(relativeTimeContext, message.createdAt) }
     // 图片附件与文件附件分类
     val imageUploads = remember(message.uploads) { message.uploads.filter { it.isImage } }
     val fileUploads = remember(message.uploads) { message.uploads.filter { !it.isImage } }

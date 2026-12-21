@@ -121,7 +121,9 @@ import androidx.compose.ui.unit.sp
 import org.linuxdo.android.ui.screen.openExternal
 import org.linuxdo.android.net.BrowserSession
 import org.linuxdo.android.net.showVerificationSheet
+import androidx.compose.ui.res.stringResource
 import org.linuxdo.android.Config
+import org.linuxdo.android.R
 import org.linuxdo.android.data.HomeFeedType
 import org.linuxdo.android.data.LauncherShortcutAction
 import org.linuxdo.android.data.NotificationPollInterval
@@ -1337,7 +1339,7 @@ private fun MainNavigation(
                         }
                         when (route) {
                             Route.TopicList -> TopicListScreen(
-                                title = state.homeFeed.label,
+                                title = stringResource(state.homeFeed.labelRes),
                                 state = state.latest,
                                 feedGraphicMode = feedGraphicMode,
                                 feedDisplayMode = feedDisplayMode,
@@ -2160,8 +2162,11 @@ private fun MainNavigation(
         ) {
             TabBar(
                 selected,
-                homeFeedLabel = state.homeFeed.label,
-                categoriesTabLabel = if (categorySubTab == org.linuxdo.android.ui.CategorySectionTab.TAGS) "标签" else "分类",
+                homeFeedLabel = stringResource(state.homeFeed.labelRes),
+                categoriesTabLabel = stringResource(
+                    if (categorySubTab == org.linuxdo.android.ui.CategorySectionTab.TAGS) R.string.tab_tags else R.string.tab_categories
+                ),
+                categoriesTabIsTags = categorySubTab == org.linuxdo.android.ui.CategorySectionTab.TAGS,
                 unreadCount = state.unreadCount + chatUnread,
                 hazeState = mainHaze,
             ) { tab ->

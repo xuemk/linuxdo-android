@@ -22,24 +22,29 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.annotation.StringRes
+import androidx.compose.ui.res.stringResource
 import dev.chrisbanes.haze.HazeState
+import org.linuxdo.android.R
 import org.linuxdo.android.ui.design.IosFullDivider
 import org.linuxdo.android.ui.design.IosTheme
 import org.linuxdo.android.ui.design.appGlassEffect
 
-enum class MainTab(val label: String, val root: Route) {
-    Latest("首页", Route.TopicList),
-    Categories("分类", Route.CategoryList),
-    Search("发现", Route.Search),
-    Messages("消息", Route.Notifications),
-    Profile("我的", Route.Profile),
+enum class MainTab(@StringRes val labelRes: Int, val root: Route) {
+    Latest(R.string.tab_home, Route.TopicList),
+    Categories(R.string.tab_categories, Route.CategoryList),
+    Search(R.string.tab_discover, Route.Search),
+    Messages(R.string.tab_messages, Route.Notifications),
+    Profile(R.string.tab_me, Route.Profile),
 }
 
 @Composable
 fun TabBar(
     selected: MainTab,
-    homeFeedLabel: String = "首页",
-    categoriesTabLabel: String = "分类",
+    homeFeedLabel: String? = null,
+    categoriesTabLabel: String? = null,
+    // Icon choice only; kept separate from the (localized) label text.
+    categoriesTabIsTags: Boolean = false,
     unreadCount: Int = 0,
     hazeState: HazeState? = null,
     onSelect: (MainTab) -> Unit,
@@ -65,7 +70,11 @@ fun TabBar(
             MainTab.entries.forEach { tab ->
                 val isSelected = tab == selected
                 val color = if (isSelected) activeTint else inactiveTint
-                val label = if (tab == MainTab.Latest) homeFeedLabel else if (tab == MainTab.Categories) categoriesTabLabel else tab.label
+                val label = when (tab) {
+                    MainTab.Latest -> homeFeedLabel ?: stringResource(tab.labelRes)
+                    MainTab.Categories -> categoriesTabLabel ?: stringResource(tab.labelRes)
+                    else -> stringResource(tab.labelRes)
+                }
                 Column(
                     Modifier
                         .weight(1f)
@@ -116,7 +125,7 @@ fun TabBar(
                                     }
                                 }
                                 MainTab.Categories -> {
-                                    if (categoriesTabLabel == "标签") {
+                                    if (categoriesTabIsTags) {
                                         val tagPath = Path().apply {
                                             moveTo(size.width * 0.18f, size.height * 0.22f)
                                             lineTo(size.width * 0.58f, size.height * 0.22f)

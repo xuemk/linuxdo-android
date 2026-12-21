@@ -1743,7 +1743,7 @@ fun TopicDetailScreen(
                                             )
                                             Spacer(Modifier.weight(1f))
                                             pending.createdAt?.let {
-                                                Text(RelativeTime.format(it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                                                Text(RelativeTime.format(LocalContext.current, it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
                                             }
                                         }
                                         if (bodyText.isNotBlank()) {
@@ -4416,7 +4416,7 @@ private fun PostRow(
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(RelativeTime.format(post.createdAt), style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
+                    Text(RelativeTime.format(LocalContext.current, post.createdAt), style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
                     PostRevisionBadge(post)
                 }
             }
@@ -4585,7 +4585,7 @@ private fun SubReplyRow(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "${RelativeTime.format(post.createdAt)} · #${post.postNumber}",
+                    text = "${RelativeTime.format(LocalContext.current, post.createdAt)} · #${post.postNumber}",
                     style = IosTheme.type.caption,
                     color = IosTheme.colors.tertiaryLabel,
                 )
@@ -8536,7 +8536,7 @@ internal fun PostRevisionSheet(post: Post, onDismiss: () -> Unit) {
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        RelativeTime.format(current.createdAt),
+                                        RelativeTime.format(LocalContext.current, current.createdAt),
                                         style = IosTheme.type.caption,
                                         color = IosTheme.colors.secondaryLabel
                                     )

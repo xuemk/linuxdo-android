@@ -1,5 +1,6 @@
 package org.linuxdo.android.ui.screen
 
+import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -247,7 +248,7 @@ fun SearchScreen(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = state.order.label,
+                    text = stringResource(state.order.labelRes),
                     style = IosTheme.type.footnote.copy(fontSize = 12.sp),
                     fontWeight = FontWeight.Medium,
                     color = IosTheme.colors.label,
@@ -490,7 +491,7 @@ fun SearchScreen(
                             SearchOrderIcon(order, isSelected)
                             Spacer(Modifier.width(12.dp))
                             Text(
-                                text = order.label,
+                                text = stringResource(order.labelRes),
                                 style = IosTheme.type.body,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                                 color = IosTheme.colors.label,
