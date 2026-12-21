@@ -980,6 +980,7 @@ private fun MainNavigation(
     val followList by viewModel.followList.collectAsStateWithLifecycle()
     val trustReport by viewModel.trustReport.collectAsStateWithLifecycle()
     val ldcState by viewModel.ldcState.collectAsStateWithLifecycle()
+    val leaderboardState by viewModel.leaderboard.collectAsStateWithLifecycle()
     val cdkScoreState by viewModel.cdkScore.collectAsStateWithLifecycle()
     val chat by viewModel.chat.collectAsStateWithLifecycle()
     val chatUnread = remember(chat.channels) {
@@ -2057,6 +2058,7 @@ private fun MainNavigation(
                                 chatUnread = chatUnread,
                                 messageSubTab = messageSubTab,
                                 onMessageSubTabChange = { messageSubTab = it },
+                                onOpenWebUrl = { globalBrowserUrl = it },
                                 active = active,
                                 scrollToTopRequest = scrollToTopRequest,
                             )
@@ -2163,6 +2165,7 @@ private fun MainNavigation(
                 homeFeedLabel = state.homeFeed.label,
                 categoriesTabLabel = if (categorySubTab == org.linuxdo.android.ui.CategorySectionTab.TAGS) "标签" else "分类",
                 unreadCount = state.unreadCount + chatUnread,
+                hasProfileUpdateDot = updateState.hasUpdateBadge,
                 hazeState = mainHaze,
             ) { tab ->
                 if (browsing) {
@@ -2250,12 +2253,30 @@ private fun MainNavigation(
         ConnectWebSheet(
             state = trustReport,
             ldcState = ldcState,
+            leaderboardState = leaderboardState,
+            currentUsername = state.username,
             onLoad = { viewModel.loadTrustReport() },
             onRefresh = { viewModel.loadTrustReport(refresh = true) },
             onLoadLdc = { viewModel.loadLdcUserInfo() },
             onRefreshLdc = { viewModel.loadLdcUserInfo(refresh = true) },
             onAuthorizeLdc = { viewModel.authorizeLdc() },
-            onOpenWebUrl = { globalBrowserUrl = it },
+            onLoadLeaderboard = { viewModel.loadLeaderboard() },
+            onRefreshLeaderboard = { viewModel.loadLeaderboard(refresh = true) },
+            onSelectLeaderboardPeriod = { period -> viewModel.loadLeaderboard(period = period) },
+            onLoadMoreLeaderboard = { viewModel.loadMoreLeaderboard() },
+            onOpenUser = { username, avatarUrl, displayName ->
+                showConnectSheet = false
+                viewModel.openUserCard(
+                    username = username,
+                    primaryAvatarUrl = avatarUrl,
+                    staticAvatarUrl = avatarUrl,
+                    fallbackDisplayName = displayName,
+                )
+            },
+            onOpenWebUrl = { url ->
+                showConnectSheet = false
+                globalBrowserUrl = url
+            },
             onDismiss = { showConnectSheet = false },
         )
     }
@@ -2468,12 +2489,14 @@ private fun MessagesCenterRoute(
     chatUnread: Int,
     messageSubTab: Int,
     onMessageSubTabChange: (Int) -> Unit,
+    onOpenWebUrl: (String) -> Unit,
     active: Boolean,
     scrollToTopRequest: Int,
 ) {
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val chat by viewModel.chat.collectAsStateWithLifecycle()
     val notificationFilter by viewModel.notificationFilter.collectAsStateWithLifecycle()
+    val resolvingNotificationId by viewModel.resolvingNotificationId.collectAsStateWithLifecycle()
     val messagePagerState = rememberPagerState(
         initialPage = messageSubTab.coerceIn(0, 1),
         pageCount = { 2 },
@@ -2551,24 +2574,25 @@ private fun MessagesCenterRoute(
             beyondViewportPageCount = 1,
         ) { page ->
             if (page == 0) {
+                val openNotificationTopic: (Long, String, Int?) -> Unit = { id, title, postNumber ->
+                    viewModel.markNotificationTopicPending(id, postNumber)
+                    val currentRoute = stack.current
+                    if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
+                        viewModel.loadTopic(
+                            id,
+                            postNumber = postNumber,
+                            resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
+                            fromNotification = true,
+                        )
+                    } else {
+                        stack.push(Route.TopicDetail(id, title, postNumber))
+                    }
+                }
                 ProfileScreen(
                     state.username,
                     profile,
                     viewModel::loadProfile,
-                    onOpenTopic = { id, title, postNumber ->
-                        viewModel.markNotificationTopicPending(id, postNumber)
-                        val currentRoute = stack.current
-                        if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
-                            viewModel.loadTopic(
-                                id,
-                                postNumber = postNumber,
-                                resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
-                                fromNotification = true,
-                            )
-                        } else {
-                            stack.push(Route.TopicDetail(id, title, postNumber))
-                        }
-                    },
+                    onOpenTopic = openNotificationTopic,
                     onOpenUser = viewModel::openUserCard,
                     onDiagnostics = { stack.push(Route.Diagnostics) },
                     onSettings = { stack.push(Route.Settings) },
@@ -2583,6 +2607,23 @@ private fun MessagesCenterRoute(
                     onNotificationFilter = viewModel::setNotificationFilter,
                     unreadFilters = state.unreadFilters,
                     scrollToTopRequest = if (messagePagerState.currentPage == 0) scrollToTopRequest else 0,
+                    onOpenNotificationEntry = { entry ->
+                        when {
+                            entry.notificationType == 12 && entry.badgeId != null -> {
+                                viewModel.resolveBadgeNotificationTarget(
+                                    entry = entry,
+                                    onOpenTopic = openNotificationTopic,
+                                    onFallbackWebUrl = onOpenWebUrl,
+                                )
+                            }
+                            entry.notificationType == 800 -> {
+                                (entry.actorUsername ?: entry.actor)?.takeIf { it.isNotBlank() }?.let { user ->
+                                    viewModel.openUserCard(user, entry.avatarUrl, null)
+                                }
+                            }
+                        }
+                    },
+                    resolvingNotificationId = resolvingNotificationId,
                 )
             } else {
                 ChatListScreen(
@@ -2624,23 +2665,26 @@ private fun ProfileRoute(
     val isUserBadgesLoading by viewModel.isUserBadgesLoading.collectAsStateWithLifecycle()
     val cdkScoreState by viewModel.cdkScore.collectAsStateWithLifecycle()
     val notificationFilter by viewModel.notificationFilter.collectAsStateWithLifecycle()
+    val resolvingNotificationId by viewModel.resolvingNotificationId.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val openProfileTopic: (Long, String, Int?) -> Unit = { id, title, postNumber ->
+        val currentRoute = stack.current
+        if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
+            viewModel.loadTopic(
+                id,
+                postNumber = postNumber,
+                resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
+            )
+        } else {
+            stack.push(Route.TopicDetail(id, title, postNumber))
+        }
+    }
 
     ProfileScreen(
         state.username,
         profile,
         viewModel::loadProfile,
-        onOpenTopic = { id, title, postNumber ->
-            val currentRoute = stack.current
-            if (currentRoute is Route.TopicDetail && currentRoute.topicId == id) {
-                viewModel.loadTopic(
-                    id,
-                    postNumber = postNumber,
-                    resumePostNumber = viewModel.resolveResumePostNumber(id, postNumber),
-                )
-            } else {
-                stack.push(Route.TopicDetail(id, title, postNumber))
-            }
-        },
+        onOpenTopic = openProfileTopic,
         onOpenUserTopics = { username, title, isBookmark ->
             stack.push(Route.UserTopics(username, title, isBookmark))
         },
@@ -2654,6 +2698,7 @@ private fun ProfileRoute(
         onOpenDrafts = { stack.push(Route.Drafts) },
         onDiagnostics = { stack.push(Route.Diagnostics) },
         onSettings = { stack.push(Route.Settings) },
+        hasAppUpdate = updateState.hasUpdateBadge,
         accountState = accountState,
         onRefreshAccounts = viewModel::refreshAccounts,
         onSwitchAccount = viewModel::switchAccount,
@@ -2693,6 +2738,23 @@ private fun ProfileRoute(
         onNotificationFilter = viewModel::setNotificationFilter,
         unreadFilters = state.unreadFilters,
         scrollToTopRequest = scrollToTopRequest,
+        onOpenNotificationEntry = { entry ->
+            when {
+                entry.notificationType == 12 && entry.badgeId != null -> {
+                    viewModel.resolveBadgeNotificationTarget(
+                        entry = entry,
+                        onOpenTopic = openProfileTopic,
+                        onFallbackWebUrl = onOpenWebUrl,
+                    )
+                }
+                entry.notificationType == 800 -> {
+                    (entry.actorUsername ?: entry.actor)?.takeIf { it.isNotBlank() }?.let { user ->
+                        stack.push(Route.UserProfile(user, entry.avatarUrl, null))
+                    }
+                }
+            }
+        },
+        resolvingNotificationId = resolvingNotificationId,
         trailing = {},
     )
 }

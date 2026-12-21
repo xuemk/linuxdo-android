@@ -1732,11 +1732,36 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         plainPrefs.edit().putBoolean(KEY_DOH_AUTO_OPTIMIZE, enabled).apply()
     }
 
-    /** 是否在开启系统代理/VPN 时强制保持 DoH + ECH 直连（防止直连分流规则导致阻断，默认关闭由系统让渡） */
-    override fun isDohForceOverProxyEnabled(): Boolean = plainPrefs.getBoolean(KEY_DOH_FORCE_OVER_PROXY, false)
+    @Volatile
+    private var dohForceOverProxyDefaultMigrated = false
+
+    /**
+     * 是否在开启 VPN 时强制保持 DoH + ECH 物理网卡直连（默认开启，避免代理切换出口 IP 触发 CF 认证）。
+     * 新装默认开启；历史安装首次升级到本版本时一次性迁移为开启，之后始终尊重用户手动开关。
+     */
+    override fun isDohForceOverProxyEnabled(): Boolean {
+        if (!dohForceOverProxyDefaultMigrated) {
+            synchronized(this) {
+                if (!dohForceOverProxyDefaultMigrated) {
+                    if (!plainPrefs.getBoolean(KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1, false)) {
+                        plainPrefs.edit()
+                            .putBoolean(KEY_DOH_FORCE_OVER_PROXY, true)
+                            .putBoolean(KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1, true)
+                            .apply()
+                    }
+                    dohForceOverProxyDefaultMigrated = true
+                }
+            }
+        }
+        return plainPrefs.getBoolean(KEY_DOH_FORCE_OVER_PROXY, true)
+    }
 
     fun setDohForceOverProxyEnabled(enabled: Boolean) {
-        plainPrefs.edit().putBoolean(KEY_DOH_FORCE_OVER_PROXY, enabled).apply()
+        dohForceOverProxyDefaultMigrated = true
+        plainPrefs.edit()
+            .putBoolean(KEY_DOH_FORCE_OVER_PROXY, enabled)
+            .putBoolean(KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1, true)
+            .apply()
     }
 
     /** 首页信息流显示模式：允许 大图(no_excerpt) / 小图(small_image) / 无图(text_only)，全部只显示标题不抓正文。 */
@@ -2069,6 +2094,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         const val KEY_DOH_SERVERS_JSON = "doh_servers_json"
         const val KEY_DOH_CUSTOM_SERVERS_JSON = "doh_custom_servers_json"
         const val KEY_DOH_FORCE_OVER_PROXY = "doh_force_over_proxy"
+        const val KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1 = "doh_force_over_proxy_default_on_v1"
         const val KEY_DOH_BACKUP_PRESET_MIGRATED_V1 = "doh_backup_preset_migrated_v1"
         const val KEY_FEED_GRAPHIC_MODE = "feed_graphic_mode"
         const val KEY_FEED_DISPLAY_MODE = "feed_display_mode"
