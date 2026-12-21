@@ -15,6 +15,18 @@ jobs:
           mkdir -p src && unzip -q source.zip -d src
           if [ ! -f src/gradlew ]; then d=$(find src -maxdepth 2 -name gradlew | head -1); mv "$(dirname "$d")"/* src/ 2>/dev/null || true; fi
           ls src
+      - name: Patch EN source compile error
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src/app/src/main/java/org/linuxdo/android/ui/MainViewModel.kt")
+          s = p.read_text(encoding="utf-8")
+          fixed = 'appendLine("Cookie names: ${ui.cookieNames.joinToString(", ").ifEmpty { "None" }}")'
+          s, n = re.subn(r"(?m)^(\s*)appendLine\(.*cookieNames\.joinToString.*$", lambda m: m.group(1) + fixed, s)
+          print("patched cookieNames line:", n)
+          assert n == 1
+          p.write_text(s, encoding="utf-8")
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
