@@ -247,6 +247,14 @@ private class RustTlsSocket(
             if (error.message?.contains("vpn_bypass_denied") == true) {
                 raw.onBypassDenied()
             }
+            val msg = error.message.orEmpty()
+            if (msg.contains("ech_")) {
+                NetDiagnostics.logThrottled(
+                    key = "diag:ech_fail:$host:$msg",
+                    windowMs = 30_000L,
+                    message = "ECH 握手失败($host): $msg",
+                )
+            }
             throw normalizeNativeConnectFailure(error)
         }
         val session = RustSession(metadata, host, remotePort)
@@ -255,7 +263,28 @@ private class RustTlsSocket(
         }
         activeSession = session
         negotiatedProtocol = metadata.getString("alpn")
-        onHandshake(host, metadata.getString("ech") == "Accepted")
+        val echAccepted = metadata.optString("ech") == "Accepted"
+        val echSource = metadata.optString("ech_source", "")
+        if (echAccepted) {
+            when (echSource) {
+                "retry_configs" -> NetDiagnostics.logThrottled(
+                    key = "diag:ech_source:$host:$echSource",
+                    windowMs = 60_000L,
+                    message = "ECH 握手自愈: 服务端下发新公钥(retry_configs)换钥重连成功 ($host)",
+                )
+                "doh", "doh_retry_configs" -> NetDiagnostics.logThrottled(
+                    key = "diag:ech_source:$host:$echSource",
+                    windowMs = 60_000L,
+                    message = "ECH 握手降级恢复: 内置公钥失效，已从当前 DoH 节点动态拉取新 ECH 公钥完成握手 ($host, mode=$echSource)",
+                )
+                "public_doh", "public_doh_retry_configs" -> NetDiagnostics.logThrottled(
+                    key = "diag:ech_source:$host:$echSource",
+                    windowMs = 60_000L,
+                    message = "ECH 终极兜底生效: 社区 DoH 取钥不可用，已通过纯 IP 公共 DoH(阿里/DNSPod cloudflare-ech.com)恢复握手 ($host, mode=$echSource)",
+                )
+            }
+        }
+        onHandshake(host, echAccepted)
         listeners.toList().forEach { it.handshakeCompleted(HandshakeCompletedEvent(this, session)) }
     }
     override fun getSession(): SSLSession { if (activeSession == null) startHandshake(); return activeSession!! }

@@ -12,14 +12,23 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.OsConstants
 import android.util.Log
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.linuxdo.android.Config
+
+data class ForegroundReconcileResult(
+    val defaultNetworkChanged: Boolean = false,
+    val routeStateChanged: Boolean = false,
+)
 
 data class NetworkSecurityState(
     val isVpn: Boolean = false,
@@ -28,9 +37,13 @@ data class NetworkSecurityState(
     val vpnBypassBlocked: Boolean = false,
     /** 当前 VPN 路由表是否接管了公网流量（Tailscale/ZeroTier 组网及纯 DNS 拦截型跳广/去广告 VPN 未接管公网路由时为 false） */
     val vpnRoutesPublicInternet: Boolean = true,
+    /** 物理网卡/隧道系统 DNS 检测到旁路由/透明代理 Fake-IP 时为 true，自动让行透明代理。 */
+    val isUpstreamFakeIp: Boolean = false,
+    /** 开启「代理环境保持 DoH」后若直连过盾连续受阻，在当前网络会话内临时回退至活跃系统代理/VPN 通道。 */
+    val isTemporaryProxyYield: Boolean = false,
 ) {
-    /** 当开启 VPN 或系统代理时，DoH 安全直连应当自动暂停，直透系统代理 */
-    val shouldPauseDoh: Boolean get() = isVpn || isProxy
+    /** 当开启 VPN、系统代理或检测到旁路由 Fake-IP 时，DoH 安全直连应当自动暂停，直透系统/透明代理 */
+    val shouldPauseDoh: Boolean get() = isVpn || isProxy || isUpstreamFakeIp
 
     /** 纯系统 HTTP 代理（未开 VPN，仅在网络设置中配置了手动代理） */
     val isSystemHttpProxyOnly: Boolean get() = !isVpn && isProxy
@@ -45,23 +58,27 @@ data class NetworkSecurityState(
      * 兼容 AdGuard / NetGuard / Blokada / 本地跳广 VPN、WireGuard 与 Tailscale 出口节点等场景。
      */
     fun isBlockedVpnKeepingDoh(forceOverProxy: Boolean): Boolean =
-        isVpn && vpnRoutesPublicInternet && vpnBypassBlocked && forceOverProxy && !isProxy
+        !isUpstreamFakeIp && !isTemporaryProxyYield && isVpn && vpnRoutesPublicInternet && vpnBypassBlocked && forceOverProxy && !isProxy
 
     /**
      * 开启真正接管公网流量的 VPN 且勾选「代理环境保持 DoH」时，若存在底层可用物理网卡且未被严格 VPN 拒绝绕过，
      * 则启用物理网卡直连绕过 VPN（即使 Clash 同时设置了附带 HTTP 代理 isProxy=true 也一并绕过）。
      */
     fun shouldBypassVpnWithPhysicalNetwork(forceOverProxy: Boolean): Boolean =
-        isVpn && vpnRoutesPublicInternet && forceOverProxy && physicalNetworkHandle != 0L && !vpnBypassBlocked
+        !isUpstreamFakeIp && !isTemporaryProxyYield && isVpn && vpnRoutesPublicInternet && forceOverProxy && physicalNetworkHandle != 0L && !vpnBypassBlocked
 
     /**
      * 是否让渡系统网络：
+     * - 若检测到旁路由/宿主/隧道 Fake-IP 透明代理，返回 true 让行，避免与透明代理分流冲突；
+     * - 若当前网络会话因直连过盾受阻而临时回退至活跃代理/VPN，返回 true；
      * - 若为纯内网组网或纯 DNS 拦截型跳广 VPN（未接管公网路由），返回 false，继续保持内置 DoH + ECH 直连分流；
      * - 若满足物理网卡绕过 VPN 条件，返回 false（保持内置 DoH + ECH 并直绑物理网卡）；
      * - 若为不可绕过的全流量 VPN 且用户开启「代理环境保持 DoH」（无系统 HTTP 代理），返回 false，在隧道内保持 DoH + ECH；
      * - 否则，只要开启了系统代理或 VPN，即返回 true 让渡系统网络。
      */
     fun shouldYieldToSystem(forceOverProxy: Boolean): Boolean {
+        if (isUpstreamFakeIp) return true
+        if (isTemporaryProxyYield && (isVpn || isProxy)) return true
         if (isSplitTunnelIntranetVpn) return false
         if (shouldBypassVpnWithPhysicalNetwork(forceOverProxy)) return false
         if (isBlockedVpnKeepingDoh(forceOverProxy)) return false
@@ -69,6 +86,8 @@ data class NetworkSecurityState(
     }
 
     val summary: String get() = when {
+        isUpstreamFakeIp -> "检测到旁路由/透明代理 Fake-IP，直连已让行"
+        isTemporaryProxyYield && (isVpn || isProxy) -> "直连过盾受阻，当前网络已临时切换代理/VPN 通道"
         isSplitTunnelIntranetVpn -> "分流/DNS 类 VPN 已开启，公网流量直连分流"
         isVpn && vpnRoutesPublicInternet && physicalNetworkHandle != 0L && !vpnBypassBlocked -> "VPN 已开启，支持物理网络直连绕过"
         isVpn && vpnRoutesPublicInternet && vpnBypassBlocked && !isProxy -> "不可绕过 VPN 已开启，支持隧道内保持 DoH"
@@ -91,6 +110,38 @@ class NetworkStateMonitor(
 ) {
     companion object {
         private const val TAG = "NetworkStateMonitor"
+        private const val DEFAULT_NETWORK_SWITCH_DEBOUNCE_MS = 2_000L
+        private const val STATE_REFRESH_DEBOUNCE_MS = 350L
+        private const val FAKE_IP_PROBE_MIN_INTERVAL_MS = 30_000L
+
+        internal fun isFakeOrTunIp(address: InetAddress): Boolean {
+            val octets = address.address
+            if (octets.size == 4) {
+                val o0 = octets[0].toInt() and 0xFF
+                val o1 = octets[1].toInt() and 0xFF
+                return (o0 == 198 && (o1 == 18 || o1 == 19)) ||
+                    (o0 == 172 && o1 == 19) ||
+                    o0 == 28
+            }
+            if (octets.size == 16) {
+                val o0 = octets[0].toInt() and 0xFF
+                val o1 = octets[1].toInt() and 0xFF
+                return o0 == 0xFC && (o1 and 0xC0) == 0x00
+            }
+            return false
+        }
+
+        private fun isPublicIpv4OrV6(address: InetAddress): Boolean {
+            if (isFakeOrTunIp(address)) return false
+            val octets = address.address
+            if (octets.size == 16 && (octets[0].toInt() and 0xFE) == 0xFC) return false
+            return !address.isAnyLocalAddress &&
+                !address.isLoopbackAddress &&
+                !address.isLinkLocalAddress &&
+                !address.isSiteLocalAddress &&
+                !address.isMulticastAddress
+        }
+
         private val PUBLIC_ROUTE_PROBE_IPS: List<InetAddress> by lazy {
             listOf(
                 byteArrayOf(104.toByte(), 21.toByte(), 72.toByte(), 1.toByte()),
@@ -122,24 +173,67 @@ class NetworkStateMonitor(
     @Volatile private var lastActiveVpnHandle = 0L
     @Volatile private var rejectedVpnNetworkHandle = 0L
     @Volatile private var cachedBindProbe: Pair<Pair<Long, Long>, Boolean>? = null
+    private val fakeIpLock = Any()
+    @Volatile private var upstreamFakeIpDetected = false
+    private var consecutiveFakeIpPublic = 0
+    private var lastFakeIpProbePhysHandle = 0L
+    private var lastFakeIpProbeDnsSig = ""
+    private var lastFakeIpProbeAtMs = 0L
+    private val fakeIpProbeInFlight = AtomicBoolean(false)
+    private val fakeIpExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "FakeIpProbe").apply { isDaemon = true }
+    }
+    var forceOverProxyProvider: () -> Boolean = { true }
+    @Volatile private var settledDefaultNetworkHandle = 0L
+    @Volatile private var settledBypassPhysicalHandle = 0L
+    @Volatile private var temporaryProxyYieldScopeKey: String = ""
+    @Volatile private var lastDefaultNetwork: Network? = null
+    @Volatile private var networkDebouncePendingUntilElapsed = 0L
+    @Volatile private var lastConfirmedSwitchAtElapsed = 0L
+    var onDefaultNetworkChanged: (() -> Unit)? = null
     private var lastDetectedState = NetworkSecurityState()
     private val _state = MutableStateFlow(detect())
     val state = _state.asStateFlow()
 
     private val refreshTask = Runnable {
         val newState = detect()
-        if (newState != _state.value) {
-            Log.i(TAG, "网络安全状态变更: 旧 ${_state.value} → 新 $newState")
+        val oldState = _state.value
+        if (newState != oldState) {
+            Log.i(TAG, "网络安全状态变更: 旧 $oldState → 新 $newState")
+            NetDiagnostics.log(
+                "网络状态变更: vpn=${oldState.isVpn}->${newState.isVpn}" +
+                    " proxy=${oldState.isProxy}->${newState.isProxy}" +
+                    " fakeIp=${oldState.isUpstreamFakeIp}->${newState.isUpstreamFakeIp}" +
+                    " tempYield=${oldState.isTemporaryProxyYield}->${newState.isTemporaryProxyYield}" +
+                    " phys=${oldState.physicalNetworkHandle}->${newState.physicalNetworkHandle}" +
+                    " bypassBlocked=${oldState.vpnBypassBlocked}->${newState.vpnBypassBlocked}" +
+                    " routesPub=${oldState.vpnRoutesPublicInternet}->${newState.vpnRoutesPublicInternet}",
+            )
             _state.value = newState
             onStateChanged(newState)
         }
     }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { scheduleRefresh() }
-        override fun onLost(network: Network) { scheduleRefresh() }
+        override fun onAvailable(network: Network) {
+            scheduleRefresh()
+            val caps = runCatching { connectivity?.getNetworkCapabilities(network) }.getOrNull()
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                probeUpstreamFakeIpAsync(force = false)
+            }
+        }
+        override fun onLost(network: Network) {
+            networkDebouncePendingUntilElapsed = SystemClock.elapsedRealtime() + DEFAULT_NETWORK_SWITCH_DEBOUNCE_MS + 500L
+            scheduleRefresh()
+        }
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { scheduleRefresh() }
-        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) { scheduleRefresh() }
+        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
+            scheduleRefresh()
+            val caps = runCatching { connectivity?.getNetworkCapabilities(network) }.getOrNull()
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                probeUpstreamFakeIpAsync(force = false)
+            }
+        }
     }
 
     private val physicalCallback = object : ConnectivityManager.NetworkCallback() {
@@ -151,6 +245,14 @@ class NetworkStateMonitor(
             ) {
                 physicalNetworks[network] = caps
                 scheduleRefresh()
+                probeUpstreamFakeIpAsync(force = true)
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            if (physicalNetworks.containsKey(network)) {
+                scheduleRefresh()
+                probeUpstreamFakeIpAsync(force = false)
             }
         }
 
@@ -180,32 +282,88 @@ class NetworkStateMonitor(
         }
     }
 
-    @Volatile private var lastDefaultNetwork: Network? = null
-    var onDefaultNetworkChanged: (() -> Unit)? = null
-
     private val defaultNetworkChangedTask = Runnable {
+        networkDebouncePendingUntilElapsed = 0L
+        val cm = connectivity
+        val currentDefaultHandle = lastDefaultNetwork?.networkHandle
+            ?: runCatching { cm?.activeNetwork?.networkHandle }.getOrNull()
+            ?: 0L
+        val forceOverProxy = forceOverProxyProvider()
+        val currentState = detect()
+        val currentBypassPhysHandle = if (currentState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)) {
+            currentState.physicalNetworkHandle
+        } else {
+            0L
+        }
+
+        if (currentDefaultHandle != 0L &&
+            currentDefaultHandle == settledDefaultNetworkHandle &&
+            currentBypassPhysHandle == settledBypassPhysicalHandle
+        ) {
+            NetDiagnostics.log("网络链路: 默认网络 2s 内已回切原链路(handle=$currentDefaultHandle)，忽略瞬态抖动")
+            return@Runnable
+        }
+
+        if (currentBypassPhysHandle != 0L && currentBypassPhysHandle == settledBypassPhysicalHandle) {
+            settledDefaultNetworkHandle = currentDefaultHandle
+            syncProcessNetworkBinding(forceOverProxy)
+            NetDiagnostics.log("网络链路: 物理绕过网卡未变(phys=$currentBypassPhysHandle)，忽略虚拟网络波动")
+            return@Runnable
+        }
+
+        settledDefaultNetworkHandle = currentDefaultHandle
+        settledBypassPhysicalHandle = currentBypassPhysHandle
+        lastConfirmedSwitchAtElapsed = SystemClock.elapsedRealtime()
+        Log.i(TAG, "默认网络已稳定切换(2s防抖后): handle=$currentDefaultHandle, bypassPhys=$currentBypassPhysHandle")
+        NetDiagnostics.log("网络链路: 默认网络 2s 防抖确认切换(handle=$currentDefaultHandle, bypassPhys=$currentBypassPhysHandle)")
+        probeUpstreamFakeIpAsync(force = true)
         onDefaultNetworkChanged?.invoke()
     }
 
     private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val previous = lastDefaultNetwork
+            val previousLive = lastDefaultNetwork
+            val previousSettled = settledDefaultNetworkHandle
             lastDefaultNetwork = network
             scheduleRefresh()
-            if (previous != null && previous != network) {
-                Log.i(TAG, "默认网络切换: $previous -> $network")
+            if (previousSettled == 0L) {
+                settledDefaultNetworkHandle = network.networkHandle
+                return
+            }
+            if (network.networkHandle != previousSettled || (previousLive != null && previousLive != network)) {
+                val fromHandle = previousLive?.networkHandle ?: previousSettled
+                Log.i(TAG, "默认网络变更待稳(2s去抖): $fromHandle -> ${network.networkHandle}")
+                NetDiagnostics.logThrottled(
+                    key = "diag:net_debounce_start:${network.networkHandle}",
+                    windowMs = 1_000L,
+                    message = "网络链路: 检测到默认网络变动($fromHandle -> ${network.networkHandle})，进入 2s 防抖观察",
+                )
                 handler.removeCallbacks(defaultNetworkChangedTask)
-                handler.post(defaultNetworkChangedTask)
+                networkDebouncePendingUntilElapsed = SystemClock.elapsedRealtime() + DEFAULT_NETWORK_SWITCH_DEBOUNCE_MS + 500L
+                handler.postDelayed(defaultNetworkChangedTask, DEFAULT_NETWORK_SWITCH_DEBOUNCE_MS)
             }
         }
 
         override fun onLost(network: Network) {
+            if (lastDefaultNetwork == network) {
+                lastDefaultNetwork = null
+            }
+            networkDebouncePendingUntilElapsed = SystemClock.elapsedRealtime() + DEFAULT_NETWORK_SWITCH_DEBOUNCE_MS + 500L
             scheduleRefresh()
         }
     }
 
     init {
         runCatching {
+            val initialActive = connectivity?.activeNetwork
+            lastDefaultNetwork = initialActive
+            settledDefaultNetworkHandle = initialActive?.networkHandle ?: 0L
+            val initialState = _state.value
+            settledBypassPhysicalHandle = if (initialState.shouldBypassVpnWithPhysicalNetwork(forceOverProxyProvider())) {
+                initialState.physicalNetworkHandle
+            } else {
+                0L
+            }
             val request = NetworkRequest.Builder()
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
@@ -219,11 +377,190 @@ class NetworkStateMonitor(
         }.onFailure {
             Log.w(TAG, "注册网络回调失败: ${it.message}")
         }
+        probeUpstreamFakeIpAsync(force = true)
     }
 
-    private fun scheduleRefresh() {
+    /**
+     * 当前是否处于默认/物理网络切换防抖观察期或切换完成后的短缓冲窗口内。
+     * 用于避免旧连接在切网瞬间断开被误记为当前 DoH 节点的故障惩罚。
+     */
+    fun isNetworkTransitionWindowActive(postSwitchGraceMs: Long = 2_500L): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now < networkDebouncePendingUntilElapsed) return true
+        val switchedAt = lastConfirmedSwitchAtElapsed
+        return switchedAt > 0L && now - switchedAt in 0L until postSwitchGraceMs
+    }
+
+    /** 延长或开启切网/回前台短过渡保护窗口，避免旧连接断开瞬间误判 DoH 故障。 */
+    fun markTransitionGrace(graceMs: Long = 2_500L) {
+        val until = SystemClock.elapsedRealtime() + graceMs
+        if (until > networkDebouncePendingUntilElapsed) {
+            networkDebouncePendingUntilElapsed = until
+        }
+    }
+
+    fun probeUpstreamFakeIpOnForeground(force: Boolean = false) {
+        probeUpstreamFakeIpAsync(force = force)
+    }
+
+    /**
+     * 非冷启动回前台时主动核对默认网络句柄与安全路由状态：
+     * 补齐退后台/Doze 期间可能丢失或仍在 2s 防抖队列中的默认网络切换及 VPN/代理状态变更。
+     */
+    fun reconcileOnForegroundResume(): ForegroundReconcileResult {
+        val cm = connectivity
+        val bound = runCatching { cm?.boundNetworkForProcess }.getOrNull()
+        val rawActive = runCatching { cm?.activeNetwork }.getOrNull()
+        val activeNet = if (bound != null && rawActive == bound) {
+            lastDefaultNetwork?.takeUnless { it == bound } ?: rawActive
+        } else {
+            rawActive
+        }
+
+        var routeStateChanged = false
+        val currentState = detect()
+        val prevState = _state.value
+        if (currentState != prevState) {
+            Log.i(TAG, "回前台网络状态变更: 旧 $prevState → 新 $currentState")
+            NetDiagnostics.log(
+                "网络状态变更(回前台核对): vpn=${prevState.isVpn}->${currentState.isVpn}" +
+                    " proxy=${prevState.isProxy}->${currentState.isProxy}" +
+                    " fakeIp=${prevState.isUpstreamFakeIp}->${currentState.isUpstreamFakeIp}" +
+                    " tempYield=${prevState.isTemporaryProxyYield}->${currentState.isTemporaryProxyYield}" +
+                    " phys=${prevState.physicalNetworkHandle}->${currentState.physicalNetworkHandle}" +
+                    " bypassBlocked=${prevState.vpnBypassBlocked}->${currentState.vpnBypassBlocked}" +
+                    " routesPub=${prevState.vpnRoutesPublicInternet}->${currentState.vpnRoutesPublicInternet}",
+            )
+            _state.value = currentState
+            routeStateChanged = true
+        }
+
+        val currentDefaultHandle = activeNet?.networkHandle ?: 0L
+        if (currentDefaultHandle == 0L) {
+            return ForegroundReconcileResult(defaultNetworkChanged = false, routeStateChanged = routeStateChanged)
+        }
+        lastDefaultNetwork = activeNet
+
+        val forceOverProxy = forceOverProxyProvider()
+        val currentBypassPhysHandle = if (currentState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)) {
+            currentState.physicalNetworkHandle
+        } else {
+            0L
+        }
+
+        val oldHandle = settledDefaultNetworkHandle
+        if (oldHandle == 0L) {
+            settledDefaultNetworkHandle = currentDefaultHandle
+            settledBypassPhysicalHandle = currentBypassPhysHandle
+            return ForegroundReconcileResult(defaultNetworkChanged = false, routeStateChanged = routeStateChanged)
+        }
+
+        if (currentDefaultHandle == oldHandle && currentBypassPhysHandle == settledBypassPhysicalHandle) {
+            return ForegroundReconcileResult(defaultNetworkChanged = false, routeStateChanged = routeStateChanged)
+        }
+
+        handler.removeCallbacks(defaultNetworkChangedTask)
+        networkDebouncePendingUntilElapsed = 0L
+
+        if (currentBypassPhysHandle != 0L && currentBypassPhysHandle == settledBypassPhysicalHandle) {
+            settledDefaultNetworkHandle = currentDefaultHandle
+            syncProcessNetworkBinding(forceOverProxy)
+            NetDiagnostics.log("网络链路: 回前台核对物理绕过网卡未变(phys=$currentBypassPhysHandle)，忽略虚拟网络波动")
+            return ForegroundReconcileResult(defaultNetworkChanged = false, routeStateChanged = routeStateChanged)
+        }
+
+        settledDefaultNetworkHandle = currentDefaultHandle
+        settledBypassPhysicalHandle = currentBypassPhysHandle
+        lastConfirmedSwitchAtElapsed = SystemClock.elapsedRealtime()
+        Log.i(TAG, "回前台核对发现默认网络已切换: $oldHandle -> $currentDefaultHandle, bypassPhys=$currentBypassPhysHandle")
+        NetDiagnostics.log(
+            "网络链路: 回前台核对发现后台期间默认网络已切换($oldHandle -> $currentDefaultHandle, bypassPhys=$currentBypassPhysHandle)",
+        )
+        probeUpstreamFakeIpAsync(force = true)
+        return ForegroundReconcileResult(defaultNetworkChanged = true, routeStateChanged = routeStateChanged)
+    }
+
+    private fun scheduleRefresh(immediate: Boolean = false) {
         handler.removeCallbacks(refreshTask)
-        handler.post(refreshTask)
+        if (immediate) {
+            handler.post(refreshTask)
+        } else {
+            handler.postDelayed(refreshTask, STATE_REFRESH_DEBOUNCE_MS)
+        }
+    }
+
+    private fun probeUpstreamFakeIpAsync(force: Boolean) {
+        val cm = connectivity ?: return
+        val physNet = resolveBestPhysicalNetwork(cm)
+        val activeNet = runCatching { cm.activeNetwork }.getOrNull()
+        val activeCaps = activeNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+        val probeTunnelVpn = activeNet != null &&
+            activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
+            vpnBypassBlocked
+        val targetNet = (if (probeTunnelVpn) activeNet else physNet) ?: return
+        val targetHandle = targetNet.networkHandle
+        val dnsSig = runCatching {
+            cm.getLinkProperties(targetNet)?.dnsServers
+                ?.mapNotNull { it.hostAddress }
+                ?.sorted()
+                ?.joinToString(",")
+                .orEmpty()
+        }.getOrDefault("")
+        val nowMs = System.currentTimeMillis()
+        synchronized(fakeIpLock) {
+            if (!force &&
+                targetHandle == lastFakeIpProbePhysHandle &&
+                dnsSig == lastFakeIpProbeDnsSig &&
+                nowMs - lastFakeIpProbeAtMs < FAKE_IP_PROBE_MIN_INTERVAL_MS
+            ) {
+                return
+            }
+        }
+        if (!fakeIpProbeInFlight.compareAndSet(false, true)) return
+        fakeIpExecutor.execute {
+            try {
+                val resolved = runCatching { targetNet.getAllByName(Config.HOST).toList() }.getOrDefault(emptyList())
+                val hasFakeIp = resolved.any(::isFakeOrTunIp)
+                val hasPublicIp = !hasFakeIp && resolved.any(::isPublicIpv4OrV6)
+                val finishMs = System.currentTimeMillis()
+                var changed = false
+                var detectedNow = false
+                synchronized(fakeIpLock) {
+                    val networkSwitched = lastFakeIpProbePhysHandle != 0L && lastFakeIpProbePhysHandle != targetHandle
+                    lastFakeIpProbePhysHandle = targetHandle
+                    lastFakeIpProbeDnsSig = dnsSig
+                    lastFakeIpProbeAtMs = finishMs
+                    val wasDetected = upstreamFakeIpDetected
+                    when {
+                        hasFakeIp -> {
+                            upstreamFakeIpDetected = true
+                            consecutiveFakeIpPublic = 0
+                        }
+                        hasPublicIp -> {
+                            if (networkSwitched || !upstreamFakeIpDetected || ++consecutiveFakeIpPublic >= 2) {
+                                upstreamFakeIpDetected = false
+                                consecutiveFakeIpPublic = 0
+                            }
+                        }
+                    }
+                    changed = wasDetected != upstreamFakeIpDetected
+                    detectedNow = upstreamFakeIpDetected
+                }
+                if (changed) {
+                    val netLabel = if (probeTunnelVpn) "隧道" else "物理网"
+                    if (detectedNow) {
+                        NetDiagnostics.log(
+                            "网络链路: ${netLabel} DNS 返回 Fake-IP (${resolved.joinToString { it.hostAddress.orEmpty() }})，自动让行旁路由/透明代理",
+                        )
+                    } else {
+                        NetDiagnostics.log("网络链路: ${netLabel} DNS 已恢复公网解析，解除旁路由 Fake-IP 让行")
+                    }
+                    scheduleRefresh(immediate = true)
+                }
+            } finally {
+                fakeIpProbeInFlight.set(false)
+            }
+        }
     }
 
     private fun transportPriority(caps: NetworkCapabilities): Int = when {
@@ -318,7 +655,13 @@ class NetworkStateMonitor(
         }
         cachedBindProbe = key to allowed
         if (!allowed) {
-            Log.w(TAG, "预检物理网卡 bindSocket 被当前 VPN 拒绝（EPERM），自动切换让渡/隧道内策略")
+            val msg = "网络链路: 预检物理网卡 bindSocket 被当前 VPN 拒绝(EPERM)，自动切换让渡/隧道内策略"
+            Log.w(TAG, msg)
+            NetDiagnostics.logThrottled(
+                key = "diag:vpn_eperm_probe:${key.first}:${key.second}",
+                windowMs = 60_000L,
+                message = msg,
+            )
         }
         return allowed
     }
@@ -423,6 +766,50 @@ class NetworkStateMonitor(
         return resolveBestPhysicalNetwork()
     }
 
+    private fun yieldScopeKey(vpnHandle: Long, physHandle: Long, isProxy: Boolean): String =
+        if (vpnHandle == 0L && !isProxy) "" else "$vpnHandle:$physHandle:$isProxy"
+
+    /** 当前是否处于被「代理环境保持 DoH」接管、但存在可作为退路的活跃 VPN 或系统代理。 */
+    fun canFallbackToActiveProxyOrVpn(forceOverProxy: Boolean): Boolean {
+        if (!forceOverProxy) return false
+        val current = detect()
+        if (current.shouldYieldToSystem(forceOverProxy)) return false
+        return (current.isVpn && current.vpnRoutesPublicInternet) || current.isProxy
+    }
+
+    /** 直连过盾连续受阻时，仅在当前网络会话内临时退回系统代理/VPN 通道（换网或重开开关自动恢复 DoH 直连）。 */
+    fun activateTemporaryProxyOrVpnYield(reason: String, notifyStateCallback: Boolean = true): Boolean {
+        val current = detect()
+        if (!((current.isVpn && current.vpnRoutesPublicInternet) || current.isProxy)) return false
+        val scopeKey = yieldScopeKey(lastActiveVpnHandle, current.physicalNetworkHandle, current.isProxy)
+        if (scopeKey.isEmpty()) return false
+        temporaryProxyYieldScopeKey = scopeKey
+        synchronized(processBindLock) {
+            if (boundPhysicalNetworkHandle != 0L || runCatching { connectivity?.boundNetworkForProcess != null }.getOrDefault(false)) {
+                runCatching { connectivity?.bindProcessToNetwork(null) }
+                boundPhysicalNetworkHandle = 0L
+                syncJavaProxyProperties(runCatching { connectivity?.defaultProxy }.getOrNull())
+            }
+        }
+        NetDiagnostics.log("网络链路: $reason，当前网络已临时切换至系统代理/VPN 通道（换网或重开开关后自动恢复 DoH 直连）")
+        val updated = detect()
+        _state.value = updated
+        if (notifyStateCallback) {
+            scheduleRefresh(immediate = true)
+        }
+        return true
+    }
+
+    fun clearTemporaryProxyOrVpnYield(notifyStateCallback: Boolean = true) {
+        if (temporaryProxyYieldScopeKey.isEmpty()) return
+        temporaryProxyYieldScopeKey = ""
+        val updated = detect()
+        _state.value = updated
+        if (notifyStateCallback) {
+            scheduleRefresh(immediate = true)
+        }
+    }
+
     /** 当底层 bindSocket / android_setsocknetwork 遇严格 VPN 拒绝绕过（EPERM）时自动回退让渡或隧道内策略。 */
     fun noteVpnBypassRejected() {
         val current = detect()
@@ -440,8 +827,14 @@ class NetworkStateMonitor(
                 syncJavaProxyProperties(runCatching { connectivity?.defaultProxy }.getOrNull())
             }
         }
-        Log.w(TAG, "当前 VPN 不允许应用绕过（EPERM），自动回退让渡/隧道内策略")
-        scheduleRefresh()
+        val msg = "网络链路: 当前 VPN 不允许应用绕过(EPERM)，已解绑物理网卡并回退让渡/隧道内策略"
+        Log.w(TAG, msg)
+        NetDiagnostics.logThrottled(
+            key = "diag:vpn_eperm_runtime:$lastActiveVpnHandle",
+            windowMs = 60_000L,
+            message = msg,
+        )
+        scheduleRefresh(immediate = true)
     }
 
     @Synchronized
@@ -519,12 +912,29 @@ class NetworkStateMonitor(
             }
         }
 
+        val resolvedIsProxy = isProxy ?: lastDetectedState.isProxy
+        val effectiveVpnHandle = if (resolvedIsVpn) {
+            activeVpnHandle.takeIf { it != 0L } ?: lastActiveVpnHandle
+        } else 0L
+        val currentScopeKey = yieldScopeKey(effectiveVpnHandle, physicalHandle, resolvedIsProxy)
+        val savedYieldKey = temporaryProxyYieldScopeKey
+        val tempYieldActive = if (savedYieldKey.isNotEmpty()) {
+            if (currentScopeKey == savedYieldKey) {
+                true
+            } else {
+                temporaryProxyYieldScopeKey = ""
+                false
+            }
+        } else false
+
         return NetworkSecurityState(
             isVpn = resolvedIsVpn,
-            isProxy = isProxy ?: lastDetectedState.isProxy,
+            isProxy = resolvedIsProxy,
             physicalNetworkHandle = physicalHandle,
             vpnBypassBlocked = vpnBypassBlocked,
             vpnRoutesPublicInternet = routesPublic,
+            isUpstreamFakeIp = upstreamFakeIpDetected,
+            isTemporaryProxyYield = tempYieldActive,
         ).also { lastDetectedState = it }
     }
 }

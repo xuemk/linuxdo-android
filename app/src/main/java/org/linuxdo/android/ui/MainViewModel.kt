@@ -2012,10 +2012,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDohForceOverProxy(enabled: Boolean) {
         store.setDohForceOverProxyEnabled(enabled)
         _dohForceOverProxy.value = enabled
-        container.syncProcessNetworkBinding()
+        container.networkMonitor.clearTemporaryProxyOrVpnYield(notifyStateCallback = false)
+        container.syncRouteSignature()
         container.dohCoordinator.refresh()
         container.updateWebViewProxyState()
-        org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(getApplication())
         container.dohCoordinator.triggerSmartRouteEvaluation()
     }
 
@@ -10323,7 +10323,6 @@ fun openTopicSearch(topicId: Long, title: String) {
                         restoreAccountScopedLocalState(currentId)
                     }
                     _state.update { it.copy(username = cachedUser, screen = Screen.List) }
-                    browser.prewarmCfClearanceIfNeeded("会话缓存启动")
                     resumeAfterVerification?.also { resumeAfterVerification = null }?.invoke()
                     loadLatest(page = 0, pullRefresh = false)
                     viewModelScope.launch {
@@ -10375,7 +10374,6 @@ fun openTopicSearch(topicId: Long, title: String) {
                         putLong("cached_username_user_id", currentUser.id)
                     }
                     _state.update { it.copy(username = username, screen = Screen.List) }
-                    browser.prewarmCfClearanceIfNeeded("登录完成启动")
                     resumeAfterVerification?.also { resumeAfterVerification = null }?.invoke()
                     loadLatest(page = 0, pullRefresh = false)
                     viewModelScope.launch {
@@ -11045,6 +11043,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             val resume = resumeAfterVerification
             resumeAfterVerification = null
             _state.update { it.copy(screen = verificationReturnScreen) }
+            browser.onInteractiveVerificationExited()
             verificationDismissed = false
             startGlobalMessageBusIfEligible()
             if (verificationReturnScreen == Screen.List) {
@@ -11915,8 +11914,6 @@ fun openTopicSearch(topicId: Long, title: String) {
         // Verify 时打开根 URL 触发 Cloudflare 人机验证。
         if (screen == Screen.Verify) {
             browser.beginInteractiveVerification()
-        } else if (screen == Screen.Login) {
-            browser.prewarmCfClearanceIfNeeded("进入登录页")
         }
     }
 

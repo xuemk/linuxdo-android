@@ -2804,7 +2804,7 @@ fun InAppBrowserSheet(
                             factory = { geckoView },
                             modifier = Modifier.fillMaxSize().clipToBounds(),
                             update = { view ->
-                                view.alpha = if (showPage) 1f else 0f
+                                view.alpha = if (showPage) 1f else org.linuxdo.android.net.BrowserSession.HIDDEN_ACTIVE_VIEW_ALPHA
                             },
                         )
                     }
@@ -4149,7 +4149,7 @@ private fun NativeMailReader(body: NativeMailBody, modifier: Modifier) {
             val colors = IosTheme.colors
             val fontScale = LocalDensity.current.fontScale
             val view = remember(body.summary.uid, colors.isDark) {
-                android.webkit.WebView(context).apply {
+                org.linuxdo.android.net.WebViewSafety.createSafeWebView(context, "MailHtml")?.apply {
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                     settings.javaScriptEnabled = false
                     settings.blockNetworkLoads = true
@@ -4180,8 +4180,14 @@ private fun NativeMailReader(body: NativeMailBody, modifier: Modifier) {
                         "</head><body>${body.html}</body></html>", "text/html", "UTF-8", null)
                 }
             }
-            DisposableEffect(view) { onDispose { destroyWebViewSafely(view) } }
-            AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
+            if (view == null) {
+                SelectionContainer(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    Text(body.text, color = IosTheme.colors.label, fontSize = 16.sp, modifier = Modifier.padding(16.dp))
+                }
+            } else {
+                DisposableEffect(view) { onDispose { destroyWebViewSafely(view) } }
+                AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
+            }
         }
     }
 }

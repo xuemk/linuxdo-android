@@ -23,6 +23,25 @@
       observer.observe(document, { childList: true, subtree: true });
     }
   }
+  // 挑战页禁止长按/点击误触发文本选词气泡（「复制 / 全选」），避免遮挡 Turnstile 点击区域。
+  if (isMainForumOrigin && location.pathname === "/challenge") {
+    const applyChallengeTouchStyle = () => {
+      if (!document.documentElement) return false;
+      if (!document.getElementById("linuxdo-challenge-ux")) {
+        const style = document.createElement("style");
+        style.id = "linuxdo-challenge-ux";
+        style.textContent = "html,body{user-select:none!important;-webkit-user-select:none!important;-moz-user-select:none!important;-webkit-touch-callout:none!important}";
+        document.documentElement.append(style);
+      }
+      return true;
+    };
+    if (!applyChallengeTouchStyle()) {
+      const observer = new MutationObserver(() => {
+        if (applyChallengeTouchStyle()) observer.disconnect();
+      });
+      observer.observe(document, { childList: true, subtree: true });
+    }
+  }
   const port = browser.runtime.connectNative("linuxdoAuth");
   const page = window.wrappedJSObject;
   const callbackNames = [
@@ -52,6 +71,7 @@
     for (const [name, words] of Object.entries(groups || {})) {
       result[name] = (words || []).some(word => html.indexOf(String(word).toLowerCase()) !== -1);
     }
+    result.__preclearanceMounted = Boolean(document.getElementById("__linuxdo_preclearance"));
     return result;
   }
 
@@ -572,12 +592,13 @@
     return publish();
   }
 
-  let preclearanceInjected = false;
+  let preclearanceLoading = false;
   let preclearanceWidgetId = null;
 
   function stopPreclearanceAssist() {
     const widgetId = preclearanceWidgetId;
     preclearanceWidgetId = null;
+    preclearanceLoading = false;
     try {
       if (widgetId !== null && page && page.turnstile && typeof page.turnstile.remove === "function") {
         page.turnstile.remove(widgetId);
@@ -589,15 +610,10 @@
     } catch (_) {}
   }
 
-  function injectPreclearanceAssist(rawSitekey) {
-    if (!isMainForumOrigin || window.top !== window) return "not_main";
+  function mountPreclearanceWidget(rawSitekey, cssText) {
     const sitekey = String(rawSitekey || "").trim();
     if (!/^0x4[0-9A-Za-z_-]{12,72}$/.test(sitekey)) return "invalid_sitekey";
-    const isChallenge = Boolean(page && page._cf_chl_opt) ||
-      !!document.querySelector("#challenge-form, #challenge-running, #challenge-stage");
-    if (!isChallenge) return "not_challenge";
-    if (preclearanceInjected || document.getElementById("__linuxdo_preclearance")) return "already";
-    preclearanceInjected = true;
+    if (document.getElementById("__linuxdo_preclearance") || preclearanceLoading) return "already";
 
     const report = (event, extra) => {
       try {
@@ -612,10 +628,11 @@
     const box = document.createElement("div");
     box.id = "__linuxdo_preclearance";
     box.setAttribute("aria-hidden", "true");
-    box.style.cssText = "position:fixed;left:0;bottom:0;width:300px;height:65px;overflow:hidden;";
+    box.style.cssText = cssText;
     (document.body || document.documentElement).appendChild(box);
 
     const render = () => {
+      preclearanceLoading = false;
       const currentBox = document.getElementById("__linuxdo_preclearance");
       if (!currentBox) return;
       if (document.body && currentBox.parentElement !== document.body) {
@@ -630,6 +647,8 @@
         const options = cloneInto({
           sitekey,
           appearance: "interaction-only",
+          "refresh-expired": "auto",
+          "refresh-timeout": "auto",
           callback: token => { report("token", { length: token ? String(token).length : 0 }); },
           "before-interactive-callback": () => { report("interactive"); stopPreclearanceAssist(); },
           "error-callback": error => {
@@ -655,6 +674,7 @@
       return "rendered";
     }
 
+    preclearanceLoading = true;
     const script = document.createElement("script");
     script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
     script.async = true;
@@ -662,16 +682,67 @@
       try {
         render();
       } catch (e) {
+        preclearanceLoading = false;
         report("error", { error: String(e && e.message ? e.message : e) });
         stopPreclearanceAssist();
       }
     };
     script.onerror = () => {
+      preclearanceLoading = false;
       report("error", { error: "api load failed" });
       stopPreclearanceAssist();
     };
     (document.head || document.documentElement).appendChild(script);
     return "loading";
+  }
+
+  function injectPreclearanceAssist(rawSitekey) {
+    if (!isMainForumOrigin || window.top !== window) return "not_main";
+    const isChallenge = Boolean(page && page._cf_chl_opt) ||
+      !!document.querySelector("#challenge-form, #challenge-running, #challenge-stage");
+    if (!isChallenge) return "not_challenge";
+    return mountPreclearanceWidget(
+      rawSitekey,
+      "position:fixed;left:0;bottom:0;width:300px;height:65px;overflow:hidden;pointer-events:none;opacity:0.01;"
+    );
+  }
+
+  function injectStandalonePreclearance(rawSitekey) {
+    if (!isMainForumOrigin || window.top !== window) return "not_main";
+    const sitekey = String(rawSitekey || "").trim();
+    if (!/^0x4[0-9A-Za-z_-]{12,72}$/.test(sitekey)) return "invalid_sitekey";
+    const isChallenge = Boolean(page && page._cf_chl_opt) ||
+      !!document.querySelector("#challenge-form, #challenge-running, #challenge-stage");
+    if (isChallenge) return injectPreclearanceAssist(sitekey);
+    if (location.pathname !== "/robots.txt") return "not_bootstrap";
+    if (document.getElementById("__linuxdo_preclearance") || preclearanceLoading) return "already";
+
+    try {
+      if (page && page.document && typeof page.document.open === "function") {
+        page.document.open();
+        page.document.write(
+          '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+          '<style>html,body{margin:0;padding:0;width:320px;min-height:100px;background:transparent;overflow:hidden}</style>' +
+          "</head><body></body></html>"
+        );
+        page.document.close();
+        installPageBridge();
+      }
+    } catch (_) {
+      const pre = document.querySelector("body > pre");
+      if (pre) pre.style.display = "none";
+      if (document.head && !document.querySelector('meta[name="viewport"]')) {
+        const meta = document.createElement("meta");
+        meta.name = "viewport";
+        meta.content = "width=device-width, initial-scale=1";
+        document.head.appendChild(meta);
+      }
+    }
+
+    return mountPreclearanceWidget(
+      sitekey,
+      "width:300px;min-height:65px;overflow:hidden;pointer-events:none;"
+    );
   }
 
   installPageBridge();
@@ -721,6 +792,8 @@
         value = (await response.text()).slice(0, 2048);
       } else if (request.command === "injectPreclearanceAssist") {
         value = injectPreclearanceAssist(request.sitekey);
+      } else if (request.command === "injectStandalonePreclearance") {
+        value = injectStandalonePreclearance(request.sitekey);
       } else if (request.command === "stopPreclearanceAssist") {
         stopPreclearanceAssist();
         value = true;

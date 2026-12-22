@@ -357,6 +357,23 @@ function connectCookieControl() {
           const cookies = await cookiesInStore("firefox-default");
           for (const cookie of cookies) await removeCookie(cookie, "firefox-default");
           port.postMessage({ id: request.id, value: true });
+        } else if (request.command === "clearCfClearance") {
+          latestHeaderCfClearance = "";
+          lastHeaderClearanceAt = 0;
+          lastChallengePlatformCompletedAt = 0;
+          const store = "firefox-default";
+          const cookies = await cookiesInStore(store);
+          const filterSet = Array.isArray(request.onlyValues) && request.onlyValues.length > 0
+            ? new Set(request.onlyValues)
+            : null;
+          for (const cookie of cookies) {
+            if (cookie.name && cookie.name.toLowerCase() === "cf_clearance") {
+              if (!filterSet || filterSet.has(cookie.value)) {
+                try { await removeCookie(cookie, store); } catch (error) {}
+              }
+            }
+          }
+          port.postMessage({ id: request.id, value: true });
         } else if (request.command === "prepareTargetChallenge") {
           latestHeaderCfClearance = "";
           lastHeaderClearanceAt = 0;

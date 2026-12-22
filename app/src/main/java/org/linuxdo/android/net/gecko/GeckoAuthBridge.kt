@@ -207,6 +207,12 @@ class GeckoAuthBridge private constructor(
             request("injectPreclearanceAssist", JSONObject().put("sitekey", sitekey)),
         ).nextValue()?.toString().orEmpty()
 
+    /** 在轻量同源 bootstrap 页面（如 /robots.txt）挂载公开 Turnstile widget 执行 Preclearance 预签。 */
+    suspend fun injectStandalonePreclearance(sitekey: String): String =
+        JSONTokener(
+            request("injectStandalonePreclearance", JSONObject().put("sitekey", sitekey)),
+        ).nextValue()?.toString().orEmpty()
+
     /** 安全卸载当前挑战页已挂载的 Preclearance Assist widget。 */
     suspend fun stopPreclearanceAssist() {
         if (!isConnected()) return
@@ -482,19 +488,17 @@ class GeckoAuthBridge private constructor(
                     })
                     val pendingMode = desiredProxyMode
                     val pendingBypassPort = desiredBypassProxyPort
-                    if (pendingMode != GeckoProxyMode.SYSTEM_DEFAULT) {
-                        val sent = runCatching {
-                            port.postMessage(
-                                JSONObject()
-                                    .put("id", "sync-bypass-${UUID.randomUUID()}")
-                                    .put("command", "setBypassProxy")
-                                    .put("mode", pendingMode.wireValue)
-                                    .put("port", pendingBypassPort),
-                            )
-                        }.isSuccess
-                        if (sent) lastSyncedProxyConfig = pendingMode to pendingBypassPort
-                    } else {
-                        lastSyncedProxyConfig = GeckoProxyMode.SYSTEM_DEFAULT to 0
+                    val sent = runCatching {
+                        port.postMessage(
+                            JSONObject()
+                                .put("id", "sync-bypass-${UUID.randomUUID()}")
+                                .put("command", "setBypassProxy")
+                                .put("mode", pendingMode.wireValue)
+                                .put("port", pendingBypassPort),
+                        )
+                    }.isSuccess
+                    if (sent) {
+                        lastSyncedProxyConfig = pendingMode to pendingBypassPort
                     }
                     if (!cookieConnection.isCompleted) cookieConnection.complete(port)
                 }
@@ -531,6 +535,15 @@ class GeckoAuthBridge private constructor(
         suspend fun clearMainSiteCookies(context: Context): Boolean =
             sendCookieControlCommand(context, JSONObject().put("command", "clearSiteCookies"))
                 ?.optBoolean("value", false) == true
+
+        /** 仅定点清除主站默认容器中的 cf_clearance，保留 __cf_bm / _cfuvid 等信誉 Cookie 与登录态。 */
+        suspend fun clearMainSiteCfClearance(context: Context, onlyValues: Collection<String> = emptyList()): Boolean {
+            val payload = JSONObject().put("command", "clearCfClearance")
+            if (onlyValues.isNotEmpty()) {
+                payload.put("onlyValues", JSONArray(onlyValues.toList()))
+            }
+            return sendCookieControlCommand(context, payload)?.optBoolean("value", false) == true
+        }
 
         /** 清理主站默认容器里的旧 cf_clearance 并注入会话 Cookie，供具体目标 URL 静默补签携带登录态。 */
         suspend fun prepareTargetChallengeCookies(

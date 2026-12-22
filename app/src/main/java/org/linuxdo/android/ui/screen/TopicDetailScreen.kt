@@ -6044,15 +6044,12 @@ private fun extractSvgAspectRatio(svg: String): Float? = runCatching {
 private fun isSvgUrl(url: String): Boolean =
     url.substringBefore('#').substringBefore('?').lowercase().endsWith(".svg")
 
-private val releasedWebViews: MutableSet<WebView> =
-    java.util.Collections.newSetFromMap(java.util.WeakHashMap())
-
 /** 帧后安全销毁内联 WebView：同步停载并暂停，延迟至下一主线程消息出列再剥离父视图并 destroy，避开当前渲染帧悬空引用。 */
 internal fun destroyWebViewSafely(webView: WebView?) {
     if (webView == null) return
     val mainHandler = Handler(Looper.getMainLooper())
     val cleanup = Runnable {
-        if (!releasedWebViews.add(webView)) return@Runnable
+        if (!org.linuxdo.android.net.WebViewSafety.tryClaimRelease(webView)) return@Runnable
         runCatching {
             webView.stopLoading()
             webView.loadUrl("about:blank")
@@ -6155,49 +6152,53 @@ private fun SoftwareSvgWebView(
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            object : WebView(ctx) {
-                override fun onTouchEvent(event: android.view.MotionEvent?): Boolean = false
-            }.apply {
-                setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
-                setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-                isClickable = false
-                isFocusable = false
-                settings.apply {
-                    javaScriptEnabled = false
-                    blockNetworkLoads = true
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    setSupportZoom(false)
-                    defaultTextEncodingName = "UTF-8"
-                }
-                webViewClient = object : android.webkit.WebViewClient() {
-                    override fun onRenderProcessGone(
-                        view: WebView?,
-                        detail: RenderProcessGoneDetail?,
-                    ): Boolean {
-                        (ctx.applicationContext as? App)?.container?.diagnostics
-                            ?.log("帖内SVG WebView渲染进程退出(didCrash=${detail?.didCrash()})，已隔离降级")
-                        if (webViewRef === view) webViewRef = null
-                        rendererGone = true
-                        destroyWebViewSafely(view)
-                        return true
+            org.linuxdo.android.net.WebViewSafety.createWithContextFallback(ctx, "TopicSvg") { safeCtx ->
+                object : WebView(safeCtx) {
+                    override fun onTouchEvent(event: android.view.MotionEvent?): Boolean = false
+                }.apply {
+                    setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    isVerticalScrollBarEnabled = false
+                    isHorizontalScrollBarEnabled = false
+                    isClickable = false
+                    isFocusable = false
+                    settings.apply {
+                        javaScriptEnabled = false
+                        blockNetworkLoads = true
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        setSupportZoom(false)
+                        defaultTextEncodingName = "UTF-8"
                     }
+                    webViewClient = object : android.webkit.WebViewClient() {
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?,
+                        ): Boolean {
+                            (ctx.applicationContext as? App)?.container?.diagnostics
+                                ?.log("帖内SVG WebView渲染进程退出(didCrash=${detail?.didCrash()})，已隔离降级")
+                            if (webViewRef === view) webViewRef = null
+                            rendererGone = true
+                            destroyWebViewSafely(view)
+                            return true
+                        }
+                    }
+                    if (pageActive) onResume() else onPause()
+                    tag = encodedHtml
+                    webViewRef = this
+                    loadData(encodedHtml, "text/html; charset=utf-8", "base64")
                 }
-                if (pageActive) onResume() else onPause()
-                tag = encodedHtml
-                webViewRef = this
-                loadData(encodedHtml, "text/html; charset=utf-8", "base64")
-            }
+            } ?: android.view.View(ctx).also { rendererGone = true }
         },
-        update = { webView ->
+        update = { rawView ->
+            val webView = rawView as? WebView ?: return@AndroidView
             if (webView.tag != encodedHtml) {
                 webView.tag = encodedHtml
                 webView.loadData(encodedHtml, "text/html; charset=utf-8", "base64")
             }
         },
-        onRelease = { webView ->
+        onRelease = { rawView ->
+            val webView = rawView as? WebView ?: return@AndroidView
             if (webViewRef === webView) webViewRef = null
             destroyWebViewSafely(webView)
         },
@@ -7177,11 +7178,12 @@ private fun SandboxedWebPreview(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    object : WebView(ctx) {
-                        override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
-                            super.requestDisallowInterceptTouchEvent(if (allowTouchIntercept) disallowIntercept else false)
-                        }
-                    }.apply {
+                    org.linuxdo.android.net.WebViewSafety.createWithContextFallback(ctx, "TopicEmbed") { safeCtx ->
+                        object : WebView(safeCtx) {
+                            override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
+                                super.requestDisallowInterceptTouchEvent(if (allowTouchIntercept) disallowIntercept else false)
+                            }
+                        }.apply {
                         setBackgroundColor(android.graphics.Color.TRANSPARENT)
                         isVerticalScrollBarEnabled = allowTouchIntercept
                         isHorizontalScrollBarEnabled = allowTouchIntercept
@@ -7232,14 +7234,20 @@ private fun SandboxedWebPreview(
                         webViewRef = this
                         loadUrl(url)
                     }
+                } ?: android.view.View(ctx).also {
+                    loading = false
+                    rendererGone = true
+                }
                 },
-                update = { wv ->
+                update = { rawWv ->
+                    val wv = rawWv as? WebView ?: return@AndroidView
                     if (wv.url != url && wv.originalUrl != url) {
                         loading = true
                         wv.loadUrl(url)
                     }
                 },
-                onRelease = { wv ->
+                onRelease = { rawWv ->
+                    val wv = rawWv as? WebView ?: return@AndroidView
                     if (webViewRef === wv) webViewRef = null
                     destroyWebViewSafely(wv)
                 },
@@ -7342,7 +7350,7 @@ private fun SandboxedGeckoPreview(
                 scheme != "http" && scheme != "https"
             },
         )
-        geckoView.alpha = 0f
+        geckoView.alpha = org.linuxdo.android.net.BrowserSession.HIDDEN_ACTIVE_VIEW_ALPHA
         geckoView.setSession(session)
         session.setActive(active)
         sessionRef = session

@@ -108,6 +108,8 @@ class DohFailoverCoordinator(
         private const val VERIFY_LOOP_PENALTY_MS = 6 * 60 * 60 * 1000L
         /** 验证页/离屏静默遇连接重置等网络错误时，对当前 DoH 施加 10 分钟短惩罚 */
         private const val VERIFY_LOAD_ERROR_PENALTY_MS = 10 * 60 * 1000L
+        /** DoH 边缘节点全员回源失败或高延迟劣化时，对该节点施加 5 分钟短惩罚并自动切换 */
+        private const val DEGRADED_EDGE_PENALTY_MS = 5 * 60 * 1000L
         private const val FOREGROUND_PROBE_DELAY_MS = 30_000L
         /** DoH 边缘对齐极慢节点保护：超过 1.8s 且慢于内置常青节点 2.5 倍以上时放弃锁定，回退常青节点。 */
         private const val MAX_ALIGNED_EDGE_LATENCY_MS = 1_800L
@@ -172,6 +174,11 @@ class DohFailoverCoordinator(
     /** 已通过 `/cdn-cgi/trace` 验证 `h=linux.do` 的 DoH 候选 IP 缓存，避免进程内重复探测。 */
     private val verifiedDohOriginIps = ConcurrentHashMap<String, Boolean>()
     private var edgeIpSyncJob: Job? = null
+    @Volatile private var currentServerEdgeDegraded = false
+
+    /** 当前 DoH 节点的边缘 IP 是否已处于回源失败或高延迟劣化状态，用于阻止离屏复用劣质通道死页。 */
+    fun isCurrentDohEdgeDegraded(): Boolean =
+        store.isDohEnabled() && !shouldPauseDohForProxy() && currentServerEdgeDegraded
 
     /** 验证循环惩罚表：serverId -> 截止时间戳 */
     private val verifyLoopPenalties = ConcurrentHashMap<String, Long>()
@@ -247,6 +254,10 @@ class DohFailoverCoordinator(
         }
 
         val isDefinitive = isDefinitiveDohEchError(error)
+        if (!isDefinitive && networkMonitor.isNetworkTransitionWindowActive()) {
+            Log.d(TAG, "切网过渡窗口内忽略旧连接瞬态异常，不惩罚当前 DoH 节点 ($serverId): ${error.message}")
+            return false
+        }
         if (!isDefinitive) {
             val now = System.currentTimeMillis()
             val shouldEscalate = synchronized(jitterLock) {
@@ -300,6 +311,7 @@ class DohFailoverCoordinator(
 
                 // 原子推进到新代次
                 val newGen = generationCounter.incrementAndGet()
+                currentServerEdgeDegraded = false
                 effectiveServer.set(nextServer)
                 val newEpoch = buildEpoch(newGen, nextServer)
                 val retiredEpoch = currentEpoch.getAndSet(newEpoch)
@@ -347,6 +359,7 @@ class DohFailoverCoordinator(
                     jitterWindowStart = 0L
                 }
                 val newGen = generationCounter.incrementAndGet()
+                currentServerEdgeDegraded = false
                 effectiveServer.set(server)
                 val newEpoch = buildEpoch(newGen, server)
                 val retiredEpoch = currentEpoch.getAndSet(newEpoch)
@@ -361,6 +374,83 @@ class DohFailoverCoordinator(
     /**
      * 当全局网络环境变动（如 VPN/代理开启或关闭，或 DoH 开关变更）时触发刷新。
      */
+    /**
+     * 默认网络切换稳定后回收连接、清理旧网络上的瞬态故障惩罚，并在安全前提下恢复首选节点后同步边缘 IP。
+     */
+    fun onDefaultNetworkSwitched(reason: String = "默认网络切换") {
+        runCatching {
+            currentEpoch.get().client.connectionPool.evictAll()
+        }
+        penalties.clear()
+        currentServerEdgeDegraded = false
+        synchronized(jitterLock) {
+            jitterCount = 0
+            jitterWindowStart = 0L
+        }
+        scope.launch {
+            failoverMutex.withLock {
+                val now = System.currentTimeMillis()
+                val preferred = resolveInitialServer()
+                val current = effectiveServer.get()
+                val target = if (preferred.id != current.id && (verifyLoopPenalties[preferred.id] ?: 0L) <= now) {
+                    effectiveServer.set(preferred)
+                    NetDiagnostics.log("DoH 节点随网络切换恢复首选: ${preferred.name} (原运行时节点 ${current.name})")
+                    preferred
+                } else {
+                    current
+                }
+                val newGen = generationCounter.incrementAndGet()
+                val newEpoch = buildEpoch(newGen, target)
+                val retiredEpoch = currentEpoch.getAndSet(newEpoch)
+                retireEpochGracefully(retiredEpoch)
+                onEpochChanged(newEpoch)
+                scheduleConsistentEdgeIpSync(newEpoch)
+                Log.i(TAG, "$reason，已清理旧网瞬态惩罚并生成新代次 (gen $newGen, ${target.name})")
+            }
+        }
+    }
+
+    /**
+     * 后台久置后回前台：回收僵死连接池、清理过时瞬态故障惩罚并刷新 Gecko TRR；
+     * 若后台时长超过 10 分钟且首选 DoH 未处于验证循环惩罚期，顺势恢复首选节点。
+     */
+    fun onForegroundResumedAfterIdle(idleMs: Long, reason: String = "后台久置回前台") {
+        runCatching {
+            currentEpoch.get().client.connectionPool.evictAll()
+        }
+        penalties.clear()
+        currentServerEdgeDegraded = false
+        synchronized(jitterLock) {
+            jitterCount = 0
+            jitterWindowStart = 0L
+        }
+        scope.launch {
+            failoverMutex.withLock {
+                val now = System.currentTimeMillis()
+                val current = effectiveServer.get()
+                val target = if (idleMs >= 10 * 60_000L) {
+                    val preferred = resolveInitialServer()
+                    if (preferred.id != current.id && (verifyLoopPenalties[preferred.id] ?: 0L) <= now) {
+                        effectiveServer.set(preferred)
+                        NetDiagnostics.log("DoH 节点随后台久置回前台恢复首选: ${preferred.name} (原运行时节点 ${current.name})")
+                        preferred
+                    } else {
+                        current
+                    }
+                } else {
+                    current
+                }
+                val newGen = generationCounter.incrementAndGet()
+                val newEpoch = buildEpoch(newGen, target)
+                val retiredEpoch = currentEpoch.getAndSet(newEpoch)
+                retireEpochGracefully(retiredEpoch)
+                onEpochChanged(newEpoch)
+                scheduleConsistentEdgeIpSync(newEpoch)
+                Log.i(TAG, "$reason，已回收连接并生成新代次 (gen $newGen, ${target.name})")
+            }
+        }
+    }
+
     /**
      * 回收当前客户端的连接池，并原子推进代次以建立新连接（如默认网络切换或后台久置回前台）。
      */
@@ -384,17 +474,21 @@ class DohFailoverCoordinator(
 
     fun refresh() {
         scope.launch {
-            failoverMutex.withLock {
-                val server = effectiveServer.get()
-                val newGen = generationCounter.incrementAndGet()
-                val newEpoch = buildEpoch(newGen, server)
-                val retiredEpoch = currentEpoch.getAndSet(newEpoch)
-                retireEpochGracefully(retiredEpoch)
-                onEpochChanged(newEpoch)
-                scheduleConsistentEdgeIpSync(newEpoch)
-                Log.i(TAG, "网络环境变化，刷新 TransportEpoch (gen $newGen)")
-            }
+            refreshAwait()
         }
+    }
+
+    suspend fun refreshAwait(reason: String = "网络环境变化"): Long = failoverMutex.withLock {
+        val server = effectiveServer.get()
+        currentServerEdgeDegraded = false
+        val newGen = generationCounter.incrementAndGet()
+        val newEpoch = buildEpoch(newGen, server)
+        val retiredEpoch = currentEpoch.getAndSet(newEpoch)
+        retireEpochGracefully(retiredEpoch)
+        onEpochChanged(newEpoch)
+        scheduleConsistentEdgeIpSync(newEpoch)
+        Log.i(TAG, "$reason，刷新 TransportEpoch (gen $newGen)")
+        newGen
     }
 
     /** 主动清理空闲/半开连接，并在直连 Anycast 模式下轮换优选节点（供幂等单次重试恢复）。 */
@@ -557,6 +651,7 @@ class DohFailoverCoordinator(
                 jitterCount = 0
                 jitterWindowStart = 0L
             }
+            currentServerEdgeDegraded = false
             val gen = generationCounter.incrementAndGet()
             effectiveServer.set(server)
             if (persist) store.saveAutoSelectedDohServer(server.url)
@@ -656,7 +751,7 @@ class DohFailoverCoordinator(
         )
     }
 
-    private fun isDefinitiveDohEchError(t: Throwable): Boolean {
+    internal fun isDefinitiveDohEchError(t: Throwable): Boolean {
         val msg = t.message.orEmpty()
         return msg.contains("ech_rejected") ||
             msg.contains("ech_config_missing") ||
@@ -804,6 +899,29 @@ class DohFailoverCoordinator(
         }
     }
 
+    private fun maybeFailoverDegradedEdgeDoh(
+        targetGen: Long,
+        server: DohServer,
+        reason: String,
+    ): Boolean {
+        if (!store.isDohEnabled() || !store.isDohAutoFailoverEnabled() || shouldPauseDohForProxy()) return false
+        if (targetGen != currentEpoch.get().generation || effectiveServer.get().id != server.id) return false
+        val now = System.currentTimeMillis()
+        val next = prioritizedServers().firstOrNull {
+            it.id != server.id && (penalties[it.id] ?: 0L) <= now && (verifyLoopPenalties[it.id] ?: 0L) <= now
+        } ?: return false
+        penalties[server.id] = maxOf(penalties[server.id] ?: 0L, now + DEGRADED_EDGE_PENALTY_MS)
+        // 从独立的 scope 协程发起切换，避免 switchServerAutomatically 内的 edgeIpSyncJob?.cancel() 误取消当前逻辑。
+        scope.launch {
+            switchServerAutomatically(
+                next,
+                "DoH 边缘节点劣化自动切换($reason)，原节点 ${server.name}",
+                persist = false,
+            )
+        }
+        return true
+    }
+
     /**
      * 将 OkHttp AnycastPool 与当前活跃 DoH 节点解析到的优选边缘 IP 对齐：
      * - 对主站 DoH 候选 IP 做一次进程级 `/cdn-cgi/trace` 回源核验（严守 Zone 回源隔离）；
@@ -815,6 +933,7 @@ class DohFailoverCoordinator(
         edgeIpSyncJob?.cancel()
         val pool = anycastPool
         if (!store.isDohEnabled() || epoch.transport == null || pool == null) {
+            currentServerEdgeDegraded = false
             pool?.clearDohAlignedIps()
             val reason = when {
                 !store.isDohEnabled() -> "已使用内置常青节点"
@@ -884,6 +1003,7 @@ class DohFailoverCoordinator(
             if (targetGen != currentEpoch.get().generation || !store.isDohEnabled()) return@launch
 
             if (verifiedMain.isEmpty()) {
+                currentServerEdgeDegraded = true
                 pool.clearDohAlignedIps()
                 val fallbackIp = pool.winner()
                 val fallbackMs = pool.currentWinnerLatencyMs()
@@ -894,6 +1014,7 @@ class DohFailoverCoordinator(
                     dohServerName = server.name,
                     summary = "DoH 解析暂不可用，回退内置节点",
                 )
+                maybeFailoverDegradedEdgeDoh(targetGen, server, "候选边缘 IP 回源均失败")
                 return@launch
             }
 
@@ -915,6 +1036,7 @@ class DohFailoverCoordinator(
                     bestAligned.second >= (bestEvergreen.second * MAX_ALIGNED_VS_EVERGREEN_RATIO).toLong()
                 )
             if (alignedTooSlow) {
+                currentServerEdgeDegraded = true
                 pool.clearDohAlignedIps()
                 val fallbackIp = pool.winner()
                 val fallbackMs = pool.currentWinnerLatencyMs()
@@ -936,9 +1058,11 @@ class DohFailoverCoordinator(
                     "${it.first} 延迟 ${it.second}ms 显著高于内置节点(${bestEvergreen?.second}ms)"
                 } ?: "候选 IP 均不可达"
                 NetDiagnostics.log("边缘 IP 对齐跳过(${server.name}): $detail，继续使用 ${fallbackIp ?: "-"}")
+                maybeFailoverDegradedEdgeDoh(targetGen, server, detail)
                 return@launch
             }
 
+            currentServerEdgeDegraded = false
             pool.updateDohAlignedIps(server.id, verifiedMain, cdnCandidates)
             val winnerIp = pool.winner()
             val winnerLatency = pool.currentWinnerLatencyMs()

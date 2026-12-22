@@ -54,10 +54,10 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         clipboardResumed = true
-        // 先回收后台久置的旧连接，再放行下面的未读刷新等首批请求。
-        (application as App).container.onAppForeground()
+        // 先更新前后台标志并核对/回收后台久置或切换后的网络链路，再放行下面的未读刷新等首批请求。
         val sessionStore = (application as App).container.sessionStore
         sessionStore.setAppInForeground(true)
+        (application as App).container.onAppForeground()
         viewModel.onAppForeground()
         // 回到前台后由前台未读刷新接管，撤掉最小化兜底闹钟与非测试亮屏抢跑
         org.linuxdo.android.service.NotificationKeepAliveService.cancelMinimizedPoll(applicationContext)
@@ -124,6 +124,19 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         stopObservingClipboardChanges()
         super.onDestroy()
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean = try {
+        super.dispatchKeyEvent(event)
+    } catch (error: IllegalStateException) {
+        if (org.linuxdo.android.net.WebViewSafety.isComposeWebViewKeyDispatchCrash(error)) {
+            (application as? App)?.container?.diagnostics
+                ?.log("已拦截 Compose AndroidView 按键焦点失步异常，避免崩溃")
+            runCatching { window?.decorView?.clearFocus() }
+            true
+        } else {
+            throw error
+        }
     }
 
     override fun onStop() {

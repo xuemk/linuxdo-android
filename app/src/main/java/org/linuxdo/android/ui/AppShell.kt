@@ -443,7 +443,7 @@ fun AppShell(viewModel: MainViewModel, browser: BrowserSession) {
                                     if (view.visibility != android.view.View.VISIBLE) {
                                         view.visibility = android.view.View.VISIBLE
                                     }
-                                    val targetAlpha = if (webReady) 1f else 0f
+                                    val targetAlpha = if (webReady) 1f else org.linuxdo.android.net.BrowserSession.HIDDEN_ACTIVE_VIEW_ALPHA
                                     if (view.alpha != targetAlpha) view.alpha = targetAlpha
                                 },
                                 modifier = Modifier.fillMaxSize(),

@@ -68,10 +68,36 @@ fun buildSharedHttpClient(
         dohTransport.configure(builder)
         // 智能双轨与直连优先：
         // 当 DoH 开关关闭，或者智能调度仲裁为 DIRECT 模式时，由内置 Anycast IP 池接管目标域名解析（零额外 DNS 往返）；
-        // 仲裁为 DOH 模式时，保留 DohTransport 自带的 DoH 动态解析。
+        // 仲裁为 DOH 模式时，优先走 DohTransport 动态解析，全部社区 DoH 异常时自动回退 AnycastPool（配合纯 IP 公共 DoH 拿 ECH）。
         val shouldUseDirect = !store.isDohEnabled() || routeMode == NetworkRouteMode.DIRECT
-        if (anycastPool != null && shouldUseDirect) {
-            builder.dns(AnycastDns(anycastPool, fallback = dohTransport.dns))
+        if (anycastPool != null) {
+            val anycastFallbackDns = AnycastDns(
+                pool = anycastPool,
+                fallback = if (shouldUseDirect) dohTransport.dns else Dns.SYSTEM,
+            )
+            if (shouldUseDirect) {
+                builder.dns(anycastFallbackDns)
+            } else {
+                builder.dns(object : Dns {
+                    override fun lookup(hostname: String): List<java.net.InetAddress> = try {
+                        dohTransport.dns.lookup(hostname)
+                    } catch (dohError: Exception) {
+                        val host = hostname.trimEnd('.').lowercase()
+                        val isSiteHost = host == Config.HOST || host.endsWith(".${Config.HOST}") ||
+                            host == "ldstatic.com" || host.endsWith(".ldstatic.com")
+                        if (!isSiteHost) throw dohError
+                        runCatching { anycastFallbackDns.lookup(hostname) }
+                            .onSuccess { ips ->
+                                NetDiagnostics.logThrottled(
+                                    key = "diag:doh_anycast_fallback:$host",
+                                    windowMs = 30_000L,
+                                    message = "网络链路: DoH 动态解析异常(${dohError.javaClass.simpleName}: ${dohError.message?.take(60)})，已回退 Anycast 节点池兜底($host -> ${ips.size} IP)",
+                                )
+                            }
+                            .getOrElse { throw dohError }
+                    }
+                })
+            }
             builder.addNetworkInterceptor { chain ->
                 val request = chain.request()
                 val response = chain.proceed(request)
@@ -1168,6 +1194,16 @@ object NetDiagnostics {
 
     fun log(message: String) {
         sink?.log("[诊断] $message")
+    }
+
+    fun logThrottled(key: String, windowMs: Long = 30_000L, message: String) {
+        if (sink == null) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = throttle[key]
+        if (last != null && now - last < windowMs) return
+        throttle[key] = now
+        if (throttle.size > 512) throttle.clear()
+        log(message)
     }
 
     /**

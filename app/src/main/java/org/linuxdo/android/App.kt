@@ -199,13 +199,52 @@ class AppContainer(context: Context) {
         isProxyOrVpnActiveProvider = { networkMonitor.detect().shouldYieldToSystem(sessionStore.isDohForceOverProxyEnabled()) },
     )
 
-    val networkMonitor = NetworkStateMonitor(context) {
+    private data class NetworkRouteSignature(
+        val yieldToSystem: Boolean,
+        val bypassPhysicalHandle: Long,
+        val isUpstreamFakeIp: Boolean,
+        val isSystemHttpProxyOnly: Boolean,
+        val isTemporaryProxyYield: Boolean,
+    )
+
+    private fun routeSignatureOf(state: org.linuxdo.android.net.NetworkSecurityState): NetworkRouteSignature {
+        val forceOverProxy = sessionStore.isDohForceOverProxyEnabled()
+        return NetworkRouteSignature(
+            yieldToSystem = state.shouldYieldToSystem(forceOverProxy),
+            bypassPhysicalHandle = if (state.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)) state.physicalNetworkHandle else 0L,
+            isUpstreamFakeIp = state.isUpstreamFakeIp,
+            isSystemHttpProxyOnly = state.isSystemHttpProxyOnly,
+            isTemporaryProxyYield = state.isTemporaryProxyYield,
+        )
+    }
+
+    @Volatile private var lastNetworkRouteSignature: NetworkRouteSignature? = null
+    @Volatile private var containerInitialized: Boolean = false
+
+    fun syncRouteSignature() {
         syncProcessNetworkBinding()
-        // 当开启/关闭 VPN 或系统代理时，通知协调器刷新代次以暂停或恢复 DoH 直连
-        dohCoordinator.refresh()
-        // VPN / 系统代理智能让渡：有真实 VPN 时清除 WebView 代理，无 VPN 时挂载本地代理
-        updateWebViewProxyState()
-        org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(context)
+        lastNetworkRouteSignature = routeSignatureOf(networkMonitor.detect())
+    }
+
+    val networkMonitor: org.linuxdo.android.net.NetworkStateMonitor = org.linuxdo.android.net.NetworkStateMonitor(context) { _ ->
+        if (!containerInitialized) return@NetworkStateMonitor
+        val prevSig = lastNetworkRouteSignature
+        syncProcessNetworkBinding()
+        val nextSig = routeSignatureOf(networkMonitor.detect())
+        if (prevSig != nextSig) {
+            lastNetworkRouteSignature = nextSig
+            if (prevSig != null && prevSig.bypassPhysicalHandle != nextSig.bypassPhysicalHandle) {
+                sessionStore.clearChallengedClearances()
+                anycastPool.clearStickyWinner()
+                dohCoordinator.refreshAnycastOnNetworkChange()
+            }
+            if (prevSig != null && !sessionStore.isAppInForeground()) {
+                pendingForegroundTurnstileReason = "后台出口切换回前台"
+            }
+            // 当开启/关闭 VPN、系统代理、旁路由 Fake-IP 让行或物理绕过网卡改变时，通知协调器刷新代次并同步重置 Gecko TRR
+            dohCoordinator.refresh()
+            updateWebViewProxyState()
+        }
         dohCoordinator.startSmartRouteMonitoring()
     }
 
@@ -370,15 +409,22 @@ class AppContainer(context: Context) {
     /** 最近一次退到后台的时间（elapsedRealtime）；0 表示当前在前台或尚未退过后台。 */
     @Volatile private var backgroundSince = 0L
 
+    /** 退后台期间发生切网或出口切换但当时处于后台未执行轻量预签时，记录待回前台补跑的原因。 */
+    @Volatile private var pendingForegroundTurnstileReason: String? = null
+
     @Volatile private var lastShouldPauseDoh: Boolean? = null
 
     init {
         browser.networkGenerationProvider = { dohCoordinator.currentEpoch.get().generation }
+        browser.isDohEdgeDegradedProvider = { dohCoordinator.isCurrentDohEdgeDegraded() }
         browser.onVerifyChallengeLoop = {
             dohCoordinator.switchAfterVerificationLoop()?.let { (server, gen) -> server.name to gen }
         }
         browser.onVerifyLoadErrorSwitchDoh = { reason ->
             dohCoordinator.switchAfterVerificationLoadError(reason)?.let { (server, gen) -> server.name to gen }
+        }
+        browser.onVerifyFallbackToSystemProxyOrVpn = { reason ->
+            fallbackVerificationToActiveProxyOrVpn(reason)
         }
         DohTransport.onVpnBypassDenied = { networkMonitor.noteVpnBypassRejected() }
         anycastPool.boundNetworkProvider = { networkMonitor.activePhysicalNetwork(sessionStore.isDohForceOverProxyEnabled()) }
@@ -387,29 +433,53 @@ class AppContainer(context: Context) {
             val label = epochLabel(epoch)
             okHttpTransport.updateClient(epoch.client, label)
             userApiKeyAuthService.updateClient(epoch.client)
-            org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(context)
+            org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(context, forceResetTrr = true)
             diagnostics.log("网络链路: 切换到 $label")
         }
         networkMonitor.onDefaultNetworkChanged = {
             syncProcessNetworkBinding()
+            lastNetworkRouteSignature = routeSignatureOf(networkMonitor.detect())
             diagnostics.log("网络链路: 默认网络已切换，回收连接")
             sessionStore.clearChallengedClearances()
             anycastPool.clearStickyWinner()
-            dohCoordinator.recycleConnections("默认网络切换")
+            dohCoordinator.onDefaultNetworkSwitched("默认网络切换")
             dohCoordinator.refreshAnycastOnNetworkChange()
             updateWebViewProxyState()
+            if (sessionStore.isAppInForeground()) {
+                pendingForegroundTurnstileReason = null
+                browser.schedulePostNetworkSwitchTurnstileRefresh("默认网络切换")
+            } else {
+                pendingForegroundTurnstileReason = "后台切网回前台"
+            }
         }
+        networkMonitor.forceOverProxyProvider = { sessionStore.isDohForceOverProxyEnabled() }
+        lastNetworkRouteSignature = routeSignatureOf(networkMonitor.detect())
         // 挑战型 429 不再换线降温：换 Anycast 节点不改变出口 IP，实测换线后立即再次被挑战，改由 TopicRepository 递增冷却与熔断处理。
         // 内置浏览器打开期间暂停自动轮询只在 App 处于前台时生效，避免切后台后长期压住后台通知。
         org.linuxdo.android.data.ApiQuotaPool.appForegroundProvider = { sessionStore.isAppInForeground() }
         syncProcessNetworkBinding()
         updateWebViewProxyState()
         dohCoordinator.warmUpAnycastIfNeeded()
+        containerInitialized = true
     }
 
     /** 按当前「代理环境保持 DoH」策略同步进程级物理网络绑定状态。 */
     fun syncProcessNetworkBinding(): Boolean =
         networkMonitor.syncProcessNetworkBinding(sessionStore.isDohForceOverProxyEnabled())
+
+    /**
+     * 开启「代理环境保持 DoH」且直连/换节点过盾仍卡死时，若当前存在可用 VPN 或系统代理，
+     * 临时在当前网络会话内退回系统代理/VPN 通道使 OkHttp 与 GeckoView 同出口完成过盾。
+     */
+    suspend fun fallbackVerificationToActiveProxyOrVpn(reason: String): Pair<String, Long>? {
+        if (!networkMonitor.canFallbackToActiveProxyOrVpn(sessionStore.isDohForceOverProxyEnabled())) return null
+        if (!networkMonitor.activateTemporaryProxyOrVpnYield(reason, notifyStateCallback = false)) return null
+        lastNetworkRouteSignature = routeSignatureOf(networkMonitor.detect())
+        sessionStore.clearChallengedClearances()
+        updateWebViewProxyState()
+        val newGen = dohCoordinator.refreshAwait("验证受阻临时切换代理/VPN")
+        return "系统代理/VPN通道" to newGen
+    }
 
     /**
      * 根据当前网络环境自动更新 WebView 代理挂载状态（Task 3.1 / 3.5）。
@@ -458,7 +528,7 @@ class AppContainer(context: Context) {
     }
 
     /**
-     * 后台久置后回前台：期间 NAT 表项可能已过期，池里的旧连接复用会一路超时，先整体回收。
+     * 非冷启动回前台：先核对后台期间是否发生漏网/延迟的切网或出口变更，再按需回收久置连接并补签。
      * 必须在回前台的首批请求发出之前调用。
      */
     fun onAppForeground() {
@@ -467,14 +537,52 @@ class AppContainer(context: Context) {
         val since = backgroundSince
         backgroundSince = 0L
         if (since == 0L) return
-        val idleMs = android.os.SystemClock.elapsedRealtime() - since
-        if (idleMs < STALE_CONNECTION_IDLE_MS) return
-        diagnostics.log("网络链路: 后台 ${idleMs / 60_000L} 分钟后回前台，回收连接")
-        if (idleMs >= 10 * 60_000L) {
-            anycastPool.clearStickyWinner()
-            dohCoordinator.refreshAnycastOnNetworkChange()
+
+        val idleMs = (android.os.SystemClock.elapsedRealtime() - since).coerceAtLeast(0L)
+        val reconcile = networkMonitor.reconcileOnForegroundResume()
+        val prevSig = lastNetworkRouteSignature
+        syncProcessNetworkBinding()
+        val nextSig = routeSignatureOf(networkMonitor.detect())
+        lastNetworkRouteSignature = nextSig
+        val routeChanged = reconcile.routeStateChanged || (prevSig != null && prevSig != nextSig)
+        val pendingReason = pendingForegroundTurnstileReason
+        pendingForegroundTurnstileReason = null
+
+        when {
+            reconcile.defaultNetworkChanged || routeChanged -> {
+                val resumeReason = when {
+                    reconcile.defaultNetworkChanged -> "后台切网回前台"
+                    else -> "后台出口切换回前台"
+                }
+                diagnostics.log("网络链路: 后台 ${idleMs / 1_000L} 秒后回前台（$resumeReason），全链路重建并轻量预签")
+                sessionStore.clearChallengedClearances()
+                anycastPool.clearStickyWinner()
+                dohCoordinator.onDefaultNetworkSwitched(resumeReason)
+                dohCoordinator.refreshAnycastOnNetworkChange()
+                updateWebViewProxyState()
+                browser.schedulePostNetworkSwitchTurnstileRefresh(resumeReason)
+            }
+            idleMs >= STALE_CONNECTION_IDLE_MS -> {
+                diagnostics.log("网络链路: 后台 ${idleMs / 60_000L} 分钟后回前台，回收连接并同步网络状态")
+                networkMonitor.markTransitionGrace(2_500L)
+                networkMonitor.probeUpstreamFakeIpOnForeground(force = false)
+                if (idleMs >= 10 * 60_000L) {
+                    anycastPool.clearStickyWinner()
+                    dohCoordinator.refreshAnycastOnNetworkChange()
+                }
+                dohCoordinator.onForegroundResumedAfterIdle(idleMs)
+                updateWebViewProxyState()
+                if (pendingReason != null || idleMs >= LONG_BACKGROUND_TURNSTILE_REFRESH_MS) {
+                    browser.schedulePostNetworkSwitchTurnstileRefresh(pendingReason ?: "后台久置回前台")
+                }
+            }
+            pendingReason != null -> {
+                diagnostics.log("网络链路: 后台短暂切换回前台（$pendingReason），补跑轻量预签")
+                networkMonitor.markTransitionGrace(2_000L)
+                updateWebViewProxyState()
+                browser.schedulePostNetworkSwitchTurnstileRefresh(pendingReason)
+            }
         }
-        dohCoordinator.recycleConnections("后台久置回前台")
     }
 
     fun transport(path: NetworkPath): Transport = when (path) {
@@ -505,6 +613,8 @@ class AppContainer(context: Context) {
     companion object {
         /** 与共享连接池的 keep-alive 对齐：后台超过这么久，池里的连接就不再可信。 */
         private const val STALE_CONNECTION_IDLE_MS = 5 * 60_000L
+        /** 长时间最小化/息屏后回前台，即使网络句柄未变，出口 IP 或凭据也可能轮换，补一次轻量 /robots.txt 预签。 */
+        private const val LONG_BACKGROUND_TURNSTILE_REFRESH_MS = 30 * 60_000L
 
         private fun epochLabel(epoch: org.linuxdo.android.net.TransportEpoch): String =
             "gen=${epoch.generation} " + if (epoch.transport != null) "${epoch.routeMode.label}(${epoch.server.name})" else "系统网络"

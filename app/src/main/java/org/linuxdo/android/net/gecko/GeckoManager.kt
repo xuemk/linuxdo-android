@@ -137,14 +137,15 @@ object GeckoManager {
         rt: GeckoRuntime,
         container: org.linuxdo.android.AppContainer?,
         decision: GeckoNetworkDecision,
+        forceResetTrr: Boolean = false,
     ) {
         GeckoAuthBridge.syncProxyConfig(decision.proxyMode, decision.bypassPort)
         val boundHandle = container?.networkMonitor?.currentBoundPhysicalNetworkHandle() ?: 0L
         val nextSignature = decision.signature(boundHandle)
         val prevSignature = lastAppliedNetworkSignature
-        // 进程绑网或系统代理状态切换但 DoH URI 未变时，Gecko 内部 TRRServiceBase 可能仍缓存着旧代理连接信息，
+        // 切网、进程绑网或系统代理状态切换但 DoH URI 未变时，Gecko 内部 TRRServiceBase 可能仍缓存旧网卡上的僵死连接，
         // 先清空再恢复 URI，触发 TRRService::SetURI 重新构建连接信息。
-        if (decision.useDoh && prevSignature != null && prevSignature != nextSignature) {
+        if (decision.useDoh && (forceResetTrr || (prevSignature != null && prevSignature != nextSignature))) {
             rt.settings.setTrustedRecursiveResolverUri("")
         }
         rt.settings.setTrustedRecursiveResolverUri(decision.dohUri)
@@ -152,15 +153,15 @@ object GeckoManager {
         lastAppliedNetworkSignature = nextSignature
     }
 
-    fun refreshNetworkSettings(context: Context) {
+    fun refreshNetworkSettings(context: Context, forceResetTrr: Boolean = false) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { refreshNetworkSettings(context.applicationContext) }
+            Handler(Looper.getMainLooper()).post { refreshNetworkSettings(context.applicationContext, forceResetTrr) }
             return
         }
         val rt = runtime ?: return
         val container = (context.applicationContext as? App)?.container ?: return
         val decision = resolveGeckoNetworkDecision(context, allowBindSync = true)
-        applyNetworkDecision(rt, container, decision)
+        applyNetworkDecision(rt, container, decision, forceResetTrr)
         org.linuxdo.android.net.NetDiagnostics.log("Gecko 网络设置已同步 " + runtimeNetworkSummary(context))
     }
 
@@ -545,6 +546,10 @@ object GeckoManager {
      * 会一并清掉 Gecko 侧的 _t/_forum_session，登录流程每次都会重建，验证页不依赖它们。
      */
     suspend fun clearSiteCookies(context: Context): Boolean = GeckoAuthBridge.clearMainSiteCookies(context)
+
+    /** 仅定点清除 Gecko 侧旧 cf_clearance，保留 __cf_bm / _cfuvid 等 Cloudflare 信誉 Cookie 与会话。 */
+    suspend fun clearCfClearanceOnly(context: Context, onlyValues: Collection<String> = emptyList()): Boolean =
+        GeckoAuthBridge.clearMainSiteCfClearance(context, onlyValues)
 
     /**
      * 从 GeckoView 的 moz_cookies SQLite 数据库中提取 linux.do 的凭据 (如 cf_clearance, _t, _forum_session)
