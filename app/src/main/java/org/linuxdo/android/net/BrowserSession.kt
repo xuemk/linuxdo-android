@@ -301,6 +301,7 @@ class BrowserSession(
     private var prewarmJob: Job? = null
     private val automaticPrewarmBackoff = AutomaticPrewarmBackoff(2 * 60_000L)
     private var mainGeckoInitJob: Job? = null
+    @Volatile private var mainGeckoBridgeAutoStartVerify = false
 
     /** 系统 WebView 的 /challenge 导航是否已穿过 Cloudflare 到达 Discourse 源站（返回源站 404），供路径 B 判断就绪。 */
     @Volatile private var challengeOriginReached = false
@@ -336,6 +337,7 @@ class BrowserSession(
     private var verifyLoopReloadJob: Job? = null
     private var verifyProxyRetryJob: Job? = null
     @Volatile private var verifyProxyErrorRetried = false
+    @Volatile private var verifyProcessCrashRetried = false
     @Volatile private var verifyDohSwitchInProgress = false
     @Volatile private var verifyAutoSwitchedGeneration = -1L
 
@@ -1594,8 +1596,10 @@ class BrowserSession(
                 if (verifyPhase != VerifyPhase.RUNNING && !silentMainActive && !promotableChallengeActive) {
                     runCatching {
                         mainGeckoView?.let { geckoBridges[it] }?.stopPreclearanceAssist()
-                        mainGeckoSession?.stop()
-                        mainGeckoSession?.loadUri("about:blank")
+                        mainGeckoSession?.takeIf { it.isOpen() }?.apply {
+                            stop()
+                            loadUri("about:blank")
+                        }
                     }
                 }
             }
@@ -1606,6 +1610,7 @@ class BrowserSession(
         if (lightweightTurnstileActive || !silentMainActive || mainGeckoView !== view || silentMainLoadFailed || verifyPhase == VerifyPhase.RUNNING) {
             return false
         }
+        if (view.session?.isOpen() != true) return false
         if (isDohEdgeDegradedProvider?.invoke() == true) return false
         val startedAt = _silentVerifyUiState.value.startedAtElapsed
         return startedAt == 0L || SystemClock.elapsedRealtime() - startedAt < VERIFY_SPIN_NO_TOUCH_RECOVER_MS
@@ -1613,6 +1618,7 @@ class BrowserSession(
 
     private fun canPromoteWarmChallenge(view: GeckoView): Boolean {
         if (!promotableChallengeActive || mainGeckoView !== view || silentMainLoadFailed) return false
+        if (view.session?.isOpen() != true) return false
         if (isDohEdgeDegradedProvider?.invoke() == true) return false
         if (SystemClock.elapsedRealtime() >= promotableChallengeExpiresAt) return false
         if (store.sessionChanging || store.sessionGeneration != promotableChallengeSessionGeneration) return false
@@ -3509,8 +3515,21 @@ class BrowserSession(
                 }
             },
         )
-        val geckoSession = org.linuxdo.android.net.gecko.GeckoManager.createChallengeSession(
-            context = activityContext,
+        val geckoSession = createMainGeckoSession(activityContext, geckoView)
+        geckoView.setSession(geckoSession)
+        mainGeckoView = geckoView
+        mainGeckoSession = geckoSession
+        mainGeckoInitJob = bindMainGeckoBridge(activityContext, geckoView, geckoSession, autoStartVerifyOnFinish = true)
+        return geckoView
+    }
+
+    private fun createMainGeckoSession(
+        context: Context,
+        geckoView: GeckoView,
+    ): org.mozilla.geckoview.GeckoSession {
+        var createdSession: org.mozilla.geckoview.GeckoSession? = null
+        val session = org.linuxdo.android.net.gecko.GeckoManager.createChallengeSession(
+            context = context,
             onLocationChanged = { url -> onVerifyGeckoLocation(geckoView, url) },
             onPageStarted = { _ -> onVerifyGeckoPageStarted(geckoView) },
             onTitleChanged = { title -> onVerifyGeckoTitle(geckoView, title) },
@@ -3528,20 +3547,30 @@ class BrowserSession(
                     }
                 }
             },
+            onContentProcessGone = { isCrash ->
+                createdSession?.let { onMainGeckoContentProcessGone(geckoView, it, isCrash) }
+            },
         )
-        geckoView.setSession(geckoSession)
-        mainGeckoView = geckoView
-        mainGeckoSession = geckoSession
+        createdSession = session
+        return session
+    }
 
-        mainGeckoInitJob = scope.launch(Dispatchers.Main) {
+    private fun bindMainGeckoBridge(
+        context: Context,
+        geckoView: GeckoView,
+        geckoSession: org.mozilla.geckoview.GeckoSession,
+        autoStartVerifyOnFinish: Boolean,
+    ): Job {
+        mainGeckoBridgeAutoStartVerify = autoStartVerifyOnFinish
+        return scope.launch(Dispatchers.Main) {
             try {
                 val bridge = GeckoAuthBridge.create(
-                    activityContext,
+                    context,
                     geckoSession,
                     onReady = { onVerifyGeckoReady(geckoView) },
                     onCallback = { name, payload -> onGeckoAuthCallback(geckoView, name, payload) },
                 )
-                if (mainGeckoView !== geckoView) {
+                if (mainGeckoView !== geckoView || mainGeckoSession !== geckoSession) {
                     bridge.close()
                     return@launch
                 }
@@ -3552,13 +3581,89 @@ class BrowserSession(
                 // 桥只用于读 Cookie 和探测页面标记，失败时退回读 cookies.sqlite，验证仍可进行
                 diagnostics.log("验证页脚本桥初始化失败，退回数据库读取凭据: ${error.message}")
             }
-            if (mainGeckoView === geckoView) {
-                if (verifyPhase == VerifyPhase.RUNNING) {
-                    startVerifyLoad(geckoView)
-                }
+            if (autoStartVerifyOnFinish &&
+                mainGeckoView === geckoView &&
+                mainGeckoSession === geckoSession &&
+                verifyPhase == VerifyPhase.RUNNING
+            ) {
+                startVerifyLoad(geckoView)
             }
         }
-        return geckoView
+    }
+
+    private fun onMainGeckoContentProcessGone(
+        view: GeckoView,
+        session: org.mozilla.geckoview.GeckoSession,
+        isCrash: Boolean,
+    ) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch(Dispatchers.Main) { onMainGeckoContentProcessGone(view, session, isCrash) }
+            return
+        }
+        if (mainGeckoView !== view || mainGeckoSession !== session) return
+        diagnostics.log("[诊断] 验证 Gecko 内容进程退出(crash=$isCrash, verifyPhase=$verifyPhase, silent=$silentMainActive)，待按需重建")
+        geckoBridges.remove(view)?.close()
+        if (promotableChallengeActive) {
+            clearPromotableChallenge(unloadSession = false)
+        }
+        if (silentMainActive) {
+            silentMainLoadFailed = true
+        }
+        if (verifyPhase == VerifyPhase.RUNNING) {
+            if (!verifyProcessCrashRetried) {
+                verifyProcessCrashRetried = true
+                diagnostics.log("验证页 Gecko 内容进程退出，正在自动重建会话并重新加载")
+                startVerifyLoad(view)
+            } else {
+                verifyLoadFailed = true
+                verifyStallReason = "验证组件进程被系统回收，请点击重试"
+                activeChallengeDetectedAt = 0L
+                verificationNeedsInteraction = false
+                view.alpha = HIDDEN_ACTIVE_VIEW_ALPHA
+            }
+        }
+    }
+
+    /**
+     * 确保验证主视图挂载的是存活且已打开的 [GeckoSession]；
+     * 若后台子进程曾被系统回收导致原 Session 自动关闭，则就地重建 Session 与脚本桥，避免 getUserAgent/loadUri 挂死。
+     */
+    private suspend fun ensureMainGeckoSessionAlive(
+        view: GeckoView,
+        context: Context,
+    ): org.mozilla.geckoview.GeckoSession? = withContext(Dispatchers.Main) {
+        if (mainGeckoView !== view) return@withContext null
+        val existing = view.session
+        if (existing != null && existing === mainGeckoSession && existing.isOpen()) {
+            existing.setActive(true)
+            if (geckoBridges[view] == null && mainGeckoInitJob?.isActive != true) {
+                mainGeckoInitJob = bindMainGeckoBridge(context, view, existing, autoStartVerifyOnFinish = false)
+            }
+            if (mainGeckoInitJob?.isActive == true) {
+                withTimeoutOrNull(2_500L) { mainGeckoInitJob?.join() }
+            }
+            if (mainGeckoView === view && mainGeckoSession === existing && existing.isOpen()) {
+                return@withContext existing
+            }
+        }
+        if (mainGeckoView !== view) return@withContext null
+        val currentSession = view.session
+        diagnostics.log("[诊断] 检测到验证 GeckoSession 已关闭(isOpen=${currentSession?.isOpen() == true})，自动重建会话与脚本桥")
+        mainGeckoInitJob?.cancel()
+        geckoBridges.remove(view)?.close()
+        runCatching { currentSession?.close() }
+        val freshSession = createMainGeckoSession(context, view)
+        view.setSession(freshSession)
+        freshSession.setActive(true)
+        mainGeckoSession = freshSession
+        val initJob = bindMainGeckoBridge(context, view, freshSession, autoStartVerifyOnFinish = false)
+        mainGeckoInitJob = initJob
+        withTimeoutOrNull(2_500L) { initJob.join() }
+        if (mainGeckoView === view && mainGeckoSession === freshSession && freshSession.isOpen()) {
+            freshSession
+        } else {
+            null
+        }
     }
 
     /**
@@ -3643,7 +3748,8 @@ class BrowserSession(
             var wasCancelled = false
             var obtainedClearance = false
             try {
-                val session = view.session ?: return@launch
+                val context = attachedActivityContext ?: appContext
+                val session = ensureMainGeckoSessionAlive(view, context) ?: return@launch
                 val stillCurrent = {
                     !store.sessionChanging && generation == store.sessionGeneration &&
                         mainGeckoView === view && mainGeckoSession === session &&
@@ -3653,7 +3759,6 @@ class BrowserSession(
                 if (!stillCurrent()) return@launch
                 attempted = true
                 synchronizeGeckoUserAgent(session, "后台预热", stillCurrent)
-                val context = attachedActivityContext ?: appContext
                 val geckoStale = withContext(Dispatchers.IO) {
                     GeckoManager.cfClearancesFromDb(context)
                 }
@@ -3667,7 +3772,7 @@ class BrowserSession(
                     awaitingSecondFactorLogin ||
                     currentHealthyCfClearance() != null
                 ) return@launch
-                val clearedTargeted = org.linuxdo.android.net.gecko.GeckoManager.clearCfClearanceOnly(context)
+                val clearedTargeted = org.linuxdo.android.net.gecko.GeckoManager.clearCfClearanceOnly(context, stripAuthCookies = true)
                 if (!clearedTargeted) {
                     runCatching { geckoBridges[view]?.clearCfClearance() }
                     diagnostics.log("后台预热定点清理 Gecko 旧 cf_clearance 失败，按旧值基线判定 ($reason)")
@@ -3686,6 +3791,7 @@ class BrowserSession(
                         "${GeckoManager.runtimeNetworkSummary(context)})",
                 )
                 view.alpha = HIDDEN_ACTIVE_VIEW_ALPHA
+                session.setActive(true)
                 view.session?.stop()
                 view.session?.loadUri("${Config.BASE_URL}$CF_CHALLENGE_PATH")
 
@@ -3798,14 +3904,19 @@ class BrowserSession(
         verificationStartedAt = SystemClock.elapsedRealtime()
         verifyProbeJob = scope.launch(Dispatchers.Main) {
             val generation = store.sessionGeneration
-            val session = view.session ?: return@launch
-            val stillCurrent = {
+            val context = attachedActivityContext ?: appContext
+            var stillCurrent = {
                 !store.sessionChanging && generation == store.sessionGeneration &&
-                    mainGeckoView === view && mainGeckoSession === session && verifyPhase == VerifyPhase.RUNNING
+                    mainGeckoView === view && verifyPhase == VerifyPhase.RUNNING
             }
             try {
+                val session = ensureMainGeckoSessionAlive(view, context) ?: throw IllegalStateException("mainGeckoSession unavailable")
+                stillCurrent = {
+                    !store.sessionChanging && generation == store.sessionGeneration &&
+                        mainGeckoView === view && mainGeckoSession === session && verifyPhase == VerifyPhase.RUNNING
+                }
+                if (!stillCurrent()) return@launch
                 synchronizeGeckoUserAgent(session, "常规安全验证", stillCurrent)
-                val context = attachedActivityContext ?: appContext
                 GeckoManager.getOrCreateRuntime(context)
                 runCatching { geckoBridges[view]?.stopPreclearanceAssist() }
                 session.stop()
@@ -3814,7 +3925,7 @@ class BrowserSession(
                 }
                 if (!stillCurrent()) return@launch
                 verifyStaleClearances = verifyStaleClearances + geckoStale + setOfNotNull(verificationClearance)
-                val clearedTargeted = GeckoManager.clearCfClearanceOnly(context)
+                val clearedTargeted = GeckoManager.clearCfClearanceOnly(context, stripAuthCookies = true)
                 if (!clearedTargeted) {
                     runCatching { geckoBridges[view]?.clearCfClearance() }
                     diagnostics.log("验证页定点清理 Gecko 旧 cf_clearance 失败，继续以旧值为基线判定新签发")
@@ -3825,6 +3936,7 @@ class BrowserSession(
                         "定点清旧cf_clearance=${if (clearedTargeted) "成功(保留信誉Cookie)" else "回退基线"}, " +
                         "${GeckoManager.runtimeNetworkSummary(context)})",
                 )
+                session.setActive(true)
                 session.loadUri("${Config.BASE_URL}$CF_CHALLENGE_PATH")
                 runVerifyProbe(view)
             } catch (cancelled: CancellationException) {
@@ -4052,10 +4164,10 @@ class BrowserSession(
                 GeckoManager.refreshNetworkSettings(context)
                 resetVerifyPageFlags()
                 verificationStartedAt = SystemClock.elapsedRealtime()
-                view.session?.let { session ->
-                    session.stop()
-                    session.loadUri("${Config.BASE_URL}$CF_CHALLENGE_PATH")
-                }
+                val session = ensureMainGeckoSessionAlive(view, context) ?: return@launch
+                if (verifyPhase != VerifyPhase.RUNNING || mainGeckoView !== view) return@launch
+                session.stop()
+                session.loadUri("${Config.BASE_URL}$CF_CHALLENGE_PATH")
             }
             return
         }
@@ -4678,8 +4790,9 @@ class BrowserSession(
         verifyDohSwitchUsed = false
         verifyLoadErrorDohSwitchCount = 0
         verifyProxyErrorRetried = false
+        verifyProcessCrashRetried = false
         store.clearCookie(Config.CF_CLEARANCE_COOKIE)
-        mainGeckoSession?.setActive(true)
+        mainGeckoSession?.takeIf { it.isOpen() }?.setActive(true)
 
         if (view == null) {
             // 验证页视图尚未挂载，attach() 完成后会自动加载
@@ -4698,7 +4811,7 @@ class BrowserSession(
                 verifyProbeJob?.cancel()
                 verifyProbeJob = scope.launch(Dispatchers.Main) { runVerifyProbe(view) }
             }
-        } else if (mainGeckoInitJob?.isActive != true) {
+        } else if (!(mainGeckoInitJob?.isActive == true && mainGeckoBridgeAutoStartVerify)) {
             val edgeDegraded = isDohEdgeDegradedProvider?.invoke() == true
             val shouldSwitchOnManualRetry = forceReload && (prevRetrySwitchEligible || edgeDegraded)
             val shouldSwitchAfterSilentTimeout = !forceReload && (silentTimedOutNeedsDohSwitch || edgeDegraded)
@@ -4831,7 +4944,7 @@ class BrowserSession(
                 scope.launch(Dispatchers.Main) { runCatching { bridge.stopPreclearanceAssist() } }
             }
         }
-        mainGeckoSession?.let { session ->
+        mainGeckoSession?.takeIf { it.isOpen() }?.let { session ->
             runCatching {
                 session.stop()
                 session.loadUri("about:blank")
@@ -5030,8 +5143,8 @@ class BrowserSession(
                     "静默补签: 定点准备目标会话 Cookie 失败，回退定点清理 cf_clearance=${if (fallbackCleared) "成功" else "失败(按旧值基线判定)"}",
                 )
             }
-        } else if (GeckoManager.clearCfClearanceOnly(context)) {
-            diagnostics.log("静默补签: 已定点清理 Gecko 旧 cf_clearance（保留 __cf_bm/_cfuvid 信誉 Cookie）")
+        } else if (GeckoManager.clearCfClearanceOnly(context, stripAuthCookies = true)) {
+            diagnostics.log("静默补签: 已定点清理 Gecko 旧 cf_clearance 并隔离登录态（保留 __cf_bm/_cfuvid 信誉 Cookie）")
         } else {
             diagnostics.log("静默补签: 定点清理 Gecko 旧 cf_clearance 失败，仅按旧值基线判定")
         }
@@ -5045,8 +5158,7 @@ class BrowserSession(
             }
             val confirmedView = withContext(Dispatchers.Main) {
                 if (!isTargetSpecific && !captureExternalStream && authGeckoView == null &&
-                    verifyPhase != VerifyPhase.RUNNING && mainGeckoView === attachedMainView &&
-                    mainGeckoView?.session != null
+                    verifyPhase != VerifyPhase.RUNNING && mainGeckoView === attachedMainView
                 ) attachedMainView else null
             }
             if (confirmedView != null) {
@@ -5375,6 +5487,8 @@ class BrowserSession(
         var silentDohRetried = false
 
         try {
+            val aliveSession = ensureMainGeckoSessionAlive(view, context)
+                ?: throw IllegalStateException("mainGeckoSession unavailable")
             val earlyPromoted = withContext(Dispatchers.Main) {
                 if (generation != store.sessionGeneration || store.sessionChanging) throw CancellationException("会话已切换")
                 if (verifyPhase == VerifyPhase.RUNNING) return@withContext true
@@ -5391,7 +5505,8 @@ class BrowserSession(
                     promotableReady = true,
                     reason = reason,
                 )
-                val session = view.session ?: throw IllegalStateException("mainGeckoSession unavailable")
+                val session = view.session?.takeIf { it === aliveSession && it.isOpen() }
+                    ?: throw IllegalStateException("mainGeckoSession unavailable")
                 session.setActive(true)
                 synchronizeGeckoUserAgent(session, "静默补签(离屏真实视口)") {
                     generation == store.sessionGeneration && !store.sessionChanging && verifyPhase != VerifyPhase.RUNNING
@@ -5439,6 +5554,7 @@ class BrowserSession(
                             diagnostics.log("离屏静默遇连接异常 [$errCat/$errCode]，已切换 DoH「${switched.first}」重试")
                             deadline = minOf(hardDeadline, maxOf(deadline, SystemClock.elapsedRealtime() + 8_000L))
                             delay(VERIFY_RETRY_DOH_SWITCH_DELAY_MS)
+                            val retrySession = ensureMainGeckoSessionAlive(view, context)
                             val relaunched = withContext(Dispatchers.Main) {
                                 if (generation != store.sessionGeneration || store.sessionChanging) {
                                     throw CancellationException("会话已切换")
@@ -5446,7 +5562,7 @@ class BrowserSession(
                                 if (verifyPhase == VerifyPhase.RUNNING) {
                                     promotedInFlight = true
                                     false
-                                } else if (mainGeckoView !== view) {
+                                } else if (mainGeckoView !== view || retrySession == null || !retrySession.isOpen()) {
                                     false
                                 } else {
                                     silentMainLoadFailed = false
@@ -5454,10 +5570,9 @@ class BrowserSession(
                                     silentMainLoadErrorCode = 0
                                     silentMainPageLoaded = false
                                     resetPreclearanceForNewDocument()
-                                    view.session?.let { session ->
-                                        session.stop()
-                                        session.loadUri(loadTargetUrl)
-                                    }
+                                    retrySession.setActive(true)
+                                    retrySession.stop()
+                                    retrySession.loadUri(loadTargetUrl)
                                     true
                                 }
                             }
@@ -5649,8 +5764,10 @@ class BrowserSession(
                         clearPromotableChallenge(unloadSession = false)
                         runCatching {
                             geckoBridges[view]?.stopPreclearanceAssist()
-                            view.session?.stop()
-                            view.session?.loadUri("about:blank")
+                            view.session?.takeIf { it.isOpen() }?.apply {
+                                stop()
+                                loadUri("about:blank")
+                            }
                         }
                         _silentVerifyUiState.value = SilentVerifyUiState()
                         onSilentChallengeCleared?.invoke()
@@ -5680,8 +5797,10 @@ class BrowserSession(
                         clearPromotableChallenge(unloadSession = false)
                         runCatching {
                             geckoBridges[view]?.stopPreclearanceAssist()
-                            view.session?.stop()
-                            view.session?.loadUri("about:blank")
+                            view.session?.takeIf { it.isOpen() }?.apply {
+                                stop()
+                                loadUri("about:blank")
+                            }
                         }
                         _silentVerifyUiState.value = SilentVerifyUiState(
                             phase = SilentVerifyPhase.NEEDS_MANUAL,
@@ -5696,8 +5815,10 @@ class BrowserSession(
                         clearPromotableChallenge(unloadSession = false)
                         runCatching {
                             geckoBridges[view]?.stopPreclearanceAssist()
-                            view.session?.stop()
-                            view.session?.loadUri("about:blank")
+                            view.session?.takeIf { it.isOpen() }?.apply {
+                                stop()
+                                loadUri("about:blank")
+                            }
                         }
                         if (_silentVerifyUiState.value.phase != SilentVerifyPhase.NEEDS_MANUAL) {
                             _silentVerifyUiState.value = SilentVerifyUiState()
@@ -5731,19 +5852,18 @@ class BrowserSession(
                 return@launch
             }
             val sitekey = store.getPublicTurnstileSitekey() ?: return@launch
-            val preCheck = withContext(Dispatchers.Main) {
+            val preCheckView = withContext(Dispatchers.Main) {
                 if (verifyPhase == VerifyPhase.RUNNING || authGeckoView != null || isInCfMode ||
                     awaitingSecondFactorLogin || silentMainActive || promotableChallengeActive
                 ) {
                     return@withContext null
                 }
                 val view = mainGeckoView ?: return@withContext null
-                val session = view.session ?: return@withContext null
                 val cookies = store.syncFromWebView()
                 if (!cookies.containsKey(Config.SESSION_COOKIE)) return@withContext null
                 val existingClearances = store.cfClearancesForVerification()
                 if (existingClearances.isEmpty()) return@withContext null
-                view to session
+                view
             } ?: return@launch
 
             val nowBeforeLock = SystemClock.elapsedRealtime()
@@ -5767,26 +5887,23 @@ class BrowserSession(
                     return@withLock
                 }
 
-                val target = withContext(Dispatchers.Main) {
+                val view = withContext(Dispatchers.Main) {
                     if (verifyPhase == VerifyPhase.RUNNING || authGeckoView != null || isInCfMode ||
                         awaitingSecondFactorLogin || silentMainActive || promotableChallengeActive
                     ) {
                         return@withContext null
                     }
-                    val view = mainGeckoView ?: return@withContext null
-                    val session = view.session ?: return@withContext null
-                    if (view !== preCheck.first || session !== preCheck.second) return@withContext null
+                    val currentView = mainGeckoView ?: return@withContext null
+                    if (currentView !== preCheckView) return@withContext null
                     if (!store.syncFromWebView().containsKey(Config.SESSION_COOKIE)) return@withContext null
-                    view to session
+                    currentView
                 } ?: return@withLock
 
-                val view = target.first
-                val session = target.second
-                lastLightweightTurnstileAtElapsed = nowLocked
+                val session = ensureMainGeckoSessionAlive(view, context) ?: return@withLock
                 val startedAt = nowLocked
                 val staleClearances = withContext(Dispatchers.Main) { store.cfClearancesForVerification() }.toMutableSet()
                 staleClearances.addAll(GeckoManager.liveCfClearances(context))
-                GeckoManager.clearCfClearanceOnly(context)
+                GeckoManager.clearCfClearanceOnly(context, stripAuthCookies = true)
 
                 val bootstrapUrl = "${Config.BASE_URL}$AUTH_BOOTSTRAP_PATH"
                 var candidateClearance: String? = null
@@ -5795,7 +5912,8 @@ class BrowserSession(
                 try {
                     val prepared = withContext(Dispatchers.Main) {
                         if (generation != store.sessionGeneration || store.sessionChanging ||
-                            verifyPhase == VerifyPhase.RUNNING || mainGeckoView !== view || view.session !== session
+                            verifyPhase == VerifyPhase.RUNNING || mainGeckoView !== view ||
+                            view.session !== session || !session.isOpen()
                         ) {
                             return@withContext false
                         }
@@ -5810,9 +5928,10 @@ class BrowserSession(
                         synchronizeGeckoUserAgent(session, "切网轻量预签") {
                             generation == store.sessionGeneration && !store.sessionChanging && verifyPhase != VerifyPhase.RUNNING
                         }
-                        if (verifyPhase == VerifyPhase.RUNNING || mainGeckoView !== view) {
+                        if (verifyPhase == VerifyPhase.RUNNING || mainGeckoView !== view || !session.isOpen()) {
                             false
                         } else {
+                            lastLightweightTurnstileAtElapsed = SystemClock.elapsedRealtime()
                             diagnostics.log(
                                 "[Preclearance] $reason 开始轻量同源预签 ($AUTH_BOOTSTRAP_PATH, 排除旧凭据 ${staleClearances.size} 枚, " +
                                     "${GeckoManager.runtimeNetworkSummary(context)})",
@@ -5960,8 +6079,10 @@ class BrowserSession(
                             clearPromotableChallenge(unloadSession = false)
                             runCatching {
                                 geckoBridges[view]?.stopPreclearanceAssist()
-                                session.stop()
-                                session.loadUri("about:blank")
+                                mainGeckoSession?.takeIf { it.isOpen() }?.apply {
+                                    stop()
+                                    loadUri("about:blank")
+                                }
                             }
                         }
                     }
@@ -6061,6 +6182,44 @@ class BrowserSession(
     suspend fun logCookieInventory(stage: String) {
         val inventory = withContext(Dispatchers.Main) { runCatching { store.cookieInventory() }.getOrElse { "读取失败: ${it.javaClass.simpleName}" } }
         diagnostics.log("[诊断] Cookie清单($stage): $inventory")
+    }
+
+    /** 回前台时若验证 GeckoSession 仍存活则恢复活跃优先级；若已因后台回收关闭，保持惰性等待按需重建。 */
+    fun onAppForeground() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch(Dispatchers.Main) { onAppForeground() }
+            return
+        }
+        mainGeckoSession?.takeIf { it.isOpen() }?.let { session ->
+            runCatching { session.setActive(true) }
+        }
+    }
+
+    /** 退后台时停用空闲验证 GeckoSession，减少后台进程唤醒与内存占用。 */
+    fun onAppBackground() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch(Dispatchers.Main) { onAppBackground() }
+            return
+        }
+        if (verifyPhase != VerifyPhase.RUNNING && !silentMainActive && !promotableChallengeActive && authGeckoView == null) {
+            runCatching { mainGeckoSession?.takeIf { it.isOpen() }?.setActive(false) }
+        }
+    }
+
+    /** 系统内存告警时清理停泊的非活跃挑战页并停用空闲 GeckoSession，避免后台被 LOW_MEMORY 连带回收。 */
+    fun onTrimMemory(level: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch(Dispatchers.Main) { onTrimMemory(level) }
+            return
+        }
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
+            verifyPhase != VerifyPhase.RUNNING && !silentMainActive
+        ) {
+            clearPromotableChallenge(unloadSession = true)
+            if (authGeckoView == null) {
+                runCatching { mainGeckoSession?.takeIf { it.isOpen() }?.setActive(false) }
+            }
+        }
     }
 
     @Volatile private var environmentLogged = false

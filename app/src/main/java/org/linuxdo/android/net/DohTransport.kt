@@ -32,9 +32,24 @@ internal class DohNoReplayInterceptor : Interceptor {
         chain.proceed(dohRequestWithoutReplay(chain.request()))
 }
 
+private val NATIVE_CONNECT_ERROR_TOKENS = listOf(
+    "connection_failed",
+    "connect_refused",
+    "connect_unreachable",
+    "connect_reset",
+    "read_eof",
+    "read_reset",
+    "read_broken_pipe",
+    "write_broken_pipe",
+    "write_reset",
+)
+
 internal fun normalizeNativeConnectFailure(error: IOException): IOException {
-    if (error.javaClass == IOException::class.java && error.message?.contains("connection_failed") == true) {
-        return ConnectException(error.message).apply { initCause(error) }
+    val msg = error.message
+    if (error.javaClass == IOException::class.java && msg != null &&
+        NATIVE_CONNECT_ERROR_TOKENS.any { msg.contains(it) }
+    ) {
+        return ConnectException(msg).apply { initCause(error) }
     }
     return error
 }
@@ -67,6 +82,9 @@ class DohTransport(
     private val lock = Any()
     private var closed = false
     private val sockets = mutableSetOf<RustSocket>()
+
+    internal val profileHandle: Long
+        get() = synchronized(lock) { if (closed) 0L else profile }
 
     val dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {

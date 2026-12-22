@@ -536,11 +536,18 @@ class GeckoAuthBridge private constructor(
             sendCookieControlCommand(context, JSONObject().put("command", "clearSiteCookies"))
                 ?.optBoolean("value", false) == true
 
-        /** 仅定点清除主站默认容器中的 cf_clearance，保留 __cf_bm / _cfuvid 等信誉 Cookie 与登录态。 */
-        suspend fun clearMainSiteCfClearance(context: Context, onlyValues: Collection<String> = emptyList()): Boolean {
+        /** 仅定点清除主站默认容器中的 cf_clearance（可选顺带剥离 _t/_forum_session），保留 __cf_bm / _cfuvid 等信誉 Cookie。 */
+        suspend fun clearMainSiteCfClearance(
+            context: Context,
+            onlyValues: Collection<String> = emptyList(),
+            stripAuthCookies: Boolean = false,
+        ): Boolean {
             val payload = JSONObject().put("command", "clearCfClearance")
             if (onlyValues.isNotEmpty()) {
                 payload.put("onlyValues", JSONArray(onlyValues.toList()))
+            }
+            if (stripAuthCookies) {
+                payload.put("stripAuthCookies", true)
             }
             return sendCookieControlCommand(context, payload)?.optBoolean("value", false) == true
         }

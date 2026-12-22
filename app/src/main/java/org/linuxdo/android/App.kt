@@ -13,6 +13,8 @@ import coil.decode.SvgDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import java.io.File
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import org.linuxdo.android.data.Diagnostics
 import org.linuxdo.android.data.AccountManager
 import org.linuxdo.android.data.DraftStore
@@ -145,6 +147,13 @@ class App : Application(), ImageLoaderFactory {
     }
 
     override fun newImageLoader(): ImageLoader = container.imageLoader
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::container.isInitialized) {
+            container.onTrimMemory(level)
+        }
+    }
 }
 
 class AppContainer(context: Context) {
@@ -316,14 +325,29 @@ class AppContainer(context: Context) {
         silentRevalidate = { reason -> browser.clearChallenge(reason) },
     )
 
+    private val systemFallbackImageClient: okhttp3.OkHttpClient by lazy {
+        org.linuxdo.android.net.buildCookielessSystemImageClient()
+    }
+
     val imageLoader: ImageLoader = ImageLoader.Builder(context)
         .callFactory(imageCallFactory)
         .components {
+            add(
+                org.linuxdo.android.net.RustEchImageFetcher.Factory(
+                    coordinator = dohCoordinator,
+                    anycastPool = anycastPool,
+                    sessionStore = sessionStore,
+                    userAgentProvider = { userAgent },
+                    systemFallbackClientProvider = { systemFallbackImageClient },
+                    diagnostics = diagnostics,
+                ),
+            )
             if (Build.VERSION.SDK_INT >= 28) {
                 add(ImageDecoderDecoder.Factory(enforceMinimumFrameDelay = true))
             } else {
                 add(GifDecoder.Factory(enforceMinimumFrameDelay = true))
             }
+            add(StaticModernImageDecoderFactory())
             add(SvgDecoder.Factory())
         }
         .memoryCache {
@@ -427,6 +451,9 @@ class AppContainer(context: Context) {
             fallbackVerificationToActiveProxyOrVpn(reason)
         }
         DohTransport.onVpnBypassDenied = { networkMonitor.noteVpnBypassRejected() }
+        sessionStore.onDeferredSessionDeletion = { generation, sentTokenHash, source, path ->
+            topicRepository.scheduleDeferredSessionVerification(generation, sentTokenHash, source, path)
+        }
         anycastPool.boundNetworkProvider = { networkMonitor.activePhysicalNetwork(sessionStore.isDohForceOverProxyEnabled()) }
         anycastPool.onBypassDenied = { networkMonitor.noteVpnBypassRejected() }
         dohCoordinator.onEpochChanged = { epoch ->
@@ -525,6 +552,21 @@ class AppContainer(context: Context) {
     fun onAppBackground() {
         backgroundSince = android.os.SystemClock.elapsedRealtime()
         dohCoordinator.setAppForeground(false)
+        browser.onAppBackground()
+        org.linuxdo.android.ui.screen.MiniAppSessionPool.trimIdleOnBackground()
+    }
+
+    /** 响应系统内存裁剪等级，回收后台空闲 Gecko / 小程序与图片内存缓存。 */
+    fun onTrimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                browser.onTrimMemory(level)
+                org.linuxdo.android.ui.screen.MiniAppSessionPool.trimIdleOnBackground()
+            }
+        }
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            runCatching { imageLoader.memoryCache?.clear() }
+        }
     }
 
     /**
@@ -534,6 +576,7 @@ class AppContainer(context: Context) {
     fun onAppForeground() {
         org.linuxdo.android.data.ApiQuotaPool.markAppForeground()
         dohCoordinator.setAppForeground(true)
+        browser.onAppForeground()
         val since = backgroundSince
         backgroundSince = 0L
         if (since == 0L) return
@@ -662,6 +705,118 @@ private fun installCrashHandler(context: Context, diagnostics: Diagnostics) {
         } finally {
             defaultHandler?.uncaughtException(thread, throwable)
         }
+    }
+}
+
+/**
+ * 静态 AVIF (Android 12+) 与静态 HEIF/HEIC (Android 9+) 原生 ImageDecoder 解码器：
+ * Coil 2.7.0 的 ImageDecoderDecoder 仅触发动图分支，静态 AVIF 原图会落入 BitmapFactory 导致加载失败。
+ */
+private class StaticModernImageDecoderFactory : coil.decode.Decoder.Factory {
+    override fun create(
+        result: coil.fetch.SourceResult,
+        options: coil.request.Options,
+        imageLoader: ImageLoader,
+    ): coil.decode.Decoder? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val peek = result.source.source().peek()
+        if (!peek.request(12L)) return null
+        val header = ByteArray(64)
+        var totalRead = 0
+        while (totalRead < header.size) {
+            val read = peek.read(header, totalRead, header.size - totalRead)
+            if (read <= 0) break
+            totalRead += read
+        }
+        if (totalRead < 12) return null
+        if (header[4] != 'f'.code.toByte() ||
+            header[5] != 't'.code.toByte() ||
+            header[6] != 'y'.code.toByte() ||
+            header[7] != 'p'.code.toByte()
+        ) {
+            return null
+        }
+        val boxSize = ((header[0].toInt() and 0xFF) shl 24) or
+            ((header[1].toInt() and 0xFF) shl 16) or
+            ((header[2].toInt() and 0xFF) shl 8) or
+            (header[3].toInt() and 0xFF)
+        val effectiveLen = if (boxSize in 12..totalRead) boxSize else totalRead
+        val brands = buildList {
+            add(String(header, 8, 4, Charsets.US_ASCII))
+            var offset = 16
+            while (offset + 4 <= effectiveLen) {
+                add(String(header, offset, 4, Charsets.US_ASCII))
+                offset += 4
+            }
+        }
+        val isAvif = brands.any { it == "avif" || it == "avis" }
+        val isHeif = brands.any {
+            it == "heic" || it == "heix" || it == "hevc" || it == "hevx" || it == "heim" || it == "heis"
+        }
+        val supported = (isAvif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) ||
+            (isHeif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+        return if (supported) StaticModernDecoder(result.source, options) else null
+    }
+}
+
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
+private class StaticModernDecoder(
+    private val source: coil.decode.ImageSource,
+    private val options: coil.request.Options,
+) : coil.decode.Decoder {
+    override suspend fun decode(): coil.decode.DecodeResult = source.use { imageSource ->
+        val file = imageSource.file().toFile()
+        val decoderSource = android.graphics.ImageDecoder.createSource(file)
+        var isSampled = false
+        val drawable = android.graphics.ImageDecoder.decodeDrawable(decoderSource) { decoder, info, _ ->
+            val srcW = info.size.width
+            val srcH = info.size.height
+            if (srcW > 0 && srcH > 0) {
+                val dstW = (options.size.width as? coil.size.Dimension.Pixels)?.px ?: srcW
+                val dstH = (options.size.height as? coil.size.Dimension.Pixels)?.px ?: srcH
+                var scale = coil.decode.DecodeUtils.computeSizeMultiplier(
+                    srcWidth = srcW,
+                    srcHeight = srcH,
+                    dstWidth = dstW,
+                    dstHeight = dstH,
+                    scale = options.scale,
+                )
+                if (options.allowInexactSize) {
+                    scale = scale.coerceAtMost(1.0)
+                }
+                val maxDim = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 8192.0 else 4096.0
+                if (srcW * scale > maxDim) {
+                    scale = minOf(scale, maxDim / srcW)
+                }
+                if (srcH * scale > maxDim) {
+                    scale = minOf(scale, maxDim / srcH)
+                }
+                val estPixels = (srcW * scale) * (srcH * scale)
+                if (estPixels > 16_000_000.0) {
+                    scale *= sqrt(16_000_000.0 / estPixels)
+                }
+                val targetW = (srcW * scale).roundToInt().coerceAtLeast(1)
+                val targetH = (srcH * scale).roundToInt().coerceAtLeast(1)
+                isSampled = targetW < srcW || targetH < srcH
+                if (targetW != srcW || targetH != srcH) {
+                    decoder.setTargetSize(targetW, targetH)
+                }
+            }
+            val useHardware = options.config == android.graphics.Bitmap.Config.HARDWARE
+            decoder.allocator = if (useHardware) {
+                android.graphics.ImageDecoder.ALLOCATOR_DEFAULT
+            } else {
+                android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+            decoder.memorySizePolicy = if (options.allowRgb565) {
+                android.graphics.ImageDecoder.MEMORY_POLICY_LOW_RAM
+            } else {
+                android.graphics.ImageDecoder.MEMORY_POLICY_DEFAULT
+            }
+            options.colorSpace?.let { decoder.setTargetColorSpace(it) }
+            decoder.isUnpremultipliedRequired = !options.premultipliedAlpha
+        }
+        coil.decode.DecodeResult(drawable = drawable, isSampled = isSampled)
     }
 }
 

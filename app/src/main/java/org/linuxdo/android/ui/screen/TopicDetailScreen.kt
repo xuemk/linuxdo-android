@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInWindow
@@ -111,6 +112,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -163,11 +167,17 @@ import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -187,11 +197,17 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.LruCache
@@ -212,7 +228,10 @@ import coil.compose.AsyncImagePainter
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
 import coil.decode.SvgDecoder
+import coil.imageLoader
+import coil.request.CachePolicy
 import coil.request.ImageRequest
+import coil.size.Precision
 import coil.size.Size
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -222,6 +241,9 @@ import java.nio.charset.StandardCharsets
 import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
 import org.jsoup.Jsoup
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -231,6 +253,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -277,6 +300,8 @@ import org.linuxdo.android.ui.html.isDownloadableAttachmentUrl
 import org.linuxdo.android.ui.html.isImageLinkUrl
 import org.linuxdo.android.net.IMAGE_AUTO_RETRY_LIMIT
 import org.linuxdo.android.net.HttpHeaderUtils
+import org.linuxdo.android.net.NativeFetchProgressListener
+import org.linuxdo.android.net.RustEchImageFetcher
 import org.linuxdo.android.net.SiteImageGateInterceptor
 import org.linuxdo.android.net.awaitImageRetrySlot
 import org.linuxdo.android.net.isTransientImageError
@@ -9817,14 +9842,22 @@ fun ImageViewer(
                             .clickable(enabled = !saving) {
                                 saving = true
                                 scope.launch {
-                                    var msg = saveMediaToPublicStorage(
-                                        context = context,
-                                        url = currentItem.url,
-                                        suggestedName = null,
-                                        asImage = true,
-                                    )
-                                    // 若大图下载保存失败，且存在预览图，自动降级保存当前已缓存的预览图
-                                    if (msg.startsWith("保存失败") && !currentItem.previewUrl.isNullOrBlank() && currentItem.previewUrl != currentItem.url) {
+                                    val saveCandidates = buildViewerOriginalCandidates(currentItem)
+                                    var msg = "保存失败"
+                                    for (candidateUrl in saveCandidates) {
+                                        msg = saveMediaToPublicStorage(
+                                            context = context,
+                                            url = candidateUrl,
+                                            suggestedName = null,
+                                            asImage = true,
+                                        )
+                                        if (!msg.startsWith("保存失败")) break
+                                    }
+                                    // 若大图所有候选地址均下载保存失败，且存在未尝试过的预览图，自动降级保存当前预览图
+                                    if (msg.startsWith("保存失败") &&
+                                        !currentItem.previewUrl.isNullOrBlank() &&
+                                        currentItem.previewUrl !in saveCandidates
+                                    ) {
                                         msg = saveMediaToPublicStorage(
                                             context = context,
                                             url = currentItem.previewUrl,
@@ -9866,6 +9899,381 @@ fun ImageViewer(
     onDismiss = onDismiss,
 )
 
+private const val HD_VIEWPORT_MAX_DECODE_DIM = 3072
+private const val HD_VIEWPORT_MAX_DECODE_PIXELS = 8_000_000L
+private val OPTIMIZED_SIZE_SUFFIX_REGEX = Regex("_\\d+_\\d+x\\d+(?=\\.[a-zA-Z0-9]+$)")
+
+/**
+ * 构造查看大图/保存原图的多路有序候选地址（对齐 Fluxdo 原图策略并兼容历史错误 CDN 缓存链接）：
+ * 1. 把误写的 `cdn.ldstatic.com/uploads/default/...` 纠偏回源站 `linux.do`；
+ * 2. 若站点同时配了 `s3CdnUrl`，互为兜底生成 `s3Cdn/original/...` 与 `linux.do/uploads/default/original/...`；
+ * 3. 从 `/optimized/..._2_WxH.ext` 预览图反推 `/original/....ext`。
+ */
+private fun buildViewerOriginalCandidates(item: ImageViewerItem): List<String> {
+    val primary = item.url.trim()
+    if (primary.isBlank()) {
+        return listOfNotNull(item.previewUrl?.trim()?.takeIf { it.isNotBlank() })
+    }
+    if (!primary.startsWith("http://", ignoreCase = true) && !primary.startsWith("https://", ignoreCase = true)) {
+        return listOf(primary)
+    }
+    val primaryHttp = primary.toHttpUrlOrNull()
+    val cdnHost = (Config.cdnUrl ?: Config.DEFAULT_CDN_URL).toHttpUrlOrNull()?.host
+    val s3Cdn = Config.s3CdnUrl?.trimEnd('/')?.takeIf { it.startsWith("https://", ignoreCase = true) }
+    val s3CdnHost = s3Cdn?.toHttpUrlOrNull()?.host
+
+    fun normalizeLegacyCdnUpload(rawUrl: String): String {
+        val parsed = rawUrl.toHttpUrlOrNull() ?: return rawUrl
+        return if (cdnHost != null &&
+            parsed.host.equals(cdnHost, ignoreCase = true) &&
+            parsed.encodedPath.startsWith("/uploads/default/")
+        ) {
+            parsed.newBuilder()
+                .scheme("https")
+                .host(Config.HOST)
+                .port(443)
+                .build()
+                .toString()
+        } else {
+            rawUrl
+        }
+    }
+
+    val normalizedPrimary = normalizeLegacyCdnUpload(primary)
+    val normalizedHttp = normalizedPrimary.toHttpUrlOrNull()
+    val s3FromOriginal = if (s3Cdn != null &&
+        normalizedHttp != null &&
+        normalizedHttp.host.equals(Config.HOST, ignoreCase = true) &&
+        normalizedHttp.encodedPath.startsWith("/uploads/default/original/")
+    ) {
+        val subPath = normalizedHttp.encodedPath.removePrefix("/uploads/default")
+        val query = normalizedHttp.encodedQuery?.let { "?$it" }.orEmpty()
+        "$s3Cdn$subPath$query"
+    } else null
+
+    val previewTrimmed = item.previewUrl?.trim()?.takeIf { it.isNotBlank() }
+    val previewHttp = previewTrimmed?.toHttpUrlOrNull()
+    val previewOnS3Cdn = previewHttp != null && s3CdnHost != null && previewHttp.host.equals(s3CdnHost, ignoreCase = true)
+    val derivedFromPreview = if (previewTrimmed != null && previewTrimmed.contains("/optimized/")) {
+        val candidate = previewTrimmed
+            .replaceFirst("/optimized/", "/original/")
+            .replace(OPTIMIZED_SIZE_SUFFIX_REGEX, "")
+        if (candidate != previewTrimmed) normalizeLegacyCdnUpload(candidate) else null
+    } else null
+
+    return buildList {
+        if (s3FromOriginal != null && previewOnS3Cdn) {
+            add(s3FromOriginal)
+            add(normalizedPrimary)
+        } else {
+            add(normalizedPrimary)
+            if (s3FromOriginal != null) add(s3FromOriginal)
+        }
+        if (derivedFromPreview != null) add(derivedFromPreview)
+        add(primary)
+    }.distinct()
+}
+
+private fun needsHighResModernDecode(url: String): Boolean {
+    val clean = url.substringBefore('?').substringBefore('#')
+    val lastSegment = clean.substringAfterLast('/')
+    val ext = if ('.' in lastSegment) lastSegment.substringAfterLast('.').lowercase() else ""
+    return ext in setOf("avif", "heic", "heif") ||
+        ext.isEmpty() ||
+        ext !in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "ico")
+}
+
+private fun formatViewerImageError(error: Throwable?): String = when (error) {
+    is org.linuxdo.android.net.RustImageHttpException -> "服务器返回 HTTP ${error.statusCode}"
+    is coil.network.HttpException -> "服务器返回 HTTP ${error.response.code}"
+    is SiteImageGateInterceptor.ThrottledException -> error.message?.takeIf { it.isNotBlank() } ?: "请求暂时受限"
+    is java.net.SocketTimeoutException -> "加载超时，请检查网络"
+    is java.io.IOException -> "网络连接异常"
+    else -> error?.message?.takeIf { it.isNotBlank() && it.length <= 42 } ?: "图片解码或加载失败"
+}
+
+private data class HdRegionTile(
+    val bitmap: ImageBitmap,
+    val srcRect: android.graphics.Rect,
+    val sampleSize: Int,
+)
+
+/**
+ * 原生无损区域解码封装：将 Coil 磁盘原图交给 Android BitmapRegionDecoder 按可见视口切片解码，
+ * 避免整张超长/超大图直接塞进纹理内存触发模糊降采样、OOM 或黑屏。
+ */
+private class HdRegionImageSource(
+    private val decoder: BitmapRegionDecoder,
+    private val rawWidth: Int,
+    private val rawHeight: Int,
+    private val rotationDegrees: Int,
+) {
+    val displayWidth: Int = if (rotationDegrees == 90 || rotationDegrees == 270) rawHeight else rawWidth
+    val displayHeight: Int = if (rotationDegrees == 90 || rotationDegrees == 270) rawWidth else rawHeight
+
+    private val lock = Any()
+    @Volatile private var recycled = false
+
+    fun decodeViewportTile(displayRect: android.graphics.Rect, sampleSize: Int): HdRegionTile? {
+        val left = displayRect.left.coerceIn(0, displayWidth)
+        val top = displayRect.top.coerceIn(0, displayHeight)
+        val right = displayRect.right.coerceIn(left, displayWidth)
+        val bottom = displayRect.bottom.coerceIn(top, displayHeight)
+        if (right - left < 2 || bottom - top < 2) return null
+
+        val rawRect = when (rotationDegrees) {
+            90 -> android.graphics.Rect(top, rawHeight - right, bottom, rawHeight - left)
+            180 -> android.graphics.Rect(rawWidth - right, rawHeight - bottom, rawWidth - left, rawHeight - top)
+            270 -> android.graphics.Rect(rawWidth - bottom, left, rawWidth - top, right)
+            else -> android.graphics.Rect(left, top, right, bottom)
+        }
+        rawRect.left = rawRect.left.coerceIn(0, rawWidth)
+        rawRect.top = rawRect.top.coerceIn(0, rawHeight)
+        rawRect.right = rawRect.right.coerceIn(rawRect.left, rawWidth)
+        rawRect.bottom = rawRect.bottom.coerceIn(rawRect.top, rawHeight)
+        if (rawRect.width() < 2 || rawRect.height() < 2) return null
+
+        val effectiveSample = sampleSize.coerceAtLeast(1)
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = effectiveSample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = synchronized(lock) {
+            if (recycled) null else runCatching { decoder.decodeRegion(rawRect, options) }.getOrNull()
+        } ?: return null
+
+        val finalBitmap = if (rotationDegrees != 0) {
+            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            val rotated = runCatching {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            }.getOrNull()
+            if (rotated != null && rotated !== decoded) {
+                decoded.recycle()
+                rotated
+            } else {
+                decoded
+            }
+        } else {
+            decoded
+        }
+        return HdRegionTile(
+            bitmap = finalBitmap.asImageBitmap(),
+            srcRect = android.graphics.Rect(left, top, right, bottom),
+            sampleSize = effectiveSample,
+        )
+    }
+
+    fun close() {
+        synchronized(lock) {
+            if (recycled) return
+            recycled = true
+            runCatching { decoder.recycle() }
+        }
+    }
+}
+
+private fun exifOrientationToDegrees(orientation: Int): Int? = when (orientation) {
+    ExifInterface.ORIENTATION_NORMAL, ExifInterface.ORIENTATION_UNDEFINED -> 0
+    ExifInterface.ORIENTATION_ROTATE_90 -> 90
+    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+    ExifInterface.ORIENTATION_ROTATE_270 -> 270
+    else -> null
+}
+
+private fun createRegionDecoderFromPfd(pfd: ParcelFileDescriptor): BitmapRegionDecoder? = runCatching {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        BitmapRegionDecoder.newInstance(pfd)
+    } else {
+        @Suppress("DEPRECATION")
+        BitmapRegionDecoder.newInstance(pfd.fileDescriptor, false)
+    }
+}.getOrNull()
+
+private fun openRegionSourceFromFile(file: File): HdRegionImageSource? {
+    if (!file.isFile || file.length() <= 0L) return null
+    val orientation = runCatching {
+        ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    val rotation = exifOrientationToDegrees(orientation) ?: return null
+    val decoder = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        createRegionDecoderFromPfd(pfd)
+    } ?: return null
+    if (decoder.width <= 0 || decoder.height <= 0) {
+        runCatching { decoder.recycle() }
+        return null
+    }
+    return HdRegionImageSource(decoder, decoder.width, decoder.height, rotation)
+}
+
+@OptIn(coil.annotation.ExperimentalCoilApi::class)
+private suspend fun openHdRegionImageSource(
+    context: Context,
+    url: String,
+    diskCacheKey: String?,
+): HdRegionImageSource? = withContext(Dispatchers.IO) {
+    if (url.startsWith("content://")) {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return@withContext null
+        val orientation = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            }
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+        val rotation = exifOrientationToDegrees(orientation) ?: return@withContext null
+        val decoder = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                createRegionDecoderFromPfd(pfd)
+            }
+        }.getOrNull() ?: return@withContext null
+        if (decoder.width <= 0 || decoder.height <= 0) {
+            runCatching { decoder.recycle() }
+            return@withContext null
+        }
+        return@withContext HdRegionImageSource(decoder, decoder.width, decoder.height, rotation)
+    }
+    if (url.startsWith("file://")) {
+        val path = runCatching { Uri.parse(url).path }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@withContext null
+        return@withContext openRegionSourceFromFile(File(path))
+    }
+    val directFile = File(url)
+    if (directFile.isFile) {
+        return@withContext openRegionSourceFromFile(directFile)
+    }
+
+    val cache = context.imageLoader.diskCache ?: return@withContext null
+    fun tryFromCache(keys: List<String>): HdRegionImageSource? {
+        for (key in keys) {
+            val source = runCatching {
+                cache.openSnapshot(key)?.use { snapshot ->
+                    openRegionSourceFromFile(snapshot.data.toFile())
+                }
+            }.getOrNull()
+            if (source != null) return source
+        }
+        return null
+    }
+
+    val initialKeys = listOfNotNull(diskCacheKey, url).distinct()
+    tryFromCache(initialKeys)?.let { return@withContext it }
+
+    // 内存缓存直出时可能尚未回落磁盘Key，跳过内存缓存拉取一次确保原始字节落盘。
+    val result = runCatching {
+        context.imageLoader.execute(
+            ImageRequest.Builder(context)
+                .data(url)
+                .addHeader(SiteImageGateInterceptor.EXPLICIT_IMAGE_HEADER, "1")
+                .size(64, 64)
+                .memoryCachePolicy(CachePolicy.DISABLED)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .build(),
+        )
+    }.getOrNull()
+    val refreshedKey = (result as? coil.request.SuccessResult)?.diskCacheKey
+    val fallbackKeys = listOfNotNull(refreshedKey, diskCacheKey, url).distinct()
+    tryFromCache(fallbackKeys)
+}
+
+@Composable
+private fun ViewerCircularProgressRing(
+    downloadedBytes: Long,
+    totalBytes: Long,
+    modifier: Modifier = Modifier,
+) {
+    val isDeterminate = totalBytes > 0L
+    Box(
+        modifier = modifier
+            .size(58.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.62f))
+            .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (isDeterminate) {
+            val targetFraction = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            val animatedFraction by animateFloatAsState(
+                targetValue = targetFraction,
+                animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
+                label = "viewerProgressFraction",
+            )
+            Canvas(Modifier.size(42.dp)) {
+                val strokePx = 3.dp.toPx()
+                val half = strokePx / 2f
+                val arcSize = androidx.compose.ui.geometry.Size(size.width - strokePx, size.height - strokePx)
+                drawArc(
+                    color = Color.White.copy(alpha = 0.22f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(half, half),
+                    size = arcSize,
+                    style = Stroke(width = strokePx),
+                )
+                if (animatedFraction > 0f) {
+                    drawArc(
+                        color = Color.White,
+                        startAngle = -90f,
+                        sweepAngle = (animatedFraction * 360f).coerceAtLeast(8f),
+                        useCenter = false,
+                        topLeft = Offset(half, half),
+                        size = arcSize,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                    )
+                }
+            }
+            Text(
+                text = "${(animatedFraction * 100f).roundToInt().coerceIn(0, 100)}%",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        } else {
+            val spinAngle by rememberInfiniteTransition(label = "viewerProgressSpin").animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(tween(durationMillis = 950, easing = LinearEasing)),
+                label = "spinAngle",
+            )
+            Canvas(Modifier.size(42.dp)) {
+                val strokePx = 3.dp.toPx()
+                val half = strokePx / 2f
+                val arcSize = androidx.compose.ui.geometry.Size(size.width - strokePx, size.height - strokePx)
+                drawArc(
+                    color = Color.White.copy(alpha = 0.22f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(half, half),
+                    size = arcSize,
+                    style = Stroke(width = strokePx),
+                )
+                drawArc(
+                    color = Color.White.copy(alpha = 0.92f),
+                    startAngle = spinAngle - 90f,
+                    sweepAngle = 100f,
+                    useCenter = false,
+                    topLeft = Offset(half, half),
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                )
+            }
+            if (downloadedBytes >= 1024L) {
+                val sizeLabel = if (downloadedBytes >= 1024L * 1024L) {
+                    String.format(java.util.Locale.US, "%.1fM", downloadedBytes / (1024f * 1024f))
+                } else {
+                    "${downloadedBytes / 1024L}K"
+                }
+                Text(
+                    text = sizeLabel,
+                    color = Color.White.copy(alpha = 0.92f),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ImageViewerPage(
     item: ImageViewerItem,
@@ -9883,17 +10291,107 @@ private fun ImageViewerPage(
     var reloadTrigger by remember(item.url) { mutableIntStateOf(0) }
     var showSpinner by remember(item.url, reloadTrigger) { mutableStateOf(false) }
 
+    val candidates = remember(item.url, item.previewUrl) { buildViewerOriginalCandidates(item) }
+    var candidateIndex by remember(item.url, reloadTrigger) { mutableIntStateOf(0) }
+    var transientRetryCount by remember(item.url, reloadTrigger) { mutableIntStateOf(0) }
+    var originalLoading by remember(item.url, reloadTrigger) { mutableStateOf(true) }
+    var originalLoaded by remember(item.url, reloadTrigger) { mutableStateOf(false) }
+    var originalLoadFailed by remember(item.url, reloadTrigger) { mutableStateOf(false) }
+    var lastErrorSummary by remember(item.url, reloadTrigger) { mutableStateOf<String?>(null) }
+    var dismissedErrorOverlay by remember(item.url, reloadTrigger) { mutableStateOf(false) }
+    var originalDrawableSize by remember(item.url, reloadTrigger) { mutableStateOf(IntSize.Zero) }
+    var originalDiskCacheKey by remember(item.url, reloadTrigger) { mutableStateOf<String?>(null) }
+    var isAnimatedDrawable by remember(item.url, reloadTrigger) { mutableStateOf(false) }
+    var hdSource by remember(item.url, reloadTrigger) { mutableStateOf<HdRegionImageSource?>(null) }
+    var activeTile by remember(item.url, reloadTrigger) { mutableStateOf<HdRegionTile?>(null) }
+    var userInteracted by remember(item.url) { mutableStateOf(false) }
+    var longImageInitialized by remember(item.url) { mutableStateOf(false) }
+
+    val activeUrl = candidates.getOrElse(candidateIndex) { item.url }
+    val requestRetryTag = "$reloadTrigger:$candidateIndex:$transientRetryCount"
+    val downloadProgressFlow = remember(activeUrl, requestRetryTag) {
+        kotlinx.coroutines.flow.MutableStateFlow<Pair<Long, Long>?>(null)
+    }
+    val downloadProgress by downloadProgressFlow.collectAsState()
+    val viewerLongPx = remember(context) {
+        val dm = context.resources.displayMetrics
+        val cap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 6144 else 4096
+        (max(dm.widthPixels, dm.heightPixels) * 3).coerceIn(3072, cap)
+    }
+
+    val effectiveImgSize = remember(hdSource, originalDrawableSize) {
+        hdSource?.let { IntSize(it.displayWidth, it.displayHeight) }
+            ?: originalDrawableSize
+    }
+    val fitScale = remember(containerSize, effectiveImgSize) {
+        if (containerSize.width > 0 && containerSize.height > 0 &&
+            effectiveImgSize.width > 0 && effectiveImgSize.height > 0
+        ) {
+            min(
+                containerSize.width.toFloat() / effectiveImgSize.width.toFloat(),
+                containerSize.height.toFloat() / effectiveImgSize.height.toFloat(),
+            )
+        } else 1f
+    }
+    val fitDisplayW = effectiveImgSize.width * fitScale
+    val fitDisplayH = effectiveImgSize.height * fitScale
+    val fillWidthZoom = remember(containerSize, fitDisplayW) {
+        if (containerSize.width > 0 && fitDisplayW > 0f) {
+            (containerSize.width.toFloat() / fitDisplayW).coerceAtLeast(1f)
+        } else 1f
+    }
+    val isLongPortrait = remember(effectiveImgSize, fillWidthZoom) {
+        effectiveImgSize.width >= 320 && effectiveImgSize.height > 0 &&
+            (effectiveImgSize.height.toFloat() / effectiveImgSize.width.toFloat()) >= 2.2f &&
+            fillWidthZoom >= 1.35f
+    }
+    val maxZoom = remember(fillWidthZoom) {
+        maxOf(6f, fillWidthZoom * 3.5f).coerceAtMost(24f)
+    }
+
+    fun maxPanXFor(z: Float): Float =
+        if (containerSize.width > 0 && fitDisplayW > 0f) {
+            ((fitDisplayW * z - containerSize.width.toFloat()) / 2f).coerceAtLeast(0f)
+        } else if (containerSize.width > 0) {
+            ((z - 1f) * containerSize.width.toFloat() / 2f).coerceAtLeast(0f)
+        } else 0f
+
+    fun maxPanYFor(z: Float): Float =
+        if (containerSize.height > 0 && fitDisplayH > 0f) {
+            ((fitDisplayH * z - containerSize.height.toFloat()) / 2f).coerceAtLeast(0f)
+        } else if (containerSize.height > 0) {
+            ((z - 1f) * containerSize.height.toFloat() / 2f).coerceAtLeast(0f)
+        } else 0f
+
     LaunchedEffect(isActive) {
         if (!isActive) {
             animJob?.cancel()
             zoom = 1f
             panOffset = Offset.Zero
+            userInteracted = false
+            longImageInitialized = false
+            activeTile = null
             onZoomChanged(false)
         }
     }
 
-    LaunchedEffect(zoom) {
-        onZoomChanged(zoom > 1.05f)
+    // 仅在真正出现横向溢出时拦截 HorizontalPager 横滑；长图满宽阅读态下仍可直接左右滑切换多图。
+    LaunchedEffect(isActive, zoom, fitDisplayW, containerSize) {
+        if (isActive) {
+            onZoomChanged(maxPanXFor(zoom) > 4f)
+        }
+    }
+
+    // 竖屏长截图首次打开时自动铺满屏宽并置顶对齐，开屏即清晰可读。
+    LaunchedEffect(isActive, isLongPortrait, fillWidthZoom, containerSize, fitDisplayH) {
+        if (isActive && isLongPortrait && !longImageInitialized && !userInteracted &&
+            containerSize.width > 0 && containerSize.height > 0 && fitDisplayH > 0f
+        ) {
+            longImageInitialized = true
+            val initialZoom = fillWidthZoom.coerceIn(1f, maxZoom)
+            zoom = initialZoom
+            panOffset = Offset(0f, maxPanYFor(initialZoom))
+        }
     }
 
     LaunchedEffect(item.url, reloadTrigger) {
@@ -9901,10 +10399,129 @@ private fun ImageViewerPage(
         showSpinner = true
     }
 
-    val originalRequest = remember(item.url, context, reloadTrigger) {
+    // 当前活跃页拿到原图后，按需打开原生 BitmapRegionDecoder（释放旧实例，切页自动回收）。
+    DisposableEffect(item.url, reloadTrigger, isActive) {
+        onDispose {
+            activeTile = null
+            hdSource?.close()
+            hdSource = null
+        }
+    }
+
+    LaunchedEffect(activeUrl, reloadTrigger, isActive, originalLoaded, isAnimatedDrawable, originalDiskCacheKey, originalDrawableSize) {
+        if (!isActive || !originalLoaded || isAnimatedDrawable) {
+            activeTile = null
+            hdSource?.close()
+            hdSource = null
+            return@LaunchedEffect
+        }
+        val opened = openHdRegionImageSource(context, activeUrl, originalDiskCacheKey) ?: return@LaunchedEffect
+        val needsTiling = opened.displayWidth > originalDrawableSize.width * 1.12f ||
+            opened.displayHeight > originalDrawableSize.height * 1.12f ||
+            max(opened.displayWidth, opened.displayHeight) > 2048 ||
+            (opened.displayWidth > 0 && opened.displayHeight.toFloat() / opened.displayWidth.toFloat() >= 2.2f)
+        if (!needsTiling) {
+            opened.close()
+            return@LaunchedEffect
+        }
+        if (!isActive) {
+            opened.close()
+            return@LaunchedEffect
+        }
+        hdSource?.close()
+        hdSource = opened
+    }
+
+    // 按当前可见视口（含 25% 过扫描区）异步解 1:1 高清分片；滑动过程中已有切片按实时变换跟随，绝不闪烁。
+    LaunchedEffect(hdSource, isActive, fitScale) {
+        val source = hdSource ?: return@LaunchedEffect
+        if (!isActive) return@LaunchedEffect
+        val imgW = source.displayWidth
+        val imgH = source.displayHeight
+        if (imgW <= 0 || imgH <= 0) return@LaunchedEffect
+
+        snapshotFlow { Triple(zoom, panOffset, containerSize) }
+            .collectLatest { (curZoom, curPan, curContainer) ->
+                if (curContainer.width <= 0 || curContainer.height <= 0) return@collectLatest
+                val totalScale = (fitScale * curZoom).coerceAtLeast(0.01f)
+                val halfCw = curContainer.width / 2f
+                val halfCh = curContainer.height / 2f
+                val halfIw = imgW / 2f
+                val halfIh = imgH / 2f
+
+                val visLeft = floor(halfIw + (0f - halfCw - curPan.x) / totalScale).toInt().coerceIn(0, imgW)
+                val visTop = floor(halfIh + (0f - halfCh - curPan.y) / totalScale).toInt().coerceIn(0, imgH)
+                val visRight = ceil(halfIw + (curContainer.width - halfCw - curPan.x) / totalScale).toInt().coerceIn(visLeft, imgW)
+                val visBottom = ceil(halfIh + (curContainer.height - halfCh - curPan.y) / totalScale).toInt().coerceIn(visTop, imgH)
+                if (visRight - visLeft < 2 || visBottom - visTop < 2) return@collectLatest
+
+                val overscanW = ((visRight - visLeft) * 0.25f).toInt().coerceAtLeast(64)
+                val overscanH = ((visBottom - visTop) * 0.25f).toInt().coerceAtLeast(64)
+                val targetRect = android.graphics.Rect(
+                    (visLeft - overscanW).coerceAtLeast(0),
+                    (visTop - overscanH).coerceAtLeast(0),
+                    (visRight + overscanW).coerceAtMost(imgW),
+                    (visBottom + overscanH).coerceAtMost(imgH),
+                )
+
+                val desiredSample = if (totalScale >= 1f) 1 else (1f / totalScale).toInt().coerceAtLeast(1)
+                var sample = 1
+                while (sample * 2 <= desiredSample) sample *= 2
+                val regionW = targetRect.width().coerceAtLeast(1)
+                val regionH = targetRect.height().coerceAtLeast(1)
+                while ((regionW / sample) > HD_VIEWPORT_MAX_DECODE_DIM ||
+                    (regionH / sample) > HD_VIEWPORT_MAX_DECODE_DIM ||
+                    ((regionW.toLong() / sample) * (regionH.toLong() / sample)) > HD_VIEWPORT_MAX_DECODE_PIXELS
+                ) {
+                    sample *= 2
+                }
+
+                val existing = activeTile
+                val insideExisting = existing != null &&
+                    existing.srcRect.left <= visLeft &&
+                    existing.srcRect.top <= visTop &&
+                    existing.srcRect.right >= visRight &&
+                    existing.srcRect.bottom >= visBottom
+                val sampleMatches = existing?.sampleSize == sample
+
+                val waitMs = when {
+                    existing == null -> 0L
+                    !insideExisting -> 16L
+                    !sampleMatches -> 60L
+                    else -> {
+                        val nearLeft = visLeft - existing.srcRect.left < overscanW / 2 && existing.srcRect.left > 0
+                        val nearRight = existing.srcRect.right - visRight < overscanW / 2 && existing.srcRect.right < imgW
+                        val nearTop = visTop - existing.srcRect.top < overscanH / 2 && existing.srcRect.top > 0
+                        val nearBottom = existing.srcRect.bottom - visBottom < overscanH / 2 && existing.srcRect.bottom < imgH
+                        if (!nearLeft && !nearRight && !nearTop && !nearBottom) return@collectLatest
+                        90L
+                    }
+                }
+                if (waitMs > 0L) delay(waitMs)
+                val decoded = withContext(Dispatchers.IO) {
+                    source.decodeViewportTile(targetRect, sample)
+                }
+                if (decoded != null && hdSource === source && isActive) {
+                    activeTile = decoded
+                }
+            }
+    }
+
+    val originalRequest = remember(activeUrl, context, requestRetryTag, viewerLongPx, downloadProgressFlow) {
+        val reqDim = if (needsHighResModernDecode(activeUrl)) viewerLongPx else 3072
         ImageRequest.Builder(context)
-            .data(item.url)
+            .data(activeUrl)
+            .addHeader(SiteImageGateInterceptor.EXPLICIT_IMAGE_HEADER, "1")
+            .size(reqDim, reqDim)
+            .precision(Precision.INEXACT)
+            .diskCachePolicy(CachePolicy.ENABLED)
             .crossfade(200)
+            .setParameter("retry", requestRetryTag, memoryCacheKey = null)
+            .setParameter(
+                RustEchImageFetcher.PROGRESS_CALLBACK_PARAM,
+                NativeFetchProgressListener { done, total -> downloadProgressFlow.value = done to total },
+                memoryCacheKey = null,
+            )
             .build()
     }
 
@@ -9931,41 +10548,82 @@ private fun ImageViewerPage(
         }
     }
 
+    fun startFling(velocityX: Float, velocityY: Float) {
+        val maxX = maxPanXFor(zoom)
+        val maxY = maxPanYFor(zoom)
+        if (maxX <= 1f && maxY <= 1f) return
+        animJob?.cancel()
+        animJob = scope.launch {
+            val decay = exponentialDecay<Float>(frictionMultiplier = 2.0f)
+            val animX = Animatable(panOffset.x)
+            val animY = Animatable(panOffset.y)
+            val jobX = if (maxX > 1f && kotlin.math.abs(velocityX) > 250f) {
+                launch {
+                    animX.animateDecay(velocityX, decay) {
+                        panOffset = panOffset.copy(x = value.coerceIn(-maxX, maxX))
+                    }
+                }
+            } else null
+            val jobY = if (maxY > 1f && kotlin.math.abs(velocityY) > 250f) {
+                launch {
+                    animY.animateDecay(velocityY, decay) {
+                        val clamped = value.coerceIn(-maxY, maxY)
+                        panOffset = panOffset.copy(y = clamped)
+                    }
+                }
+            } else null
+            jobX?.join()
+            jobY?.join()
+        }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
             .onSizeChanged { containerSize = it }
             .clipToBounds()
-            .pointerInput(item.url, containerSize) {
+            .pointerInput(item.url, containerSize, isLongPortrait, fillWidthZoom, maxZoom, fitDisplayW, fitDisplayH) {
                 detectTapGestures(
                     onDoubleTap = { tapOffset ->
-                        if (zoom > 1.05f) {
+                        userInteracted = true
+                        val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+                        val targetZoom = if (isLongPortrait) {
+                            if (zoom in (fillWidthZoom * 0.88f)..(fillWidthZoom * 1.15f)) {
+                                min(fillWidthZoom * 2.2f, maxZoom)
+                            } else {
+                                fillWidthZoom
+                            }
+                        } else {
+                            if (zoom > 1.05f) 1f else maxOf(2.5f, fillWidthZoom).coerceAtMost(maxZoom)
+                        }
+                        if (targetZoom <= 1.01f) {
                             animateResetTo(1f, Offset.Zero)
                         } else {
-                            val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
-                            val targetZoom = 2.5f
-                            val targetPan = (center - tapOffset) * (targetZoom - 1f)
-                            val maxPanX = if (containerSize.width > 0) ((targetZoom - 1f) * containerSize.width / 2f).coerceAtLeast(0f) else 0f
-                            val maxPanY = if (containerSize.height > 0) ((targetZoom - 1f) * containerSize.height / 2f).coerceAtLeast(0f) else 0f
+                            val ratio = if (zoom > 0f) targetZoom / zoom else targetZoom
+                            val desiredPan = (center - tapOffset) * (ratio - 1f) + panOffset * ratio
+                            val maxX = maxPanXFor(targetZoom)
+                            val maxY = maxPanYFor(targetZoom)
                             animateResetTo(
                                 targetZoom = targetZoom,
                                 targetPan = Offset(
-                                    x = targetPan.x.coerceIn(-maxPanX, maxPanX),
-                                    y = targetPan.y.coerceIn(-maxPanY, maxPanY),
+                                    x = desiredPan.x.coerceIn(-maxX, maxX),
+                                    y = desiredPan.y.coerceIn(-maxY, maxY),
                                 ),
                             )
                         }
                     },
                 )
             }
-            .pointerInput(item.url, containerSize) {
+            .pointerInput(item.url, containerSize, maxZoom, fitDisplayW, fitDisplayH) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    awaitFirstDown(requireUnconsumed = false)
                     animJob?.cancel()
 
-                    var dragMode = if (zoom > 1.05f) 3 else 0 // 0: Undetermined, 1: Dismiss, 2: Pager, 3: Pan/Transform
+                    var dragMode = 0 // 0: Undetermined, 1: Dismiss, 2: Pager, 3: Pan/Transform
                     var totalPan = Offset.Zero
                     val touchSlop = viewConfiguration.touchSlop
+                    val velocityTracker = VelocityTracker()
+                    var usedMultiTouch = false
 
                     do {
                         val event = awaitPointerEvent()
@@ -9973,6 +10631,8 @@ private fun ImageViewerPage(
                         if (activePointers.isEmpty()) break
 
                         if (activePointers.size >= 2) {
+                            usedMultiTouch = true
+                            userInteracted = true
                             dragMode = 3
                             if (dismissOffsetY.value > 0f) {
                                 scope.launch { dismissOffsetY.snapTo(0f) }
@@ -9984,56 +10644,83 @@ private fun ImageViewerPage(
                             val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
 
                             val oldZoom = zoom
-                            val nextZoom = (zoom * zoomChange).coerceIn(0.7f, 6f)
+                            val nextZoom = (zoom * zoomChange).coerceIn(0.75f, maxZoom)
                             val effectiveScale = if (oldZoom > 0f) nextZoom / oldZoom else 1f
                             val centroidOffset = centroid - center
                             val panAdjustment = (centroidOffset - panOffset) * (1f - effectiveScale)
                             val nextPan = panOffset + panChange + panAdjustment
 
                             zoom = nextZoom
-                            val maxPanX = if (containerSize.width > 0) ((nextZoom - 1f) * containerSize.width / 2f).coerceAtLeast(0f) else 0f
-                            val maxPanY = if (containerSize.height > 0) ((nextZoom - 1f) * containerSize.height / 2f).coerceAtLeast(0f) else 0f
+                            val maxPanX = maxPanXFor(nextZoom)
+                            val maxPanY = maxPanYFor(nextZoom)
+                            val softMarginX = if (maxPanX > 0f) maxPanX * 0.15f + 48f else 24f
+                            val softMarginY = if (maxPanY > 0f) maxPanY * 0.15f + 48f else 24f
                             panOffset = Offset(
-                                x = nextPan.x.coerceIn(-maxPanX * 1.35f, maxPanX * 1.35f),
-                                y = nextPan.y.coerceIn(-maxPanY * 1.35f, maxPanY * 1.35f),
+                                x = nextPan.x.coerceIn(-maxPanX - softMarginX, maxPanX + softMarginX),
+                                y = nextPan.y.coerceIn(-maxPanY - softMarginY, maxPanY + softMarginY),
                             )
 
                             event.changes.forEach { it.consume() }
                         } else if (activePointers.size == 1) {
                             val change = activePointers.first()
                             val delta = change.positionChange()
+                            val curMaxPanX = maxPanXFor(zoom)
+                            val curMaxPanY = maxPanYFor(zoom)
 
-                            if (zoom > 1.05f) {
-                                dragMode = 3
-                                val maxPanX = if (containerSize.width > 0) ((zoom - 1f) * containerSize.width / 2f).coerceAtLeast(0f) else 0f
-                                val maxPanY = if (containerSize.height > 0) ((zoom - 1f) * containerSize.height / 2f).coerceAtLeast(0f) else 0f
-                                panOffset = Offset(
-                                    x = (panOffset.x + delta.x).coerceIn(-maxPanX * 1.15f, maxPanX * 1.15f),
-                                    y = (panOffset.y + delta.y).coerceIn(-maxPanY * 1.15f, maxPanY * 1.15f),
-                                )
-                                change.consume()
-                            } else {
-                                when (dragMode) {
-                                    1 -> {
-                                        change.consume()
-                                        val nextDismiss = (dismissOffsetY.value + delta.y).coerceAtLeast(0f)
-                                        scope.launch { dismissOffsetY.snapTo(nextDismiss) }
-                                    }
-                                    2 -> {
-                                        // Pager: 左右横滑切页，不消费事件
-                                    }
-                                    3 -> {
-                                        panOffset += delta
-                                        change.consume()
-                                    }
-                                    else -> {
-                                        totalPan += delta
-                                        if (totalPan.getDistance() > touchSlop) {
-                                            if (totalPan.y > 0 && totalPan.y > abs(totalPan.x) * 1.1f) {
+                            when (dragMode) {
+                                1 -> {
+                                    change.consume()
+                                    val nextDismiss = (dismissOffsetY.value + delta.y).coerceAtLeast(0f)
+                                    scope.launch { dismissOffsetY.snapTo(nextDismiss) }
+                                }
+                                2 -> {
+                                    // Pager: 左右横滑切页，不消费事件
+                                }
+                                3 -> {
+                                    userInteracted = true
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    val nextX = if (curMaxPanX > 1f) {
+                                        (panOffset.x + delta.x).coerceIn(-curMaxPanX - 36f, curMaxPanX + 36f)
+                                    } else 0f
+                                    val nextY = if (curMaxPanY > 1f) {
+                                        (panOffset.y + delta.y).coerceIn(-curMaxPanY - 36f, curMaxPanY + 36f)
+                                    } else 0f
+                                    panOffset = Offset(nextX, nextY)
+                                    change.consume()
+                                }
+                                else -> {
+                                    totalPan += delta
+                                    if (totalPan.getDistance() > touchSlop) {
+                                        val isVertical = abs(totalPan.y) > abs(totalPan.x) * 1.1f
+                                        if (isVertical) {
+                                            val atTop = curMaxPanY <= 2f || panOffset.y >= curMaxPanY - 2f
+                                            if (totalPan.y > 0f && atTop) {
                                                 dragMode = 1
                                                 change.consume()
                                                 val nextDismiss = (dismissOffsetY.value + totalPan.y).coerceAtLeast(0f)
                                                 scope.launch { dismissOffsetY.snapTo(nextDismiss) }
+                                            } else if (curMaxPanY > 2f) {
+                                                userInteracted = true
+                                                dragMode = 3
+                                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                                panOffset = Offset(
+                                                    x = if (curMaxPanX > 1f) (panOffset.x + totalPan.x).coerceIn(-curMaxPanX, curMaxPanX) else 0f,
+                                                    y = (panOffset.y + totalPan.y).coerceIn(-curMaxPanY, curMaxPanY),
+                                                )
+                                                change.consume()
+                                            } else {
+                                                dragMode = 2
+                                            }
+                                        } else {
+                                            if (curMaxPanX > 4f) {
+                                                userInteracted = true
+                                                dragMode = 3
+                                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                                panOffset = Offset(
+                                                    x = (panOffset.x + totalPan.x).coerceIn(-curMaxPanX, curMaxPanX),
+                                                    y = if (curMaxPanY > 1f) (panOffset.y + totalPan.y).coerceIn(-curMaxPanY, curMaxPanY) else 0f,
+                                                )
+                                                change.consume()
                                             } else {
                                                 dragMode = 2
                                             }
@@ -10054,17 +10741,17 @@ private fun ImageViewerPage(
                         }
                     }
 
-                    if (zoom < 1f || zoom <= 1.05f) {
-                        if (zoom != 1f || panOffset != Offset.Zero) {
-                            animateResetTo(1f, Offset.Zero)
-                        }
-                    } else {
-                        val maxPanX = if (containerSize.width > 0) ((zoom - 1f) * containerSize.width / 2f).coerceAtLeast(0f) else 0f
-                        val maxPanY = if (containerSize.height > 0) ((zoom - 1f) * containerSize.height / 2f).coerceAtLeast(0f) else 0f
-                        val clampedX = panOffset.x.coerceIn(-maxPanX, maxPanX)
-                        val clampedY = panOffset.y.coerceIn(-maxPanY, maxPanY)
-                        if (clampedX != panOffset.x || clampedY != panOffset.y) {
-                            animateResetTo(zoom, Offset(clampedX, clampedY))
+                    val targetZoom = zoom.coerceIn(1f, maxZoom)
+                    val maxX = maxPanXFor(targetZoom)
+                    val maxY = maxPanYFor(targetZoom)
+                    val clampedX = panOffset.x.coerceIn(-maxX, maxX)
+                    val clampedY = panOffset.y.coerceIn(-maxY, maxY)
+                    if (zoom < 1f || clampedX != panOffset.x || clampedY != panOffset.y) {
+                        animateResetTo(targetZoom, Offset(clampedX, clampedY))
+                    } else if (dragMode == 3 && !usedMultiTouch) {
+                        val vel = runCatching { velocityTracker.calculateVelocity() }.getOrNull()
+                        if (vel != null) {
+                            startFling(vel.x, vel.y)
                         }
                     }
                 }
@@ -10082,11 +10769,12 @@ private fun ImageViewerPage(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            // 1. 底层常驻预览图：优先从内存/磁盘缓存秒显，作为无缝垫底底图，大图加载全过程及切换时永不卸载，杜绝闪屏
-            if (!item.previewUrl.isNullOrBlank()) {
+            // 1. 底层缩略预览垫底：原图尚未就绪时秒显防止黑屏，原图加载成功后立即让位避免透明 PNG 叠影
+            if (!item.previewUrl.isNullOrBlank() && !originalLoaded) {
                 AsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(item.previewUrl)
+                        .addHeader(SiteImageGateInterceptor.EXPLICIT_IMAGE_HEADER, "1")
                         .build(),
                     contentDescription = item.description,
                     contentScale = ContentScale.Fit,
@@ -10094,7 +10782,7 @@ private fun ImageViewerPage(
                 )
             }
 
-            // 2. 表层高清原图：加载成功后以 200ms crossfade 平滑覆盖在预览图之上
+            // 2. 表层高清 Coil 原图（安全分辨率底图，同时承担动图/SVG/静态 AVIF 播放与磁盘原图缓存落地）
             SubcomposeAsyncImage(
                 model = originalRequest,
                 contentDescription = item.description ?: "图片预览",
@@ -10102,40 +10790,154 @@ private fun ImageViewerPage(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 val state = painter.state
-                when (state) {
-                    is AsyncImagePainter.State.Loading -> {
-                        if (showSpinner) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                IosActivityIndicator(
-                                    diameter = 34.dp,
-                                    color = Color.White.copy(alpha = 0.85f),
-                                )
+                LaunchedEffect(state, activeUrl, requestRetryTag) {
+                    when (state) {
+                        is AsyncImagePainter.State.Loading -> {
+                            if (!originalLoaded) {
+                                originalLoading = true
                             }
                         }
-                    }
-                    is AsyncImagePainter.State.Error -> {
-                        // 仅在完全没有预览图垫底（即界面全黑、空无一物）时，才在中央显示重试卡片
-                        // 若已有 previewUrl 成功垫底，保持静默展示当前预览图，绝不弹窗打断与遮挡用户视线
-                        if (item.previewUrl.isNullOrBlank()) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Color.Black.copy(alpha = 0.72f))
-                                        .border(0.6.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 20.dp, vertical = 12.dp)
-                                        .clickable { reloadTrigger++ },
-                                ) {
-                                    Text("大图加载失败", color = Color.White, style = IosTheme.type.subheadline)
-                                    Text("点击重新加载", color = Color(0xFF64B5F6), style = IosTheme.type.caption)
-                                }
+                        is AsyncImagePainter.State.Success -> {
+                            val req = state.result.request
+                            if (req.data != activeUrl || req.parameters.value<String>("retry") != requestRetryTag) {
+                                return@LaunchedEffect
+                            }
+                            val drawable = state.result.drawable
+                            originalLoading = false
+                            originalLoaded = true
+                            originalLoadFailed = false
+                            lastErrorSummary = null
+                            originalDiskCacheKey = state.result.diskCacheKey
+                            isAnimatedDrawable = drawable is android.graphics.drawable.Animatable
+                            if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+                                originalDrawableSize = IntSize(drawable.intrinsicWidth, drawable.intrinsicHeight)
                             }
                         }
+                        is AsyncImagePainter.State.Error -> {
+                            val req = state.result.request
+                            if (req.data != activeUrl || req.parameters.value<String>("retry") != requestRetryTag) {
+                                return@LaunchedEffect
+                            }
+                            val err = state.result.throwable
+                            (context.applicationContext as? App)?.container?.diagnostics?.log(
+                                "查看大图原图失败(${candidateIndex + 1}/${candidates.size}): $activeUrl -> ${err.javaClass.simpleName}: ${err.message}",
+                            )
+                            if (candidateIndex + 1 < candidates.size) {
+                                originalLoading = true
+                                candidateIndex++
+                            } else if (isTransientImageError(err) && transientRetryCount < 1) {
+                                originalLoading = true
+                                delay(650L)
+                                transientRetryCount++
+                            } else {
+                                originalLoading = false
+                                originalLoaded = false
+                                originalLoadFailed = true
+                                lastErrorSummary = formatViewerImageError(err)
+                            }
+                        }
+                        else -> Unit
                     }
-                    else -> {
-                        SubcomposeAsyncImageContent()
+                }
+                if (state is AsyncImagePainter.State.Success) {
+                    SubcomposeAsyncImageContent()
+                }
+            }
+        }
+
+        // 3. 原生 1:1 物理像素视口高清分片层：绕过纹理尺寸与降采样限制，实时按视口位置覆盖高清细节
+        val tile = activeTile
+        val source = hdSource
+        if (tile != null && source != null && containerSize.width > 0 && containerSize.height > 0 &&
+            source.displayWidth > 0 && source.displayHeight > 0
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val totalScale = fitScale * zoom
+                val dstLeft = containerSize.width / 2f + panOffset.x + (tile.srcRect.left - source.displayWidth / 2f) * totalScale
+                val dstTop = containerSize.height / 2f + panOffset.y + (tile.srcRect.top - source.displayHeight / 2f) * totalScale
+                val dstRight = containerSize.width / 2f + panOffset.x + (tile.srcRect.right - source.displayWidth / 2f) * totalScale
+                val dstBottom = containerSize.height / 2f + panOffset.y + (tile.srcRect.bottom - source.displayHeight / 2f) * totalScale
+                val leftPx = floor(dstLeft).toInt()
+                val topPx = floor(dstTop).toInt()
+                val widthPx = (ceil(dstRight).toInt() - leftPx).coerceAtLeast(1)
+                val heightPx = (ceil(dstBottom).toInt() - topPx).coerceAtLeast(1)
+                drawImage(
+                    image = tile.bitmap,
+                    dstOffset = IntOffset(leftPx, topPx),
+                    dstSize = IntSize(widthPx, heightPx),
+                    filterQuality = FilterQuality.High,
+                )
+            }
+        }
+
+        // 4. 屏幕居中圆形进度条与失败重试卡片（独立于缩放/平移手势层之外，始终固定于屏幕正中）
+        if (originalLoading && showSpinner && !originalLoaded && !originalLoadFailed) {
+            ViewerCircularProgressRing(
+                downloadedBytes = downloadProgress?.first ?: 0L,
+                totalBytes = downloadProgress?.second ?: -1L,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+
+        if (originalLoadFailed && !dismissedErrorOverlay) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 22.dp, vertical = 16.dp),
+            ) {
+                Text(
+                    text = if (!item.previewUrl.isNullOrBlank()) "原图加载失败" else "大图加载失败",
+                    color = Color.White,
+                    style = IosTheme.type.subheadline.copy(fontWeight = FontWeight.Medium),
+                )
+                lastErrorSummary?.let { summary ->
+                    Text(
+                        text = summary,
+                        color = Color.White.copy(alpha = 0.72f),
+                        style = IosTheme.type.caption,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    Text(
+                        text = "点击重新加载",
+                        color = Color(0xFF64B5F6),
+                        style = IosTheme.type.footnote.copy(fontWeight = FontWeight.Medium),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .clickable {
+                                candidateIndex = 0
+                                transientRetryCount = 0
+                                originalLoading = true
+                                originalLoadFailed = false
+                                dismissedErrorOverlay = false
+                                lastErrorSummary = null
+                                reloadTrigger++
+                            }
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                    if (!item.previewUrl.isNullOrBlank()) {
+                        Text(
+                            text = "仅看预览",
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = IosTheme.type.footnote,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .border(0.6.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(50))
+                                .clickable { dismissedErrorOverlay = true }
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                        )
                     }
                 }
             }
@@ -10697,6 +11499,85 @@ private suspend fun saveMediaToPublicStorageInternal(
                 var stage = "connect"
                 var resolvedUrlInAttempt: String? = null
                 try {
+                    val attemptHost = runCatching { attemptUrl.toHttpUrlOrNull()?.host.orEmpty() }.getOrDefault("")
+                    val canUseRustFetch = !useSystemTransport &&
+                        container.dohCoordinator.currentEpoch.get().transport != null &&
+                        org.linuxdo.android.net.RustEchDownloader.isManagedSiteOrCdnHost(attemptHost)
+                    if (canUseRustFetch) {
+                        val rustTmpDir = File(context.cacheDir, "rust_img_tmp").apply { mkdirs() }
+                        val rustTempFile = File(rustTmpDir, "dl_${org.linuxdo.android.net.RustEchDownloader.allocateTokenId()}.tmp")
+                        try {
+                            val rustResult = org.linuxdo.android.net.RustEchDownloader.fetchToFile(
+                                url = attemptUrl,
+                                tempFile = rustTempFile,
+                                coordinator = container.dohCoordinator,
+                                anycastPool = container.anycastPool,
+                                sessionStore = container.sessionStore,
+                                userAgent = container.userAgent,
+                                isExplicitViewer = asImage,
+                                isAttachment = !asImage,
+                                onProgress = if (!asImage && onProgress != null) {
+                                    { done, total -> onProgress(done, total) }
+                                } else null,
+                            )
+                            if (rustResult.finalUrl.isNotBlank()) {
+                                resolvedUrlInAttempt = rustResult.finalUrl
+                            }
+                            if (!rustResult.ok) {
+                                if (rustResult.errorCode == "cancelled") {
+                                    throw kotlinx.coroutines.CancellationException("下载已取消")
+                                }
+                                if (rustResult.statusCode > 0) {
+                                    val isHtmlPayload = rustResult.contentType?.contains("text/html", ignoreCase = true) == true
+                                    val isChallenged = rustResult.statusCode in setOf(403, 429, 503) &&
+                                        (rustResult.cfMitigated != null || (!asImage && isHtmlPayload))
+                                    val needAttachmentFallback = !asImage && (isChallenged || isHtmlPayload)
+                                    if (isChallenged || needAttachmentFallback) {
+                                        failedHost = rustResult.finalUrl.toHttpUrlOrNull()?.host ?: failedHost
+                                        fallbackReason = "HTTP ${rustResult.statusCode}${if (isHtmlPayload) " (HTML)" else ""}"
+                                        break
+                                    }
+                                    return@withContext SavedMediaOutcome(false, "下载失败 (HTTP ${rustResult.statusCode})")
+                                }
+                                throw java.io.IOException(
+                                    "RustFetch(${rustResult.errorStage}/${rustResult.errorCode}): " +
+                                        (rustResult.errorDetail ?: "connection_failed"),
+                                )
+                            }
+                            val isHtmlPayload = rustResult.contentType?.contains("text/html", ignoreCase = true) == true
+                            if (!asImage && isHtmlPayload) {
+                                failedHost = rustResult.finalUrl.toHttpUrlOrNull()?.host ?: failedHost
+                                fallbackReason = "HTTP ${rustResult.statusCode} (HTML)"
+                                break
+                            }
+                            if (!asImage) {
+                                container.diagnostics.log(
+                                    "附件下载(Rust异步)[attempt $attempt/$maxAttempts] HTTP ${rustResult.statusCode} " +
+                                        "host=${rustResult.finalUrl.toHttpUrlOrNull()?.host ?: attemptHost} " +
+                                        "bytes=${rustResult.bytesWritten} ip=${rustResult.usedIp ?: "-"} proto=${rustResult.protocol ?: "-"}",
+                                )
+                                onStage?.invoke(AttachmentDownloadStage.DOWNLOADING, "正在保存文件…")
+                            }
+                            stage = "copy"
+                            val outcome = rustTempFile.inputStream().use { input ->
+                                writeStreamToPublicStorage(
+                                    inputStream = input,
+                                    disposition = rustResult.contentDisposition,
+                                    finalUrl = rustResult.finalUrl,
+                                    contentType = rustResult.contentType,
+                                    expectedBytes = rustTempFile.length(),
+                                    reportProgress = false,
+                                )
+                            }
+                            if (!asImage) {
+                                container.diagnostics.log("附件保存成功[mode=rust-async, copied=${outcome.copiedBytes}B]: ${outcome.message}")
+                            }
+                            return@withContext outcome
+                        } finally {
+                            runCatching { rustTempFile.delete() }
+                        }
+                    }
+
                     val call = client.newCall(request)
                     activeCallRef.set(call)
                     val response = try {

@@ -2,6 +2,11 @@ package org.linuxdo.android.net
 
 import androidx.annotation.Keep
 
+@Keep
+internal fun interface NativeFetchProgressListener {
+    fun onProgress(downloadedBytes: Long, totalBytes: Long)
+}
+
 /** JNI names are part of the native library ABI. Loading this object performs no networking. */
 @Keep
 internal object NativeDoh {
@@ -16,4 +21,12 @@ internal object NativeDoh {
     @JvmStatic external fun write(id: Long, bytes: ByteArray, offset: Int, length: Int)
     @JvmStatic external fun timeout(id: Long, millis: Int)
     @JvmStatic external fun close(id: Long)
+    @JvmStatic external fun fetchToFile(
+        profileId: Long,
+        requestJson: String,
+        tempFilePath: String,
+        cancelTokenId: Long,
+        progress: NativeFetchProgressListener?,
+    ): String
+    @JvmStatic external fun cancelFetch(cancelTokenId: Long)
 }

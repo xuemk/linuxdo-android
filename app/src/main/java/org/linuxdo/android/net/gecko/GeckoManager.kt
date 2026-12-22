@@ -363,6 +363,7 @@ object GeckoManager {
         onDiagnostic: (String) -> Unit = {},
         onContentPainted: (url: String) -> Unit = {},
         onExternalResponse: ((org.mozilla.geckoview.WebResponse) -> Unit)? = null,
+        onContentProcessGone: (isCrash: Boolean) -> Unit = {},
     ): GeckoSession {
         val rt = getOrCreateRuntime(context)
         val sessionSettings = GeckoSessionSettings.Builder()
@@ -482,6 +483,18 @@ object GeckoManager {
                     runCatching { response.body?.close() }
                 }
             }
+
+            override fun onCrash(session: GeckoSession) {
+                Log.w(TAG, "Gecko 内容进程异常崩溃 (onCrash)")
+                onDiagnostic("内容进程异常崩溃(onCrash)")
+                onContentProcessGone(true)
+            }
+
+            override fun onKill(session: GeckoSession) {
+                Log.w(TAG, "Gecko 内容进程被系统回收 (onKill)")
+                onDiagnostic("内容进程被系统回收(onKill)")
+                onContentProcessGone(false)
+            }
         }
 
         session.open(rt)
@@ -547,9 +560,13 @@ object GeckoManager {
      */
     suspend fun clearSiteCookies(context: Context): Boolean = GeckoAuthBridge.clearMainSiteCookies(context)
 
-    /** 仅定点清除 Gecko 侧旧 cf_clearance，保留 __cf_bm / _cfuvid 等 Cloudflare 信誉 Cookie 与会话。 */
-    suspend fun clearCfClearanceOnly(context: Context, onlyValues: Collection<String> = emptyList()): Boolean =
-        GeckoAuthBridge.clearMainSiteCfClearance(context, onlyValues)
+    /** 仅定点清除 Gecko 侧旧 cf_clearance（可选剥离 _t/_forum_session 防止过盾时触发双栈轮换分叉），保留 __cf_bm / _cfuvid 等 Cloudflare 信誉 Cookie。 */
+    suspend fun clearCfClearanceOnly(
+        context: Context,
+        onlyValues: Collection<String> = emptyList(),
+        stripAuthCookies: Boolean = false,
+    ): Boolean =
+        GeckoAuthBridge.clearMainSiteCfClearance(context, onlyValues, stripAuthCookies)
 
     /**
      * 从 GeckoView 的 moz_cookies SQLite 数据库中提取 linux.do 的凭据 (如 cf_clearance, _t, _forum_session)

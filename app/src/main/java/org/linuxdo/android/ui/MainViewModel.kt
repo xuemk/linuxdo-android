@@ -2319,6 +2319,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (bgAt > 0L && idleMs >= 2_000L) {
             // 最小化期间长轮询已断开，标记待校准探测，避免回前台后被重连的健康状态短路。
             globalBusPendingIncoming = true
+            clearStaleListTimeoutErrors()
+            if (_state.value.screen == Screen.List && !store.sessionChanging && !_accounts.value.switching) {
+                val resumeFeed = _state.value.homeFeed
+                val feedState = _feedStates.value[resumeFeed] ?: _state.value.latest
+                if (feedState.items.isEmpty() && isTransientTimeoutError(feedState.error) &&
+                    !feedState.refreshing && !feedState.initialLoading && !feedState.loadingMore
+                ) {
+                    viewModelScope.launch {
+                        delay(1_200L)
+                        if (!store.isAppInForeground() || _state.value.screen != Screen.List ||
+                            _state.value.homeFeed != resumeFeed || store.sessionChanging ||
+                            _accounts.value.switching || repository.isRateLimitCoolingDown() ||
+                            store.shouldPauseBackgroundForChallengedClearance()
+                        ) return@launch
+                        val latestState = _feedStates.value[resumeFeed] ?: _state.value.latest
+                        if (latestState.items.isEmpty() && isTransientTimeoutError(latestState.error) &&
+                            !latestState.refreshing && !latestState.initialLoading && !latestState.loadingMore
+                        ) {
+                            diagnostics.log("回前台检测到 ${resumeFeed.label} 仍为空且上次连接超时，自动重拉首页")
+                            loadFeed(resumeFeed, page = 0, pullRefresh = false)
+                        }
+                    }
+                }
+            }
         }
         startGlobalMessageBusIfEligible()
         if (bgAt > 0L && canProbeIncomingTopics()) {
@@ -4165,6 +4189,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 userApiKeyAuthService.handleAuthRedirect(uri)
+                runCatching { store.clearCurrentUserId() }
                 diagnostics.log("网页授权登录成功，重新加载会话")
                 _loginUiState.update { it.copy(webAuthMessage = null) }
                 _loginUiState.update { LoginUiState() }
@@ -4271,6 +4296,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 userApiKeyAuthService.redeemSharedLogin(payload.otp, payload.apiKey)
+                runCatching { store.clearCurrentUserId() }
                 diagnostics.log("扫码登录兑换成功，重新加载会话")
                 _loginUiState.update { LoginUiState() }
                 boot()
@@ -8747,6 +8773,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val networkTimeoutMessage: String = NetworkTimeoutException().message.orEmpty()
+
+    private fun isTransientTimeoutError(message: String?): Boolean =
+        !message.isNullOrBlank() && message == networkTimeoutMessage
+
+    /**
+     * 当主站请求重新连通、验证通过或长时间后台回前台时，清理已有数据列表上的僵尸超时/翻页错误，
+     * 保留空列表错误与登录/权限类业务提示，无变化时不发射新状态。
+     */
+    private fun clearStaleListTimeoutErrors() {
+        mapTopicLists { list ->
+            if (list.items.isEmpty()) return@mapTopicLists list
+            val clearTopError = isTransientTimeoutError(list.error)
+            val clearMoreError = list.loadMoreError != null
+            if (!clearTopError && !clearMoreError) {
+                list
+            } else {
+                list.copy(
+                    error = if (clearTopError) null else list.error,
+                    loadMoreError = null,
+                )
+            }
+        }
+    }
+
     private fun mapTopicLists(transform: (TopicListUiState) -> TopicListUiState) {
         _feedStates.update { lists -> lists.mapValues { transform(it.value) } }
         _categoryTopics.update { lists -> lists.mapValues { transform(it.value) } }
@@ -9065,6 +9116,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!isActive || generation != accountScopeGeneration) return@launch
                 markTopicsCounterSynced(targetIds)
                 updateTopicsCounters(fresh)
+                clearStaleListTimeoutErrors()
                 val freshIds = fresh.asSequence().map { it.id }.toHashSet()
                 val missingIds = targetIds.filterNot { it in freshIds }.toSet()
                 if (missingIds.isNotEmpty()) {
@@ -9225,6 +9277,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else existing.items.filterNot { it.topic.id in vanishedIds }
                         current + (categoryId to existing.copy(
                             items = prunedItems,
+                            error = null,
+                            loadMoreError = null,
                             pendingPage = if (incomingIds.isNotEmpty()) freshPage else existing.pendingPage,
                             incomingTopicIds = if (incomingIds.isNotEmpty()) incomingIds else existing.incomingTopicIds - vanishedIds,
                         ))
@@ -9240,6 +9294,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             "incoming-probe:hit",
                             "新话题探测命中: ${incomingIds.size} 条 (target=$categoryId)",
                         )
+                    }
+                } else if (latestCategoryState.error != null || latestCategoryState.loadMoreError != null) {
+                    _categoryTopics.update { current ->
+                        val existing = current[categoryId] ?: return@update current
+                        if (existing.error == null && existing.loadMoreError == null) {
+                            current
+                        } else {
+                            current + (categoryId to existing.copy(error = null, loadMoreError = null))
+                        }
                     }
                 }
             } else {
@@ -9281,6 +9344,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else existing.items.filterNot { it.topic.id in vanishedIds }
                         val next = existing.copy(
                             items = prunedItems,
+                            error = null,
+                            loadMoreError = null,
                             pendingPage = if (incomingIds.isNotEmpty()) freshPage else existing.pendingPage,
                             incomingTopicIds = if (incomingIds.isNotEmpty()) incomingIds else existing.incomingTopicIds - vanishedIds,
                         )
@@ -9296,6 +9361,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             currentUi.copy(
                                 latest = currentLatest.copy(
                                     items = prunedItems,
+                                    error = null,
+                                    loadMoreError = null,
                                     pendingPage = syncedUi.pendingPage,
                                     incomingTopicIds = syncedUi.incomingTopicIds,
                                 ),
@@ -9313,6 +9380,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             "incoming-probe:hit",
                             "新话题探测命中: ${incomingIds.size} 条 (target=${feed.name})",
                         )
+                    }
+                } else if (
+                    latestFeedState.error != null ||
+                    latestFeedState.loadMoreError != null ||
+                    (_state.value.homeFeed == feed && (_state.value.latest.error != null || _state.value.latest.loadMoreError != null))
+                ) {
+                    var clearedFeedUi: TopicListUiState? = null
+                    _feedStates.update { current ->
+                        val existing = current[feed] ?: return@update current
+                        if (existing.error == null && existing.loadMoreError == null) {
+                            current
+                        } else {
+                            val next = existing.copy(error = null, loadMoreError = null)
+                            clearedFeedUi = next
+                            current + (feed to next)
+                        }
+                    }
+                    if (_state.value.homeFeed == feed) {
+                        _state.update { currentUi ->
+                            val currentLatest = currentUi.latest
+                            if (currentLatest.error == null && currentLatest.loadMoreError == null) {
+                                currentUi
+                            } else {
+                                currentUi.copy(
+                                    latest = currentLatest.copy(error = null, loadMoreError = null),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -9349,9 +9444,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val current = _categoryTopics.value[categoryId] ?: return
             val pending = current.pendingPage
             if (pending == null) {
-                if (current.incomingTopicIds.isNotEmpty()) {
+                if (current.incomingTopicIds.isNotEmpty() || current.error != null || current.loadMoreError != null) {
                     _categoryTopics.update { map ->
-                        map + (categoryId to current.copy(incomingTopicIds = emptySet()))
+                        map + (categoryId to current.copy(incomingTopicIds = emptySet(), error = null, loadMoreError = null))
                     }
                 }
                 return
@@ -9371,6 +9466,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _categoryTopics.update { map ->
                 map + (categoryId to current.copy(
                     items = newItems,
+                    error = null,
+                    loadMoreError = null,
                     pendingPage = null,
                     incomingTopicIds = emptySet(),
                     highlightedTopicIds = refreshedIds,
@@ -9387,8 +9484,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val current = _feedStates.value[feed] ?: _state.value.latest
             val pending = current.pendingPage
             if (pending == null) {
-                if (current.incomingTopicIds.isNotEmpty()) {
-                    val updated = current.copy(incomingTopicIds = emptySet())
+                if (current.incomingTopicIds.isNotEmpty() || current.error != null || current.loadMoreError != null) {
+                    val updated = current.copy(incomingTopicIds = emptySet(), error = null, loadMoreError = null)
                     _feedStates.update { it + (feed to updated) }
                     if (_state.value.homeFeed == feed) {
                         _state.update { it.copy(latest = updated) }
@@ -9411,6 +9508,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pageJobs[highlightJobKey]?.cancel()
             val updatedState = current.copy(
                 items = newItems,
+                error = null,
+                loadMoreError = null,
                 pendingPage = null,
                 incomingTopicIds = emptySet(),
                 highlightedTopicIds = refreshedIds,
@@ -9681,7 +9780,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val page = if (more) previous.page + 1 else 0
         pageJobs["category:$id"] = viewModelScope.launch {
             _categoryTopics.update { it + (id to previous.copy(
-                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null,
+                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null, loadMoreError = null,
             )) }
             try {
                 val sortOrder = _topicSortOrder.value.apiValue
@@ -9703,7 +9802,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _categoryTopics.update { it + (id to previous.copy(initialLoading = false, error = error.message ?: "加载失败")) }
+                val errorMessage = error.message ?: "加载失败"
+                _categoryTopics.update { states ->
+                    val latest = states[id] ?: previous
+                    val routeToFooter = more && latest.items.isNotEmpty()
+                    states + (id to latest.copy(
+                        initialLoading = false,
+                        refreshing = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ))
+                }
                 handlePageFailure(error) { loadCategory(id, slug, refresh = !more, more = more) }
             } finally {
                 _categoryTopics.update { states -> states[id]?.let {
@@ -9723,7 +9833,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val page = if (more) previous.page + 1 else 0
         pageJobs[key] = viewModelScope.launch {
             _userTopicStates.update { it + (key to previous.copy(
-                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null,
+                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null, loadMoreError = null,
             )) }
             try {
                 val result = if (isBookmark) repository.fetchUserBookmarks(username, page) else repository.fetchUserCreatedTopics(username, page)
@@ -9735,7 +9845,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _userTopicStates.update { it + (key to previous.copy(initialLoading = false, error = error.message ?: "加载失败")) }
+                val errorMessage = error.message ?: "加载失败"
+                _userTopicStates.update { states ->
+                    val latest = states[key] ?: previous
+                    val routeToFooter = more && latest.items.isNotEmpty()
+                    states + (key to latest.copy(
+                        initialLoading = false,
+                        refreshing = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ))
+                }
                 handlePageFailure(error) { loadUserTopics(username, isBookmark, refresh = !more, more = more) }
             } finally {
                 _userTopicStates.update { states -> states[key]?.let {
@@ -10100,7 +10221,7 @@ fun openTopicSearch(topicId: Long, title: String) {
         val previous = _search.value
         val sequence = searchSequence
         val accountGeneration = accountScopeGeneration
-        _search.update { it.copy(results = it.results.copy(initialLoading = page == 1, loadingMore = page > 1, error = null)) }
+        _search.update { it.copy(results = it.results.copy(initialLoading = page == 1, loadingMore = page > 1, error = null, loadMoreError = null)) }
         try {
             val result = repository.search(query, page, previous.order)
             if (sequence != searchSequence || accountGeneration != accountScopeGeneration) return
@@ -10117,7 +10238,18 @@ fun openTopicSearch(topicId: Long, title: String) {
             throw error
         } catch (error: Exception) {
             if (sequence != searchSequence || accountGeneration != accountScopeGeneration) return
-            _search.update { it.copy(results = it.results.copy(initialLoading = false, loadingMore = false, error = error.message ?: "搜索失败")) }
+            val errorMessage = error.message ?: "搜索失败"
+            _search.update { state ->
+                val routeToFooter = page > 1 && state.results.items.isNotEmpty()
+                state.copy(
+                    results = state.results.copy(
+                        initialLoading = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ),
+                )
+            }
             handlePageFailure(error) { updateSearch(_search.value.query) }
         }
     }
@@ -10155,6 +10287,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             readSyncVerificationProbePath = null
         }
         browser.onSilentChallengeCleared = {
+            clearStaleListTimeoutErrors()
             if (_readSyncVerifyBanner.value) {
                 diagnostics.log("后台静默过盾已自动恢复，收起手工验证提示")
                 _readSyncVerifyBanner.value = false
@@ -10230,8 +10363,20 @@ fun openTopicSearch(topicId: Long, title: String) {
     @Volatile private var lastFollowingWarmUser: String? = null
     @Volatile private var lastTagsSyncAt = 0L
 
+    private suspend fun clearSubsiteCookiesIfAccountChanged(previousCachedUid: Long, newUserId: Long) {
+        if (previousCachedUid > 0L && newUserId > 0L && previousCachedUid != newUserId) {
+            diagnostics.log("检测到重登账号变更($previousCachedUid -> $newUserId)，清理旧账号子站会话 Cookie")
+            runCatching { store.clearSubsiteCookiesOnAccountMismatch() }
+                .onFailure { diagnostics.log("清理旧账号子站会话 Cookie 跳过: ${it.javaClass.simpleName}") }
+        }
+    }
+
     private fun applyAuthenticatedUserSeed(user: org.linuxdo.android.data.DiscourseUser) {
         if (user.id <= 0L || user.username.isBlank()) return
+        val previousCachedUid = container.preferences.getLong("cached_username_user_id", 0L)
+        if (previousCachedUid > 0L && previousCachedUid != user.id) {
+            viewModelScope.launch { clearSubsiteCookiesIfAccountChanged(previousCachedUid, user.id) }
+        }
         lastAuthenticatedSeedAt = SystemClock.elapsedRealtime()
         store.saveCurrentUserId(user.id)
         container.reading.switchUser(user.id)
@@ -10359,6 +10504,8 @@ fun openTopicSearch(topicId: Long, title: String) {
                 } else {
                     val username = currentUser.username
                     diagnostics.log("登录态有效: $username")
+                    val previousCachedUid = container.preferences.getLong("cached_username_user_id", 0L)
+                    clearSubsiteCookiesIfAccountChanged(previousCachedUid, currentUser.id)
                     lastAuthenticatedSeedAt = SystemClock.elapsedRealtime()
                     store.saveCurrentUserId(currentUser.id)
                     container.reading.switchUser(currentUser.id)
@@ -10655,7 +10802,7 @@ fun openTopicSearch(topicId: Long, title: String) {
         val page = if (more) previous.page + 1 else 0
         pageJobs["tag:$tag"] = viewModelScope.launch {
             _tagTopics.update { it + (tag to previous.copy(
-                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null,
+                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null, loadMoreError = null,
             )) }
             try {
                 val sortOrder = _topicSortOrder.value.apiValue
@@ -10674,7 +10821,18 @@ fun openTopicSearch(topicId: Long, title: String) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _tagTopics.update { it + (tag to previous.copy(initialLoading = false, error = error.message ?: "加载失败")) }
+                val errorMessage = error.message ?: "加载失败"
+                _tagTopics.update { states ->
+                    val latest = states[tag] ?: previous
+                    val routeToFooter = more && latest.items.isNotEmpty()
+                    states + (tag to latest.copy(
+                        initialLoading = false,
+                        refreshing = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ))
+                }
                 handlePageFailure(error) { loadTagTopics(tag, refresh = !more, more = more) }
             } finally {
                 _tagTopics.update { states -> states[tag]?.let {
@@ -11047,6 +11205,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             verificationDismissed = false
             startGlobalMessageBusIfEligible()
             if (verificationReturnScreen == Screen.List) {
+                clearStaleListTimeoutErrors()
                 activeTopicIds.toList().forEach { tid ->
                     beginReadTracking(tid)
                     startTopicLiveUpdates(tid)
@@ -12245,6 +12404,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             loadingMore = page > 0,
             initialLoading = page == 0 && current.items.isEmpty() && !pullRefresh,
             error = null,
+            loadMoreError = null,
         )
         _feedStates.update { it + (feed to loadingState) }
         if (_state.value.homeFeed == feed) {
@@ -12283,6 +12443,7 @@ fun openTopicSearch(topicId: Long, title: String) {
                 loadingMore = false,
                 initialLoading = false,
                 error = null,
+                loadMoreError = null,
                 pendingPage = if (page == 0) null else current.pendingPage,
                 incomingTopicIds = if (page == 0) emptySet() else current.incomingTopicIds,
             )
@@ -12299,19 +12460,19 @@ fun openTopicSearch(topicId: Long, title: String) {
             if (requestScopeGeneration != accountScopeGeneration) return
             if (!pullRefresh && current.items.isNotEmpty()) {
                 diagnostics.log("自动刷新列表遇 CF 挑战，保留当前缓存列表: ${error.message}")
-                settleFeedLoading(feed, null)
+                settleFeedLoading(feed, null, isLoadMore = page > 0)
                 return
             }
-            settleFeedLoading(feed)
+            settleFeedLoading(feed, isLoadMore = page > 0)
             enterWebScreen(Screen.Verify, error.message.orEmpty(), error.readProbePath)
         } catch (error: RateLimitException) {
             if (requestScopeGeneration != accountScopeGeneration) return
             val current = _feedStates.value[feed] ?: TopicListUiState()
             if (current.items.isNotEmpty()) {
                 diagnostics.log("列表受限流冷却保护，继续展示本地缓存: ${error.message}")
-                settleFeedLoading(feed, null)
+                settleFeedLoading(feed, null, isLoadMore = page > 0)
             } else {
-                settleFeedLoading(feed, error.message)
+                settleFeedLoading(feed, error.message, isLoadMore = page > 0)
             }
         } catch (error: HttpStatusException) {
             if (requestScopeGeneration != accountScopeGeneration) return
@@ -12321,11 +12482,11 @@ fun openTopicSearch(topicId: Long, title: String) {
                 error.message ?: "加载失败 (HTTP ${error.status})"
             }
             diagnostics.log("加载 ${feed.label} 失败: $msg")
-            settleFeedLoading(feed, msg)
+            settleFeedLoading(feed, msg, isLoadMore = page > 0)
         } catch (error: Exception) {
             if (requestScopeGeneration != accountScopeGeneration) return
             diagnostics.log("加载 ${feed.label} 异常: ${error.message}")
-            settleFeedLoading(feed, error.message ?: error.javaClass.simpleName)
+            settleFeedLoading(feed, error.message ?: error.javaClass.simpleName, isLoadMore = page > 0)
         } finally {
             loadingFeeds.remove(feed, requestScopeGeneration)
         }
@@ -12341,13 +12502,19 @@ fun openTopicSearch(topicId: Long, title: String) {
         }
     }
 
-    private fun settleFeedLoading(feed: HomeFeedType, message: String? = null) {
+    private fun settleFeedLoading(
+        feed: HomeFeedType,
+        message: String? = null,
+        isLoadMore: Boolean = false,
+    ) {
         val current = _feedStates.value[feed] ?: if (_state.value.homeFeed == feed) _state.value.latest else TopicListUiState()
+        val routeToFooter = message != null && isLoadMore && current.items.isNotEmpty()
         val settled = current.copy(
             refreshing = false,
             loadingMore = false,
             initialLoading = false,
-            error = message,
+            error = if (routeToFooter) null else message,
+            loadMoreError = if (routeToFooter) message else null,
         )
         _feedStates.update { it + (feed to settled) }
         if (_state.value.homeFeed == feed) {
@@ -13260,7 +13427,7 @@ fun openTopicSearch(topicId: Long, title: String) {
         /** 未恢复挑战的避让、进首页/回前台稳定期、低峰静默门槛与子站串行间隔。 */
         private const val AUTO_SITE_AUTH_INTERVAL_MS = 6 * 60 * 60 * 1_000L
         private const val AUTO_SITE_AUTH_AFTER_CHALLENGE_MS = 5 * 60_000L
-        private const val AUTO_SITE_AUTH_START_DELAY_MS = 60_000L
+        private const val AUTO_SITE_AUTH_START_DELAY_MS = 180_000L
         private const val AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS = 20_000L
         private const val AUTO_SITE_AUTH_LOW_PEAK_FG_IDLE_MS = 15_000L
         private const val AUTO_SITE_READ_LOW_PEAK_FG_IDLE_MS = 10_000L

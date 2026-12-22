@@ -770,7 +770,15 @@ class DohFailoverCoordinator(
             (t is SSLException && !isDefinitiveDohEchError(t)) ||
             msg.contains("connection_failed") ||
             msg.contains("connect_timeout") ||
-            msg.contains("handshake_timeout")
+            msg.contains("handshake_timeout") ||
+            msg.contains("connect_refused") ||
+            msg.contains("connect_unreachable") ||
+            msg.contains("connect_reset") ||
+            msg.contains("read_eof") ||
+            msg.contains("read_reset") ||
+            msg.contains("read_broken_pipe") ||
+            msg.contains("write_broken_pipe") ||
+            msg.contains("write_reset")
     }
 
     /**

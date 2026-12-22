@@ -101,7 +101,6 @@ object Config {
             p.startsWith("/letter_avatar") ||
             p.startsWith("/images/") ||
             p.startsWith("/svg-sprite/") ||
-            p.startsWith("/uploads/default/") ||
             p.startsWith("/stylesheets/")
     }
 

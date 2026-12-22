@@ -16,6 +16,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import okhttp3.CookieJar
 import org.linuxdo.android.Config
 import org.linuxdo.android.data.SessionStore
 import org.linuxdo.android.net.anycast.AnycastDns
@@ -278,12 +280,16 @@ private class SessionHeaderInterceptor(
 
     private fun interceptSession(chain: Interceptor.Chain): Response {
         val original = chain.request()
+        val isExplicitImage = SiteImageGateInterceptor.isExplicitRequest(original)
         SiteImageGateInterceptor.awaitSendSlot(chain, original, store)
         val host = original.url.host
         val isLinuxDoHost = host == Config.HOST || host.endsWith(".${Config.HOST}")
         val isChallengePlatformHost = host == CHALLENGES_HOST || host.endsWith(".$CHALLENGES_HOST")
         if ((!isLinuxDoHost && !isChallengePlatformHost) || !original.url.isHttps) {
-            val cleanBuilder = original.newBuilder().removeHeader("Cookie").removeHeader("X-CSRF-Token")
+            val cleanBuilder = original.newBuilder()
+                .removeHeader("Cookie")
+                .removeHeader("X-CSRF-Token")
+                .removeHeader(SiteImageGateInterceptor.EXPLICIT_IMAGE_HEADER)
             if (original.url.isHttps && isCdnHost(host)) {
                 val activeUa = runCatching { store.userAgentOrNull() }.getOrNull() ?: userAgent
                 cleanBuilder.header("User-Agent", activeUa)
@@ -306,6 +312,7 @@ private class SessionHeaderInterceptor(
 
         var requestUserAgent = store.userAgentOrNull() ?: userAgent
         val builder = original.newBuilder()
+            .removeHeader(SiteImageGateInterceptor.EXPLICIT_IMAGE_HEADER)
         val siteReferer = when (host) {
             "credit.linux.do" -> "https://credit.linux.do/home"
             "cdk.linux.do" -> "https://cdk.linux.do/dashboard"
@@ -401,7 +408,7 @@ private class SessionHeaderInterceptor(
             outgoing.url,
             store,
             isSignature = outgoing.tag(SiteImageGateInterceptor.SignatureRequest::class.java) != null,
-            isExplicitDownload = outgoing.tag(SiteImageGateInterceptor.ExplicitDownloadRequest::class.java) != null,
+            isExplicitDownload = isExplicitImage,
         )
         if ((original.tag(org.linuxdo.android.push.PushSessionProvider::class.java)
                 ?.backgroundRequestDelayMs() ?: 0L) > 0L) {
@@ -473,12 +480,20 @@ private class SessionHeaderInterceptor(
                 if (!sameUserAgent && responseCookies.any { isCloudflareCookie(it.name) }) {
                     NetDiagnostics.log("忽略浏览器标识切换前的响应安全 Cookie，保留登录凭据更新")
                 }
+                val isSessionDeletionProbe = original.tag(ActiveSessionRequest::class.java)?.isSessionDeletionProbe == true
+                val isExplicitLogoutPath = encodedPath == "/session" ||
+                    encodedPath.startsWith("/session/logout") ||
+                    encodedPath.startsWith("/logout")
+                val isCfChallenge = response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
+                val deferAuthDeletion = !isSessionDeletionProbe && !isExplicitLogoutPath &&
+                    (response.code in 200..399 || response.code == 429 || isCfChallenge)
                 store.applyResponseCookies(
                     if (sameUserAgent) responseCookies else responseCookies.filterNot { isCloudflareCookie(it.name) },
                     requestUrl = original.url.toString(),
                     requestGeneration = generation,
                     sentCookies = SessionStore.parseCookieHeader(cookieHeader),
                     source = "OkHttp HTTP ${response.code}",
+                    deferAuthTokenDeletion = deferAuthDeletion,
                 )
             }
             return response
@@ -516,21 +531,38 @@ private class SessionHeaderInterceptor(
 private class StaticCdnRewriteInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        if ((request.method != "GET" && request.method != "HEAD") ||
-            request.tag(SiteImageGateInterceptor.ExplicitDownloadRequest::class.java) != null
-        ) {
+        if ((request.method != "GET" && request.method != "HEAD") || !request.url.isHttps) {
             return chain.proceed(request)
         }
         val url = request.url
-        if (!url.isHttps || !url.host.equals(Config.HOST, ignoreCase = true)) {
+        val encodedPath = url.encodedPath
+        val cdnBase = (Config.cdnUrl ?: Config.DEFAULT_CDN_URL).toHttpUrlOrNull()
+        if (cdnBase != null &&
+            url.host.equals(cdnBase.host, ignoreCase = true) &&
+            encodedPath.startsWith("/uploads/default/")
+        ) {
+            val response = chain.proceed(request)
+            if (response.code in setOf(403, 404)) {
+                response.close()
+                val originUrl = url.newBuilder()
+                    .scheme("https")
+                    .host(Config.HOST)
+                    .port(443)
+                    .build()
+                return chain.proceed(request.newBuilder().url(originUrl).build())
+            }
+            return response
+        }
+        if (request.tag(SiteImageGateInterceptor.ExplicitDownloadRequest::class.java) != null) {
             return chain.proceed(request)
         }
-        val encodedPath = url.encodedPath
+        if (!url.host.equals(Config.HOST, ignoreCase = true)) {
+            return chain.proceed(request)
+        }
         if (!Config.isStaticCdnPath(encodedPath)) {
             return chain.proceed(request)
         }
-        val cdnBase = (Config.cdnUrl ?: Config.DEFAULT_CDN_URL).toHttpUrlOrNull()
-            ?: return chain.proceed(request)
+        cdnBase ?: return chain.proceed(request)
         if (cdnBase.host.equals(url.host, ignoreCase = true)) {
             return chain.proceed(request)
         }
@@ -556,6 +588,7 @@ data class ActiveSessionRequest(
     @Volatile var sentSessionTokenHash: String? = null,
     val isClearanceProbe: Boolean = false,
     val isDisposableBeacon: Boolean = false,
+    val isSessionDeletionProbe: Boolean = false,
 )
 
 internal fun isCdnHost(host: String): Boolean {
@@ -615,11 +648,69 @@ private fun clearanceRequestPurpose(request: okhttp3.Request): String = when {
     else -> "普通API"
 }
 
+/** 供 Rust 进程内图片拉取返回的 HTTP 状态异常。 */
+internal class RustImageHttpException(val statusCode: Int, message: String) : IOException(message)
+
+/** 专供无 Cookie 静态 CDN 资源在 Rust 通道失败后的系统 TLS 兜底客户端（平台 Socket/DNS + 自动连接重试）。 */
+internal fun buildCookielessSystemImageClient(): OkHttpClient =
+    OkHttpClient.Builder()
+        .dns(Dns.SYSTEM)
+        .cookieJar(CookieJar.NO_COOKIES)
+        .connectionPool(ConnectionPool(4, 1, TimeUnit.MINUTES))
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(Config.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+/** 解析站内图片/附件请求应携带的 Cookie；独立 CDN 域恒返回空字符串以避开锁争用。 */
+internal suspend fun resolveSiteImageCookieHeader(
+    url: HttpUrl,
+    store: SessionStore,
+    isPublicStaticIcon: Boolean,
+): String {
+    val host = url.host
+    if (!url.isHttps || isCdnHost(host)) return ""
+    val isLinuxDoHost = host == Config.HOST || host.endsWith(".${Config.HOST}")
+    if (!isLinuxDoHost) return ""
+    if (isPublicStaticIcon) {
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull()
+        val rawWebCookieHeader = manager?.getCookie(url.toString()).orEmpty()
+        val webCookies = SessionStore.parseCookieHeader(rawWebCookieHeader).toMutableMap()
+        val clearanceName = Config.CF_CLEARANCE_COOKIE
+        val rawClearances = rawWebCookieHeader.split(';')
+            .map { it.trim() }
+            .filter { it.substringBefore('=').trim().equals(clearanceName, ignoreCase = true) }
+            .map { it.substringAfter('=').trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (host == Config.HOST && rawClearances.size > 1) {
+            val bestRaw = rawClearances.lastOrNull { !store.isClearanceChallenged(it) }
+            if (bestRaw != null) webCookies[clearanceName] = bestRaw else webCookies.remove(clearanceName)
+        } else if (host == Config.HOST && rawClearances.size == 1 && store.isClearanceChallenged(rawClearances.single())) {
+            webCookies.remove(clearanceName)
+        }
+        val publicCookies = webCookies.filterKeys { key ->
+            !key.equals(Config.SESSION_COOKIE, ignoreCase = true) &&
+                !key.equals("_forum_session", ignoreCase = true)
+        }
+        return SessionStore.toCookieHeader(publicCookies)
+    }
+    return withContext(Dispatchers.Main) {
+        val rawWebCookieHeader = runCatching { CookieManager.getInstance().getCookie(url.toString()).orEmpty() }.getOrDefault("")
+        if (host == Config.HOST) SessionStore.toCookieHeader(store.syncFromWebView())
+        else SessionStore.filterSubsiteCookies(host, rawWebCookieHeader)
+    }
+}
+
 /**
  * 图片失败是否值得稍后自动重试：门禁拒绝、网络抖动、429/408/5xx。
  * 404、403（受保护附件 / 盾拦截）、解码失败等确定性错误返回 false，交给调用方降级或占位，不去反复撞墙。
  */
 fun isTransientImageError(error: Throwable?): Boolean = when (error) {
+    is RustImageHttpException -> error.statusCode.let { it == 408 || it == 429 || it >= 500 }
     is coil.network.HttpException -> error.response.code.let { it == 408 || it == 429 || it >= 500 }
     is IOException -> true
     else -> false
@@ -799,6 +890,13 @@ internal object SiteImageGateInterceptor {
     /** 用户主动点击触发的显式文件/附件下载，不进列表图片门禁排队与冷却。 */
     data object ExplicitDownloadRequest
 
+    /** Coil 查看大图等用户主动触发的图片请求标记头，仅在本地拦截器消费并在发往网络前剥离。 */
+    const val EXPLICIT_IMAGE_HEADER = "X-LinuxDo-Explicit-Image"
+
+    fun isExplicitRequest(request: okhttp3.Request): Boolean =
+        request.tag(ExplicitDownloadRequest::class.java) != null ||
+            request.header(EXPLICIT_IMAGE_HEADER) == "1"
+
     private const val EMOJI_CONCURRENT = 12
     private const val AVATAR_CONCURRENT = 3
     private const val MEDIA_CONCURRENT = 4
@@ -863,7 +961,7 @@ internal object SiteImageGateInterceptor {
 
     fun intercept(chain: Interceptor.Chain, store: SessionStore): Response {
         val request = chain.request()
-        if (request.tag(ExplicitDownloadRequest::class.java) != null) return chain.proceed(request)
+        if (isExplicitRequest(request)) return chain.proceed(request)
         val isSignature = request.tag(SignatureRequest::class.java) != null
         val category = categorize(request.url, isSignature)
         if (category == ImageCategory.NONE) return chain.proceed(request)
@@ -898,7 +996,7 @@ internal object SiteImageGateInterceptor {
 
     /** 网络拦截器逐次准入，重定向与重试也计数；异步图片使用独立 Dispatcher，取消时立刻退还时间窗名额。 */
     fun awaitSendSlot(chain: Interceptor.Chain, request: okhttp3.Request, store: SessionStore) {
-        if (request.tag(ExplicitDownloadRequest::class.java) != null) return
+        if (isExplicitRequest(request)) return
         val isSignature = request.tag(SignatureRequest::class.java) != null
         val category = categorize(request.url, isSignature)
         if (category != ImageCategory.AVATAR && category != ImageCategory.MEDIA) return
@@ -966,6 +1064,36 @@ internal object SiteImageGateInterceptor {
             "站内图片限流(${if (cfChallenge) "CF质询" else "429"}): ${response.request.url.encodedPath}，" +
                 "图片暂停 ${cooldownMs / 1_000L}s (与主API隔离)",
         )
+    }
+
+    /** 供 Rust 图片 Fetcher 在主站非 CDN 图片请求前核验恢复窗口与限流冷却。 */
+    fun checkBeforeExternalFetch(
+        url: okhttp3.HttpUrl,
+        store: SessionStore,
+        isExplicit: Boolean,
+    ) {
+        if (isExplicit) return
+        val category = categorize(url, isSignature = false)
+        if (category == ImageCategory.NONE) return
+        checkRecovery(url, store, isSignature = false, isExplicitDownload = false)
+        checkCooldown()
+    }
+
+    /** 供 Rust 图片/媒体引擎同步 429 / CF 质询冷却信号，与主 API 隔离。 */
+    fun recordExternalFailureSignal(
+        status: Int,
+        cfMitigated: String?,
+        retryAfter: String?,
+        path: String,
+    ) {
+        val cfChallenge = status in setOf(403, 503) &&
+            cfMitigated?.contains("challenge", ignoreCase = true) == true
+        if (status != 429 && !cfChallenge) return
+        val cooldownMs = HttpHeaderUtils.rateLimitCooldownMs(
+            HttpHeaderUtils.parseRetryAfter(retryAfter),
+            if (cfChallenge) DEFAULT_COOLDOWN_MS * 2 else DEFAULT_COOLDOWN_MS,
+        )
+        recordImageCooldownMs(durationMs = cooldownMs, path = path, cfChallenge = cfChallenge)
     }
 
     /** 供站内签名/媒体加载器在遇到 429 或 CF 质询时同步站内图片冷却，不污染主站 API 冷却池。 */

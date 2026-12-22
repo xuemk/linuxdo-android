@@ -107,6 +107,7 @@ browser.webRequest.onBeforeSendHeaders.addListener(async details => {
     else authorization.cookies.delete("_t");
   } else if (details.tabId >= 0 && response.bound !== false) {
     sharedAuthTabs.set(details.tabId, response.generation);
+    responseSyncTabs.add(details.tabId);
   }
   const incoming = authorization ? authorization.cookies : new Map();
   const cookies = existing.filter(([name, value]) => name !== "_t" &&
@@ -366,11 +367,13 @@ function connectCookieControl() {
           const filterSet = Array.isArray(request.onlyValues) && request.onlyValues.length > 0
             ? new Set(request.onlyValues)
             : null;
+          const stripAuth = request.stripAuthCookies === true;
           for (const cookie of cookies) {
-            if (cookie.name && cookie.name.toLowerCase() === "cf_clearance") {
-              if (!filterSet || filterSet.has(cookie.value)) {
-                try { await removeCookie(cookie, store); } catch (error) {}
-              }
+            const lowerName = cookie.name ? cookie.name.toLowerCase() : "";
+            const isTargetClearance = lowerName === "cf_clearance" && (!filterSet || filterSet.has(cookie.value));
+            const isTargetAuth = stripAuth && (lowerName === "_t" || lowerName === "_forum_session");
+            if (isTargetClearance || isTargetAuth) {
+              try { await removeCookie(cookie, store); } catch (error) {}
             }
           }
           port.postMessage({ id: request.id, value: true });
