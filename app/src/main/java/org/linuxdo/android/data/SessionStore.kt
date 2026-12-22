@@ -188,6 +188,48 @@ internal object NoExcerptModeMigration {
 }
 
 /**
+ * 服务端响应删除当前 `_t` 的待复核记录（issue #17）。
+ *
+ * 单个响应（后台请求、Connect SSO 子站握手、token 轮换窗口内的并发迟到响应、
+ * GeckoView 共享 `_t`）携带的过期 `_t` 不足以证明登录已失效：立即清空本地
+ * 会话会造成前台浏览中途被强制掉登录。删除先登记为 suspect 并保留凭据，
+ * 由上层经 `/session/current.json` 复核确认未登录后才真正清除。
+ * 只保存 token 的 SHA-256，不保存明文。
+ */
+data class SessionRevocationSuspect(
+    val tokenHash: String,
+    val userId: Long,
+    val generation: Long,
+    val firstSeenElapsedMs: Long,
+    val lastSeenElapsedMs: Long,
+    val source: String,
+    val path: String,
+    val observations: Int = 1,
+)
+
+/** `_t` 过期响应的处置判定（纯逻辑，便于审查竞态分支）。 */
+internal object SessionRevocationPolicy {
+    enum class Decision { APPLY_DELETION, DEFER_AND_REVERIFY, IGNORE_STALE }
+
+    /**
+     * @param sentTokenEqualsCurrent 该请求发出时携带的 `_t` 是否仍是当前 `_t`。
+     *   轮换后旧 token 的撤销不代表新 token 被撤销，迟到响应直接忽略。
+     * @param explicitLogoutPath 显式退出登录路径的删除是用户意图，立即生效。
+     */
+    fun decide(
+        sentTokenEqualsCurrent: Boolean,
+        explicitLogoutPath: Boolean,
+    ): Decision = when {
+        !sentTokenEqualsCurrent -> Decision.IGNORE_STALE
+        explicitLogoutPath -> Decision.APPLY_DELETION
+        else -> Decision.DEFER_AND_REVERIFY
+    }
+
+    fun isExplicitLogoutPath(path: String): Boolean =
+        path == "/logout" || path.startsWith("/logout/") || path == "/session/logout"
+}
+
+/**
  * 会话 Cookie 的加密持久化,同时负责与 WebView CookieManager 双向同步。
  *
  * 约定:WebView 的 CookieManager 是"现场真相";只要它非空就以它为准并回写加密存储,
@@ -199,6 +241,11 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     /** 当前活跃账号的备份凭据回退提供者（由容器注入，在加密库或 WebView 意外丢失 _t 时兜底恢复）。 */
     var accountCookieFallback: ((expectedUserId: Long) -> Map<String, String>?)? = null
     var onAccountCookiesChanged: ((userId: Long, cookies: Map<String, String>) -> Unit)? = null
+    /** `_t` 删除待复核通知（issue #17）；回调须非阻塞，自行切协程复核。 */
+    var onSessionRevocationSuspected: ((SessionRevocationSuspect) -> Unit)? = null
+    @Volatile var pendingRevocationSuspect: SessionRevocationSuspect? = null
+        private set
+    @Volatile private var lastRevocationNotifyElapsedMs = 0L
     @Volatile var cookieVersion: Long = 0L
         private set
     @Volatile var sessionGeneration: Long = 1L
@@ -421,6 +468,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     }
 
     fun advanceSessionGeneration(): Long {
+        pendingRevocationSuspect = null
         clearChallengedClearances()
         return synchronized(clearanceRecoveryLock) {
             clearanceRecoveryIds.clear()
@@ -722,6 +770,29 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         )
         deletionHeaders.forEach { manager.setCookie(Config.BASE_URL, it) }
         manager.flush()
+    }
+
+    /**
+     * 复核确认服务端已未登录后才真正清除 `_t`（issue #17）。
+     * token 已轮换、账号已切换或代次已变更时拒绝清除，避免误杀新会话。
+     * 须在主线程调用（内部触碰 CookieManager）。
+     */
+    fun confirmSessionRevoked(suspect: SessionRevocationSuspect): Boolean {
+        if (sessionChanging || suspect.generation != sessionGeneration) return false
+        if (suspect.userId > 0L && suspect.userId != currentUserId()) return false
+        if (authTokenHash(storedCookies()[Config.SESSION_COOKIE]) != suspect.tokenHash) return false
+        pendingRevocationSuspect = null
+        clearSessionCookie("复核 /session/current 确认未登录后清除 _t (source=${suspect.source}, path=${suspect.path})")
+        return true
+    }
+
+    /** 复核确认仍登录（或 token 已轮换）时撤销 suspect，保留凭据。 */
+    fun dismissRevocationSuspect(suspect: SessionRevocationSuspect, reason: String) {
+        if (pendingRevocationSuspect?.tokenHash != suspect.tokenHash) return
+        pendingRevocationSuspect = null
+        org.linuxdo.android.net.NetDiagnostics.log(
+            "[会话状态] _t 删除复核通过，保留登录态: $reason (source=${suspect.source}, path=${suspect.path}, observations=${suspect.observations})",
+        )
     }
 
     /**
@@ -1108,8 +1179,54 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             if ((requestGeneration != null && requestGeneration != sessionGeneration) || sessionChanging) return@withLock
             val previousToken = if (mainAuth && cookie.name == Config.SESSION_COOKIE) merged[cookie.name] else null
             val expired = cookie.expiresAt <= now || (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.value.isBlank())
+            // issue #17：当前 _t 的删除响应先待复核，不立即清空本地会话。
+            // 迟到响应（sent != current）已在上方 mainAuth 分支忽略；显式退出路径立即生效。
+            val deferRevocation = expired && mainAuth && cookie.name == Config.SESSION_COOKIE &&
+                !merged[cookie.name].isNullOrBlank() &&
+                !authoritativeAuth &&
+                SessionRevocationPolicy.decide(
+                    sentTokenEqualsCurrent = sentCookies[cookie.name] == merged[cookie.name],
+                    explicitLogoutPath = SessionRevocationPolicy.isExplicitLogoutPath(requestUrl.toHttpUrl().encodedPath),
+                ) == SessionRevocationPolicy.Decision.DEFER_AND_REVERIFY
             if (expired) {
-                if (mainAuth && cookie.name == Config.SESSION_COOKIE) {
+                if (deferRevocation) {
+                    val tokenHash = authTokenHash(merged[cookie.name])
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val existing = pendingRevocationSuspect?.takeIf {
+                        it.tokenHash == tokenHash && it.generation == sessionGeneration
+                    }
+                    val suspect = existing?.copy(
+                        lastSeenElapsedMs = nowElapsed,
+                        source = source,
+                        path = requestUrl.toHttpUrl().encodedPath,
+                        observations = existing.observations + 1,
+                    ) ?: SessionRevocationSuspect(
+                        tokenHash = tokenHash,
+                        userId = currentUserId(),
+                        generation = sessionGeneration,
+                        firstSeenElapsedMs = nowElapsed,
+                        lastSeenElapsedMs = nowElapsed,
+                        source = source,
+                        path = requestUrl.toHttpUrl().encodedPath,
+                    )
+                    pendingRevocationSuspect = suspect
+                    org.linuxdo.android.net.NetDiagnostics.log(
+                        "[会话状态] 服务端响应删除 _t，待复核不立即清除: source=$source," +
+                            " path=${suspect.path}, uid=${suspect.userId}, gen=$sessionGeneration," +
+                            " observations=${suspect.observations}",
+                    )
+                    // WebView 可能已先行删掉自己的 _t 副本；复核期间把保留的凭据种回，
+                    // 避免浏览器侧与加密存储分叉。复核确认未登录后由 clearSessionCookie 统一清除。
+                    setWebCookie(
+                        manager,
+                        "${cookie.name}=${merged[cookie.name]}; Path=/; Secure; HttpOnly; SameSite=Lax",
+                    )
+                    // 去抖：同一 suspect 60 秒内只通知一次复核，避免并发删除响应连环触发。
+                    if (existing == null || nowElapsed - lastRevocationNotifyElapsedMs >= REVOCATION_RENOTIFY_MS) {
+                        lastRevocationNotifyElapsedMs = nowElapsed
+                        runCatching { onSessionRevocationSuspected?.invoke(suspect) }
+                    }
+                } else if (mainAuth && cookie.name == Config.SESSION_COOKIE) {
                     noteRejectedAuthToken(authTokenHash(sentCookies[cookie.name]), currentUserId(), sessionGeneration)
                     org.linuxdo.android.net.NetDiagnostics.log(
                         "[会话状态] 服务端响应撤销/过期 _t Cookie: source=$source, path=${requestUrl.toHttpUrl().encodedPath}, uid=${currentUserId()}, gen=$sessionGeneration",
@@ -1119,9 +1236,11 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                         "[会话状态] 响应移除 _t Cookie(domain=${cookie.domain}, source=$source, uid=${currentUserId()}, gen=$sessionGeneration)",
                     )
                 }
-                if (requestUrl.toHttpUrl().host == Config.HOST) merged.remove(cookie.name)
-                val domain = if (mainAuth || cookie.hostOnly) "" else "; Domain=${cookie.domain}"
-                setWebCookie(manager, "${cookie.name}=; Max-Age=0; Path=${cookie.path}$domain; Secure", targetUrl)
+                if (!deferRevocation) {
+                    if (requestUrl.toHttpUrl().host == Config.HOST) merged.remove(cookie.name)
+                    val domain = if (mainAuth || cookie.hostOnly) "" else "; Domain=${cookie.domain}"
+                    setWebCookie(manager, "${cookie.name}=; Max-Age=0; Path=${cookie.path}$domain; Secure", targetUrl)
+                }
             } else {
                 // 防止已被挑战判废的 cf_clearance 借响应 Set-Cookie 回写覆盖刚签发的新值
                 if (requestUrl.toHttpUrl().host == Config.HOST && cookie.name.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true) && isClearanceChallenged(cookie.value)) {
@@ -1133,11 +1252,18 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 ) {
                     merged[cookie.name] = cookie.value
                 }
+                if (mainAuth && cookie.name == Config.SESSION_COOKIE &&
+                    pendingRevocationSuspect?.tokenHash != null &&
+                    pendingRevocationSuspect?.tokenHash != authTokenHash(cookie.value)
+                ) {
+                    // _t 已轮换为新值，旧 suspect 不再指向当前凭据。
+                    pendingRevocationSuspect = null
+                }
                 val normalized = if (mainAuth) cookie.toString().replace(Regex("; domain=[^;]+", RegexOption.IGNORE_CASE), "") else cookie.toString()
                 val accepted = setWebCookie(manager, normalized, targetUrl)
                 if (authoritativeAuth && mainAuth) check(accepted) { "登录凭据保存失败，请重试" }
             }
-            if (mainAuth && cookie.name == Config.SESSION_COOKIE && (expired || previousToken != cookie.value)) {
+            if (mainAuth && cookie.name == Config.SESSION_COOKIE && ((expired && !deferRevocation) || (!expired && previousToken != cookie.value))) {
                 org.linuxdo.android.net.NetDiagnostics.log(
                     "会话Cookie${if (expired) "服务端撤销" else "更新"}: source=$source" +
                         " path=${requestUrl.toHttpUrl().encodedPath} generation=$sessionGeneration" +
@@ -2002,6 +2128,8 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
 
     companion object {
         const val AUTOMATIC_NETWORK_FEATURES_AVAILABLE = true
+        /** 同一 _t 删除 suspect 的复核通知去抖间隔（issue #17）。 */
+        private const val REVOCATION_RENOTIFY_MS = 60_000L
         private const val PREFS_NAME = "session_secure"
         private const val PREFS_PLAIN_NAME = "app_preferences"
         private const val KEY_CURRENT_USER_ID = "current_user_id"

@@ -347,7 +347,13 @@ class GeckoAuthBridge private constructor(
                     )
                     if (store.sessionChanging || store.sessionGeneration != generation) return JSONObject().put("value", false)
                     val expectedToken = cookie.value.takeIf { it.isNotBlank() && cookie.expiresAt > System.currentTimeMillis() }
-                    accepted = store.storedCookies()[Config.SESSION_COOKIE] == expectedToken
+                    val storedToken = store.storedCookies()[Config.SESSION_COOKIE]
+                    // issue #17：_t 删除待复核时主存储保留凭据，Gecko 侧同样暂不删除，
+                    // 复核确认未登录后由主存储清除并经 readAuthCookies 同步。
+                    val deletionDeferred = expectedToken == null && storedToken == sentToken &&
+                        store.pendingRevocationSuspect != null
+                    if (deletionDeferred) cookieHeader = null
+                    accepted = storedToken == expectedToken || deletionDeferred
                 }
                 else -> return JSONObject().put("value", false)
             }

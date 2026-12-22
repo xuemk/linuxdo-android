@@ -5154,6 +5154,83 @@ class TopicRepository(
         )
     }
 
+    /**
+     * 复核 `_t` 删除 suspect（issue #17）：经 `/session/current.json` 确认真实登录态。
+     *
+     * - 仍登录且账号一致 → 撤销 suspect，保留凭据（删除响应多半来自子站 SSO
+     *   握手、轮换窗口并发或后台迟到响应）；
+     * - 连续两次确认未登录 → 才真正清除 `_t`（真实过期/撤销行为不变）；
+     * - 限流/挑战/网络异常 → 保守保留，等待下一次删除响应（60 秒去抖后）再复核；
+     * - token 已轮换/账号已切换 → suspect 已过期，直接丢弃。
+     * 单飞 + 同 token 30 秒去抖，避免复核请求自身携带的删除响应连环触发。
+     */
+    suspend fun verifySuspectedSessionRevocation(suspect: SessionRevocationSuspect) {
+        val store = sessionStore ?: return
+        revocationVerifyMutex.withLock {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (lastRevocationVerifyTokenHash == suspect.tokenHash &&
+                nowElapsed - lastRevocationVerifyAtElapsedMs < 30_000L
+            ) return
+            lastRevocationVerifyTokenHash = suspect.tokenHash
+            lastRevocationVerifyAtElapsedMs = nowElapsed
+            fun stillCurrent(): Boolean =
+                !store.sessionChanging &&
+                    suspect.generation == store.sessionGeneration &&
+                    (suspect.userId <= 0L || suspect.userId == store.currentUserId()) &&
+                    SessionStore.authTokenHash(store.storedCookies()[Config.SESSION_COOKIE]) == suspect.tokenHash
+            if (!stillCurrent()) {
+                store.dismissRevocationSuspect(suspect, "token 已轮换或账号已切换")
+                return
+            }
+            if (isRateLimitCoolingDown()) {
+                diagnostics.log("[会话状态] _t 删除复核暂缓：限流冷却中，保留登录态")
+                return
+            }
+            // 给轮换/SSO 握手留出落定时间，避免拿握手中间态判死刑。
+            delay(1_500L)
+            if (!stillCurrent()) {
+                store.dismissRevocationSuspect(suspect, "复核等待期间 token 已轮换")
+                return
+            }
+            var confirmedLoggedOut = 0
+            repeat(2) { attempt ->
+                if (!stillCurrent()) {
+                    store.dismissRevocationSuspect(suspect, "复核期间 token 已轮换")
+                    return
+                }
+                val user = try {
+                    fetchCurrentUserDetails(present = false)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    diagnostics.log(
+                        "[会话状态] _t 删除复核未确认(${error.javaClass.simpleName})，保留登录态等待下次复核",
+                    )
+                    return
+                }
+                if (user != null) {
+                    if (suspect.userId <= 0L || user.id == suspect.userId) {
+                        store.dismissRevocationSuspect(suspect, "/session/current 仍登录 uid=${user.id}")
+                    } else {
+                        diagnostics.log(
+                            "[会话状态] _t 删除复核账号不一致(expected=${suspect.userId}, actual=${user.id})，保留凭据交由常规对账处理",
+                        )
+                    }
+                    return
+                }
+                confirmedLoggedOut++
+                if (attempt == 0) delay(2_000L)
+            }
+            if (confirmedLoggedOut >= 2 && stillCurrent()) {
+                withContext(Dispatchers.Main) {
+                    if (store.confirmSessionRevoked(suspect)) {
+                        diagnostics.log("[会话状态] _t 删除复核两次确认未登录，已清除本地登录凭据")
+                    }
+                }
+            }
+        }
+    }
+
     private fun parseBooleanField(element: JsonElement?): Boolean? {
         val primitive = element as? JsonPrimitive ?: return null
         primitive.booleanOrNull?.let { return it }
@@ -6985,6 +7062,11 @@ class TopicRepository(
     }
 
     companion object {
+        /** `_t` 删除 suspect 复核单飞锁（issue #17），跨 Repository 实例共享。 */
+        private val revocationVerifyMutex = Mutex()
+        @Volatile private var lastRevocationVerifyTokenHash: String? = null
+        @Volatile private var lastRevocationVerifyAtElapsedMs = 0L
+
         /** 会话期待审评论的目标楼层补记：0 = 已知直接回复话题，>0 = 已知回复指定楼层，不存在 = 冷启动未知。 */
         private val pendingReplyTargets = ConcurrentHashMap<Long, Int>()
         /** 会话期待审新话题的标签补记（reviewableId -> tags）。 */

@@ -13,6 +13,10 @@ import coil.decode.SvgDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.linuxdo.android.data.Diagnostics
 import org.linuxdo.android.data.AccountManager
 import org.linuxdo.android.data.DraftStore
@@ -492,6 +496,18 @@ class AppContainer(context: Context) {
             httpClientProvider = { httpClient },
         )
     }
+    /** `_t` 删除 suspect 复核作用域（issue #17），进程级存活，不随 UI 销毁。 */
+    private val sessionRevocationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    init {
+        sessionStore.onSessionRevocationSuspected = { suspect ->
+            sessionRevocationScope.launch {
+                runCatching { topicRepository.verifySuspectedSessionRevocation(suspect) }
+                    .onFailure { diagnostics.log("[会话状态] _t 删除复核异常，保留登录态: ${it.javaClass.simpleName}") }
+            }
+        }
+    }
+
     /**
      * 重建或刷新 OkHttp 客户端（DoH 偏好设置变更或手动切换后调用）。
      */
