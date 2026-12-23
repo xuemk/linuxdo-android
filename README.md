@@ -12,7 +12,7 @@
 
 ## 💡 直击痛点：告别折腾，体验升级
 
-| 常见痛点（Web / 旧体验） | LinuxDo Android v1.7.0 解决方案 |
+| 常见痛点（Web / 旧体验） | LinuxDo Android v1.7.1 解决方案 |
 |:---|:---|
 | **界面单调呆板？**<br>论坛排版看久了审美疲劳，缺少现代 APP 的精致质感 | **全局实时毛玻璃 & 大屏左右分栏**<br>Android 12L+ 全局硬件级实时毛玻璃与 6 款多彩轻主题随心切换；平板/折叠屏支持左列表右正文可拖拽分栏；大图/小图/无图三种模式自由搭配 |
 | **大号小号来回切？**<br>小号看帖大号发帖，每次切换都要退登重新输账号甚至过盾 | **应用内多账号秒切**<br>多账号热插拔隔离架构，会话、草稿、角标互不串扰，一键无感丝滑切换 |
@@ -79,9 +79,9 @@
 
 ## 📥 最新版本下载
 
-- **当前版本**：`v1.7.0`
-- **APK 下载**：[前往 Releases 下载 `linuxdo-1.7.0-release.apk`](https://github.com/xuemk/linuxdo-android/releases/latest)
-- **SHA-256**：`966662DB1AA3C9D568BF511B295F03971C3335DFBEFD841DCFB7F95714BA8D15`
+- **当前版本**：`v1.7.1`
+- **APK 下载**：[前往 Releases 下载 `linuxdo-1.7.1-release.apk`](https://github.com/xuemk/linuxdo-android/releases/latest)
+- **SHA-256**：`705068B7AD325BF79871ACAE629A29B7AA148309C1A9C74588A80BDED581F9DF`
 
 ---
 
