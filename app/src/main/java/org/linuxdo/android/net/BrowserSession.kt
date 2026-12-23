@@ -396,8 +396,8 @@ class BrowserSession(
     private var pendingEmailLink: String? = null
     private var emailLinkCompleting: Boolean = false
     @Volatile private var emailLinkAttemptId: Long = 0L
-    /** 首个 onPageFinished 往往早于 Cookie 落盘，剩余复查次数。 */
-    private var emailLinkRechecksRemaining: Int = 0
+    private var emailLinkPollJob: Job? = null
+    @Volatile private var emailLinkInitialTokenHash: String = ""
     private var cachedSecondFactor: String? = null
     private var isDarkCached: Boolean = false
     private var authSubmitJob: Job? = null
@@ -696,6 +696,9 @@ class BrowserSession(
         onAuthCallback = null
         pendingEmailLink = null
         emailLinkCompleting = false
+        emailLinkPollJob?.cancel()
+        emailLinkPollJob = null
+        emailLinkInitialTokenHash = ""
         if (!hasActiveSubmission) {
             currentAuthView()?.let { authView ->
                 evaluateBrowserScript(authView, "if (typeof window.__linuxdoAbortLogin === 'function') window.__linuxdoAbortLogin();")
@@ -824,7 +827,8 @@ class BrowserSession(
                         retryingLoginWithHcaptchaToken = false
                         pendingHcaptchaToken = null
                         val resObj = try { JSONObject(body) } catch (_: Exception) { null }
-                        val error = resObj?.optString("error")?.takeIf { it.isNotBlank() }
+                        val reason = resObj?.optString("reason")?.takeIf { it.isNotBlank() && it != "null" }
+                        val error = resObj?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
                             ?: resObj?.optString("errors")?.takeIf { it.isNotBlank() && it != "[]" && it != "null" }
                         val user = resObj?.optJSONObject("user")?.optString("username")
 
@@ -834,9 +838,15 @@ class BrowserSession(
                         if (is2FA) {
                             awaitingSecondFactorLogin = true
                             val msg = extractSecondFactorMessage(resObj, has2faToken)
+                            diagnostics.log(
+                                "安全验证响应[session] 需二次验证: reason=${reason ?: "-"} error=${error?.take(120) ?: "-"}",
+                            )
                             cb(false, msg, true)
                         } else if (!error.isNullOrBlank() && user.isNullOrBlank()) {
                             awaitingSecondFactorLogin = false
+                            diagnostics.log(
+                                "安全验证响应[session] 站点拒绝(HTTP $status): reason=${reason ?: "-"} error=${error.take(160)}",
+                            )
                             cb(false, error, false)
                         } else if (isSuccessfulSessionAuthResult(obj, has2faToken)) {
                             lastAuthenticatedUser = parseAuthenticatedUser(resObj?.optJSONObject("user"))
@@ -844,6 +854,9 @@ class BrowserSession(
                             cb(true, null, false)
                         } else {
                             awaitingSecondFactorLogin = false
+                            diagnostics.log(
+                                "安全验证响应[session] 未识别响应(HTTP $status, json=${resObj != null}, len=${body.length})",
+                            )
                             cb(false, "登录失败: HTTP $status", false)
                         }
                     }
@@ -2327,6 +2340,11 @@ class BrowserSession(
     }
 
     private fun destroyAuthBrowser(view: View) {
+        if (authWebView === view || authGeckoView === view) {
+            emailLinkPollJob?.cancel()
+            emailLinkPollJob = null
+            emailLinkInitialTokenHash = ""
+        }
         if (authWebView === view) authWebView = null
         if (authGeckoView === view) {
             authGeckoView = null
@@ -2401,6 +2419,11 @@ class BrowserSession(
             return
         }
         onAuthCallback = onResult
+        emailLinkPollJob?.cancel()
+        emailLinkPollJob = null
+        pendingEmailLink = null
+        emailLinkCompleting = false
+        emailLinkInitialTokenHash = ""
         cachedLogin = login
         cachedPassword = password
         cachedSecondFactor = secondFactorToken
@@ -2927,11 +2950,8 @@ class BrowserSession(
     }
 
     /**
-     * 邮件链接兑换：对齐 Fluxdo 的 WebViewLoginPage —— 不在原生栈里模拟请求，
-     * 而是让认证 WebView 整页打开完整链接，由站点自己完成 CF/人机验证并种下 _t。
-     *
-     * 这是兑换链路的兜底：原生 POST /session/email-login/:token 被站点拦下时，
-     * 整页导航往往还能过（真实浏览器指纹 + 站点自己的验证页）。
+     * 邮件链接兑换：对齐 Fluxdo 的 WebViewLoginPage —— 不再在原生端额外套一层 hCaptcha，
+     * 而是直接让认证浏览器打开官方链接，由站点页面自行完成确认、CF/人机或 2FA 并种下 `_t`。
      */
     fun loadEmailLinkLogin(
         url: String,
@@ -2943,24 +2963,30 @@ class BrowserSession(
             onResult(false, "操作过于频繁，请等待 ${remainingSec} 秒后再试", false)
             return
         }
+        emailLinkPollJob?.cancel()
+        emailLinkPollJob = null
         emailLinkAttemptId += 1L
+        val attemptId = emailLinkAttemptId
         onAuthCallback = onResult
         cachedEmailSend = null
+        cachedEmailLoginToken = null
         isDarkCached = isDark
         isInCfMode = false
         pendingAuthHtml = null
         authHtmlInjected = false
         pendingEmailLink = url
         emailLinkCompleting = true
-        emailLinkRechecksRemaining = EMAIL_LINK_RECHECK_TIMES
-        diagnostics.log("在认证浏览器中打开邮件登录链接")
+        emailLinkInitialTokenHash = SessionStore.authTokenHash(store.storedCookies()[Config.SESSION_COOKIE])
+        diagnostics.log("在认证浏览器中直接打开官方邮件登录链接")
         authWebView?.let { view ->
+            view.alpha = 1f
             view.loadUrl(url)
+            startEmailLinkCookiePolling(view, attemptId)
         }
         authGeckoView?.let { view ->
             authGeckoCookiesPrepared = false
-            loadAuthHtml(view, "")
-            pendingAuthHtml = null
+            view.alpha = HIDDEN_ACTIVE_VIEW_ALPHA
+            view.session?.loadUri("${Config.BASE_URL}$AUTH_BOOTSTRAP_PATH")
         }
     }
 
@@ -2968,51 +2994,80 @@ class BrowserSession(
         emailLinkCompleting && pendingEmailLink != null && emailLinkAttemptId == attemptId &&
             currentAuthView() === view && !isInCfMode
 
-    /**
-     * 整页链接登录的结果判定：只看是否真的落到了会话 Cookie _t。
-     *
-     * 兑换是"导航 → 302 → Set-Cookie → 跳首页"一长串跳转，首个 onPageFinished
-     * 触发时 Cookie 往往还没被内核写进 CookieManager。这里先与 WebView 同步一次，
-     * 没拿到就短间隔复查若干轮，而不是一次判死。
-     */
-    private fun checkEmailLinkLogin(view: View, url: String?) {
-        val attemptId = emailLinkAttemptId
-        val stillCurrent = { isCurrentEmailLinkAttempt(view, attemptId) }
-        if (!stillCurrent()) return
+    private suspend fun hasFreshEmailLinkSessionCookie(view: View): Boolean {
+        val now = System.currentTimeMillis()
         if (view is GeckoView) {
-            refreshBrowserCookies(view, authorityStillValid = stillCurrent) { checkEmailLinkResult(view, url, attemptId) }
-        } else {
-            checkEmailLinkResult(view, url, attemptId)
+            val snapshot = geckoBridges[view]?.readCookies() ?: return false
+            for (index in 0 until snapshot.length()) {
+                val cookie = snapshot.optJSONObject(index) ?: continue
+                val domain = cookie.optString("domain").removePrefix(".")
+                if (domain != Config.HOST) continue
+                if (cookie.optString("name") != Config.SESSION_COOKIE) continue
+                val value = cookie.optString("value")
+                if (value.isBlank()) continue
+                if (cookie.has("expirationDate") && cookie.optDouble("expirationDate", 0.0) * 1000.0 <= now) {
+                    continue
+                }
+                if (emailLinkInitialTokenHash.isBlank() || SessionStore.authTokenHash(value) != emailLinkInitialTokenHash) {
+                    return true
+                }
+            }
+            return false
         }
+        val token = SessionStore.parseCookieHeader(
+            CookieManager.getInstance().getCookie(Config.BASE_URL).orEmpty(),
+        )[Config.SESSION_COOKIE].orEmpty()
+        return token.isNotBlank() &&
+            (emailLinkInitialTokenHash.isBlank() || SessionStore.authTokenHash(token) != emailLinkInitialTokenHash)
     }
 
-    private fun checkEmailLinkResult(view: View, url: String?, attemptId: Long) {
-        if (!isCurrentEmailLinkAttempt(view, attemptId)) return
-        CookieManager.getInstance().flush()
-        val hasSession = runCatching { store.syncFromWebView().containsKey(Config.SESSION_COOKIE) }
-            .getOrDefault(false)
-        if (hasSession) {
-            emailLinkCompleting = false
-            pendingEmailLink = null
-            diagnostics.log("邮件链接已在 WebView 内完成登录，会话 Cookie 已同步")
-            onAuthCallback?.invoke(true, null, false)
-            return
-        }
-        if (emailLinkRechecksRemaining > 0) {
-            emailLinkRechecksRemaining--
-            view.postDelayed(
-                {
-                    if (isCurrentEmailLinkAttempt(view, attemptId)) {
-                        checkEmailLinkLogin(view, url)
+    /**
+     * 轻量轮询认证浏览器内的 `_t` Cookie（仅内存查询、不写盘、不设误杀超时）：
+     * 用户在 L 站官方确认页点击登录（含可选 2FA / CF）后一旦种下新 `_t`，立即权威同步并收起弹窗。
+     */
+    private fun startEmailLinkCookiePolling(view: View, attemptId: Long) {
+        emailLinkPollJob?.cancel()
+        emailLinkPollJob = scope.launch(Dispatchers.Main) {
+            while (isCurrentEmailLinkAttempt(view, attemptId)) {
+                delay(EMAIL_LINK_RECHECK_INTERVAL_MS)
+                if (!isCurrentEmailLinkAttempt(view, attemptId)) break
+                val hasNewToken = try {
+                    hasFreshEmailLinkSessionCookie(view)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                if (!hasNewToken) continue
+
+                try {
+                    syncBrowserCookies(
+                        view = view,
+                        authoritativeAuth = true,
+                        authorityStillValid = { isCurrentEmailLinkAttempt(view, attemptId) },
+                    )
+                    if (!isCurrentEmailLinkAttempt(view, attemptId)) break
+                    val syncedToken = store.storedCookies()[Config.SESSION_COOKIE].orEmpty()
+                    val syncedFresh = syncedToken.isNotBlank() &&
+                        (emailLinkInitialTokenHash.isBlank() ||
+                            SessionStore.authTokenHash(syncedToken) != emailLinkInitialTokenHash)
+                    if (syncedFresh) {
+                        emailLinkCompleting = false
+                        pendingEmailLink = null
+                        emailLinkInitialTokenHash = ""
+                        diagnostics.log("邮件链接已在认证浏览器内完成登录，会话 Cookie 已权威同步")
+                        val cb = onAuthCallback
+                        onAuthCallback = null
+                        cb?.invoke(true, null, false)
+                        break
                     }
-                },
-                EMAIL_LINK_RECHECK_INTERVAL_MS,
-            )
-            return
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    diagnostics.log("邮件链接 Cookie 同步重试中: ${error.javaClass.simpleName}")
+                }
+            }
         }
-        emailLinkCompleting = false
-        diagnostics.log("邮件链接页面已停止跳转但仍无会话 Cookie")
-        onAuthCallback?.invoke(false, "登录链接未能完成登录，请重新获取验证码后重试", false)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -3217,13 +3272,21 @@ class BrowserSession(
             context = activityContext,
             onLocationChanged = { url ->
                 diagnostics.log("Auth GeckoView 导航至: ${GeckoManager.diagnosticUrl(url)}")
+                if (authGeckoView === geckoView && authGeckoCookiesPrepared && pendingEmailLink != null &&
+                    !url.endsWith(AUTH_BOOTSTRAP_PATH)
+                ) {
+                    geckoView.post { geckoView.alpha = 1f }
+                }
             },
             onPageFinished = { url ->
                 diagnostics.log("Auth GeckoView 页面完成: ${GeckoManager.diagnosticUrl(url)}")
                 if (authGeckoView === geckoView) {
                     maybeInjectAuthHtml(geckoView, url)
                     if (authGeckoCookiesPrepared && pendingEmailLink != null && !url.endsWith(AUTH_BOOTSTRAP_PATH)) {
-                        checkEmailLinkLogin(geckoView, url)
+                        geckoView.post { geckoView.alpha = 1f }
+                        if (emailLinkPollJob?.isActive != true) {
+                            startEmailLinkCookiePolling(geckoView, emailLinkAttemptId)
+                        }
                     }
                 }
             },
@@ -3267,7 +3330,12 @@ class BrowserSession(
         val bridge = geckoBridges[view] ?: return
         if (authGeckoCookiesPrepared) {
             maybeInjectAuthHtml(view, url)
-            if (pendingEmailLink != null && !url.endsWith(AUTH_BOOTSTRAP_PATH)) checkEmailLinkLogin(view, url)
+            if (pendingEmailLink != null && !url.endsWith(AUTH_BOOTSTRAP_PATH)) {
+                view.post { view.alpha = 1f }
+                if (emailLinkPollJob?.isActive != true) {
+                    startEmailLinkCookiePolling(view, emailLinkAttemptId)
+                }
+            }
             return
         }
         if (authGeckoPreparing) return
@@ -3280,8 +3348,13 @@ class BrowserSession(
                 if (!stillCurrent()) return@launch
                 authGeckoCookiesPrepared = true
                 val link = pendingEmailLink
-                if (link != null) view.session?.loadUri(link)
-                else maybeInjectAuthHtml(view, url)
+                if (link != null) {
+                    view.post { view.alpha = 1f }
+                    view.session?.loadUri(link)
+                    startEmailLinkCookiePolling(view, emailLinkAttemptId)
+                } else {
+                    maybeInjectAuthHtml(view, url)
+                }
             } catch (_: CancellationException) {
             } catch (error: Exception) {
                 diagnostics.log("Gecko 认证会话准备失败: ${error.message}")
@@ -6476,9 +6549,8 @@ class BrowserSession(
         const val CF_PROBE_INTERVAL_MS = 750L
         const val AUTH_ABORT_ACK_TIMEOUT_MS = 2_000L
 
-        /** 邮件链接兑换时，首个 onPageFinished 之后还要复查几轮 Cookie。 */
-        const val EMAIL_LINK_RECHECK_TIMES = 15
-        const val EMAIL_LINK_RECHECK_INTERVAL_MS = 800L
+        /** 邮件链接兑换时，认证浏览器 `_t` Cookie 轻量轮询间隔。 */
+        const val EMAIL_LINK_RECHECK_INTERVAL_MS = 600L
 
         /** 等 Chromium 把 Set-Cookie 落到 CookieManager 的时间。 */
         const val CF_COOKIE_SETTLE_DELAY_MS = 300L

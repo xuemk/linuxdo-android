@@ -482,11 +482,10 @@ private class SessionHeaderInterceptor(
                 }
                 val isSessionDeletionProbe = original.tag(ActiveSessionRequest::class.java)?.isSessionDeletionProbe == true
                 val isExplicitLogoutPath = encodedPath == "/session" ||
+                    (original.method.equals("DELETE", ignoreCase = true) && encodedPath.startsWith("/session/")) ||
                     encodedPath.startsWith("/session/logout") ||
                     encodedPath.startsWith("/logout")
-                val isCfChallenge = response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
-                val deferAuthDeletion = !isSessionDeletionProbe && !isExplicitLogoutPath &&
-                    (response.code in 200..399 || response.code == 429 || isCfChallenge)
+                val deferAuthDeletion = !isSessionDeletionProbe && !isExplicitLogoutPath
                 store.applyResponseCookies(
                     if (sameUserAgent) responseCookies else responseCookies.filterNot { isCloudflareCookie(it.name) },
                     requestUrl = original.url.toString(),
@@ -494,6 +493,7 @@ private class SessionHeaderInterceptor(
                     sentCookies = SessionStore.parseCookieHeader(cookieHeader),
                     source = "OkHttp HTTP ${response.code}",
                     deferAuthTokenDeletion = deferAuthDeletion,
+                    ignoreAuthTokenDeletion = isSessionDeletionProbe,
                 )
             }
             return response

@@ -462,6 +462,7 @@ class TopicRepository(
     private var nextPollingConfigAttemptAt = 0L
     private val deferredSessionVerifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deferredSessionVerifyInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var lastDeferredSessionVerifyTokenHash: String? = null
     @Volatile private var lastDeferredSessionVerifyAt = 0L
     // 双轨调度器 (策略二)：getSemaphore, postGate 及滑动窗口限流器全部位于 companion object，全进程单例共享
 
@@ -472,8 +473,9 @@ class TopicRepository(
     }
 
     /**
-     * 收到 2xx/3xx 等非强登出响应里的 `_t` 删除指令时，单飞发一次 `/session/current.json` 二次核验。
-     * 仅在服务端明确返回未登录时才清理本地 `_t`，防止瞬时只读抖动或子站 SSO 跳转把活跃登录态误杀。
+     * 收到非显式退出路径（涵盖 OkHttp 与 GeckoView）携带的当前 `_t` 删除指令时，
+     * 按 tokenHash 去抖单飞，先等待 1.5s 让令牌轮换与子站 SSO 握手落定，再连续两次（间隔 2s）
+     * 通过独立 `/session/current.json` 探针复核服务端真实登录态；仅连续两次明确确认未登录时才清除本地 `_t`。
      */
     fun scheduleDeferredSessionVerification(
         expectedGeneration: Long,
@@ -485,23 +487,28 @@ class TopicRepository(
         val clientProvider = httpClientProvider ?: return
         if (sentTokenHash.isBlank()) return
         val now = SystemClock.elapsedRealtime()
-        if (lastDeferredSessionVerifyAt > 0L && now - lastDeferredSessionVerifyAt < 15_000L) return
+        if (lastDeferredSessionVerifyTokenHash == sentTokenHash &&
+            lastDeferredSessionVerifyAt > 0L &&
+            now - lastDeferredSessionVerifyAt < 30_000L
+        ) return
         if (!deferredSessionVerifyInFlight.compareAndSet(false, true)) return
+        val expectedUserId = store.currentUserId()
 
         deferredSessionVerifyScope.launch {
-            try {
-                delay(350L)
-                if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return@launch
+            suspend fun stillCurrent(): Boolean {
+                if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return false
+                if (expectedUserId > 0L && store.currentUserId() != expectedUserId) return false
                 val currentToken = withContext(Dispatchers.Main) {
                     store.syncFromWebView()[Config.SESSION_COOKIE]
                 }
-                if (currentToken.isNullOrBlank()) return@launch
-                if (SessionStore.authTokenHash(currentToken) != sentTokenHash) {
-                    diagnostics.log("[会话状态] 二次核验跳过：当前 _t 已轮换为新令牌，保留当前会话")
-                    return@launch
-                }
-                if (isRateLimitCoolingDown() || store.isClearanceRecoveryInProgress() || challengeCircuitRemainingMs() > 0L) {
-                    diagnostics.log("[会话状态] 二次核验暂缓(限流或安全验证进行中)，保守保留当前 _t")
+                return !currentToken.isNullOrBlank() && SessionStore.authTokenHash(currentToken) == sentTokenHash
+            }
+
+            try {
+                // 留出 Discourse 令牌轮换或 Connect SSO 跳转落定窗口，避免拿握手中间态误判会话失效。
+                delay(1_500L)
+                if (!stillCurrent()) {
+                    diagnostics.log("[会话状态] 二次核验跳过：当前 _t 已轮换或账号已切换，保留当前会话")
                     return@launch
                 }
 
@@ -523,70 +530,99 @@ class TopicRepository(
                     .header("Cache-Control", "no-cache")
                     .build()
 
-                val probeResult = getSemaphore.withPermit {
-                    if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return@withPermit null
-                    probeClient.newCall(probeReq).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
-                        val challenged = ChallengeDetector.isChallenge(resp.code, resp.header("cf-mitigated"), body) ||
-                            ChallengeDetector.isChallenge429(resp.code, resp.header("cf-mitigated"), body)
-                        Triple(resp.code, challenged, body)
-                    }
-                } ?: return@launch
-
-                val (code, challenged, body) = probeResult
-                if (code == 429 || challenged || code in 500..599 || code in 300..399) {
-                    diagnostics.log("[会话状态] 二次核验无确定结论(HTTP $code, challenged=$challenged)，保守保留本地 _t")
-                    return@launch
-                }
-
-                var confirmedLoggedOut = false
-                when (code) {
-                    200 -> {
-                        val rootObj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
-                        if (rootObj == null) {
-                            diagnostics.log("[会话状态] 二次核验响应非 JSON(HTTP 200)，保守保留本地 _t")
-                            return@launch
-                        }
-                        val userObj = rootObj["current_user"] as? JsonObject
-                        val uid = userObj?.get("id")?.jsonPrimitive?.longOrNull ?: 0L
-                        val uname = userObj?.get("username")?.jsonPrimitive?.contentOrNull.orEmpty()
-                        if (uid > 0L) {
-                            diagnostics.log(
-                                "[会话状态] 二次核验确认登录态仍然有效(uid=$uid, user=$uname)，" +
-                                    "已阻止 $triggerSource ($triggerPath) 误删 _t",
-                            )
-                            return@launch
-                        }
-                        confirmedLoggedOut = true
-                    }
-                    404 -> confirmedLoggedOut = true
-                    401, 403 -> {
-                        if (isNotLoggedIn403(body)) {
-                            confirmedLoggedOut = true
-                        } else {
-                            diagnostics.log("[会话状态] 二次核验遇非未登录 HTTP $code，保守保留本地 _t")
-                            return@launch
-                        }
-                    }
-                    else -> {
-                        diagnostics.log("[会话状态] 二次核验遇未知状态 HTTP $code，保守保留本地 _t")
+                var confirmedCount = 0
+                var lastConfirmedCode = 0
+                for (attempt in 0 until 2) {
+                    if (!stillCurrent()) {
+                        diagnostics.log("[会话状态] 二次核验跳过：当前 _t 已轮换或账号已切换，保留当前会话")
                         return@launch
                     }
+                    if (isRateLimitCoolingDown() || store.isClearanceRecoveryInProgress() || challengeCircuitRemainingMs() > 0L) {
+                        diagnostics.log("[会话状态] 二次核验暂缓(限流或安全验证进行中)，保守保留当前 _t")
+                        return@launch
+                    }
+
+                    val probeResult = getSemaphore.withPermit {
+                        if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return@withPermit null
+                        probeClient.newCall(probeReq).execute().use { resp ->
+                            val body = resp.body?.string().orEmpty()
+                            val challenged = ChallengeDetector.isChallenge(resp.code, resp.header("cf-mitigated"), body) ||
+                                ChallengeDetector.isChallenge429(resp.code, resp.header("cf-mitigated"), body)
+                            Triple(resp.code, challenged, body)
+                        }
+                    } ?: return@launch
+
+                    val (code, challenged, body) = probeResult
+                    if (code == 429 || challenged || code in 500..599 || code in 300..399) {
+                        diagnostics.log("[会话状态] 二次核验无确定结论(HTTP $code, challenged=$challenged)，保守保留本地 _t")
+                        return@launch
+                    }
+
+                    when (code) {
+                        200 -> {
+                            val rootObj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                            if (rootObj == null) {
+                                diagnostics.log("[会话状态] 二次核验响应非 JSON(HTTP 200)，保守保留本地 _t")
+                                return@launch
+                            }
+                            val userObj = rootObj["current_user"] as? JsonObject
+                            val uid = userObj?.get("id")?.jsonPrimitive?.longOrNull ?: 0L
+                            val uname = userObj?.get("username")?.jsonPrimitive?.contentOrNull.orEmpty()
+                            if (uid > 0L) {
+                                if (expectedUserId <= 0L || uid == expectedUserId) {
+                                    diagnostics.log(
+                                        "[会话状态] 二次核验确认登录态仍然有效(uid=$uid, user=$uname)，" +
+                                            "已阻止 $triggerSource ($triggerPath) 误删 _t",
+                                    )
+                                } else {
+                                    diagnostics.log(
+                                        "[会话状态] 二次核验账号不一致(expected=$expectedUserId, actual=$uid)，保守保留凭据交由常规对账处理",
+                                    )
+                                }
+                                return@launch
+                            }
+                            confirmedCount++
+                            lastConfirmedCode = code
+                        }
+                        404 -> {
+                            confirmedCount++
+                            lastConfirmedCode = code
+                        }
+                        401, 403 -> {
+                            if (isNotLoggedIn403(body)) {
+                                confirmedCount++
+                                lastConfirmedCode = code
+                            } else {
+                                diagnostics.log("[会话状态] 二次核验遇非未登录 HTTP $code，保守保留本地 _t")
+                                return@launch
+                            }
+                        }
+                        else -> {
+                            diagnostics.log("[会话状态] 二次核验遇未知状态 HTTP $code，保守保留本地 _t")
+                            return@launch
+                        }
+                    }
+
+                    if (attempt == 0) {
+                        delay(2_000L)
+                    }
                 }
 
-                if (!confirmedLoggedOut) return@launch
+                if (confirmedCount < 2) return@launch
                 withContext(Dispatchers.Main) {
                     if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return@withContext
+                    if (expectedUserId > 0L && store.currentUserId() != expectedUserId) return@withContext
                     val latestToken = store.syncFromWebView()[Config.SESSION_COOKIE]
                     when {
                         !latestToken.isNullOrBlank() && SessionStore.authTokenHash(latestToken) == sentTokenHash -> {
+                            store.noteRejectedAuthToken(sentTokenHash, store.currentUserId(), expectedGeneration)
                             store.clearSessionCookie(
-                                "二次核验 /session/current.json 确认服务端已注销(HTTP $code, 触发=$triggerSource $triggerPath)",
+                                "二次核验连续2次确认 /session/current.json 服务端已注销(HTTP $lastConfirmedCode, 触发=$triggerSource $triggerPath)",
                             )
                         }
                         latestToken.isNullOrBlank() -> {
                             diagnostics.log(
-                                "[会话状态] 二次核验确认服务端已注销 _t (HTTP $code, 触发=$triggerSource $triggerPath)",
+                                "[会话状态] 二次核验连续2次确认服务端已注销 _t (HTTP $lastConfirmedCode, 触发=$triggerSource $triggerPath)",
                             )
                         }
                         else -> {
@@ -599,6 +635,7 @@ class TopicRepository(
             } catch (error: Exception) {
                 diagnostics.log("[会话状态] 二次核验异常(${error.javaClass.simpleName})，保守保留本地 _t")
             } finally {
+                lastDeferredSessionVerifyTokenHash = sentTokenHash
                 lastDeferredSessionVerifyAt = SystemClock.elapsedRealtime()
                 deferredSessionVerifyInFlight.set(false)
             }

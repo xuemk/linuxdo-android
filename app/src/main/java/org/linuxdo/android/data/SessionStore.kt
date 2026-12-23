@@ -1071,6 +1071,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         authBrowserSnapshot: Boolean = false,
         source: String = "HTTP",
         deferAuthTokenDeletion: Boolean = false,
+        ignoreAuthTokenDeletion: Boolean = false,
     ) {
         var deferredDeletion: DeferredSessionDeletion? = null
         cookieMutationGate.withLock {
@@ -1125,21 +1126,26 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 }
                 val previousToken = if (mainAuth && cookie.name == Config.SESSION_COOKIE) merged[cookie.name] else null
                 val expired = cookie.expiresAt <= now || (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.value.isBlank())
-                if (mainAuth && cookie.name == Config.SESSION_COOKIE && expired && deferAuthTokenDeletion &&
+                if (mainAuth && cookie.name == Config.SESSION_COOKIE && expired &&
                     !previousToken.isNullOrBlank() && sentCookies[cookie.name] == previousToken
                 ) {
-                    val encodedPath = targetHttpUrl.encodedPath
-                    org.linuxdo.android.net.NetDiagnostics.log(
-                        "[会话状态] 暂缓执行服务端响应删除 _t: source=$source, path=$encodedPath, uid=${currentUserId()}, " +
-                            "gen=$sessionGeneration, fp=${org.linuxdo.android.net.NetDiagnostics.fingerprint(previousToken)}，转入 /session/current 二次核验",
-                    )
-                    deferredDeletion = DeferredSessionDeletion(
-                        generation = sessionGeneration,
-                        sentTokenHash = authTokenHash(previousToken),
-                        source = source,
-                        path = encodedPath,
-                    )
-                    return@forEach
+                    if (ignoreAuthTokenDeletion) {
+                        return@forEach
+                    }
+                    if (deferAuthTokenDeletion) {
+                        val encodedPath = targetHttpUrl.encodedPath
+                        org.linuxdo.android.net.NetDiagnostics.log(
+                            "[会话状态] 暂缓执行服务端响应删除 _t: source=$source, path=$encodedPath, uid=${currentUserId()}, " +
+                                "gen=$sessionGeneration, fp=${org.linuxdo.android.net.NetDiagnostics.fingerprint(previousToken)}，转入 /session/current 二次核验",
+                        )
+                        deferredDeletion = DeferredSessionDeletion(
+                            generation = sessionGeneration,
+                            sentTokenHash = authTokenHash(previousToken),
+                            source = source,
+                            path = encodedPath,
+                        )
+                        return@forEach
+                    }
                 }
                 if (mainAuth) {
                     listOf("; Domain=${Config.HOST}", "; Domain=.${Config.HOST}").forEach { domain ->

@@ -3987,8 +3987,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 邮件链接/令牌登录兑换：与账号密码登录共用同一套内联安全认证 (hCaptcha / CF / 2FA)
-     * 并在验证通过后通过 Native 直连通道提交 POST /session/email-login/:token。
+     * 邮件链接/令牌登录兑换：直接在认证浏览器中打开 L 站官方确认页，
+     * 由站点页内完成登录、可选 2FA/Passkey 及 CF 校验，无需额外重复过一次 hCaptcha。
      */
     private fun openEmailLinkModal(
         email: String,
@@ -4049,22 +4049,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (!secondFactorToken.isNullOrBlank() && browser.resumeSecondFactorLogin(
-                secondFactorToken = secondFactorToken,
-                secondFactorMethod = secondFactorMethod,
-                onResult = onResult,
-            )
-        ) {
-            diagnostics.log("在原邮件认证会话中续交 2FA 验证码")
-            return
-        }
-        browser.loadCaptchaLogin(
-            login = email,
-            password = "",
-            secondFactorToken = secondFactorToken,
-            secondFactorMethod = secondFactorMethod,
+        val loginUrl = "${Config.BASE_URL}/session/email-login/${android.net.Uri.encode(token)}"
+        browser.loadEmailLinkLogin(
+            url = loginUrl,
             isDark = isDarkMode(),
-            emailLoginToken = token,
             onResult = onResult,
         )
     }
@@ -4110,7 +4098,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         loginJob?.cancel()
         loginJob = null
-        diagnostics.log("转入内联安全认证会话兑换邮件登录令牌")
+        diagnostics.log("转入认证浏览器直接打开官方邮件登录链接")
         _loginUiState.update { it.copy(loading = false, error = null) }
         openEmailLinkModal(email, sanitizedToken, secondFactorToken, secondFactorMethod)
     }
