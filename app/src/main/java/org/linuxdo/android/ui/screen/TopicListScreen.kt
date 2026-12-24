@@ -196,6 +196,7 @@ data class TopicListUiState(
     val refreshing: Boolean = false,
     val loadingMore: Boolean = false,
     val error: String? = null,
+    val loadMoreError: String? = null,
     val pendingPage: TopicPage? = null,
     val incomingTopicIds: Set<Long> = emptySet(),
     val highlightedTopicIds: Set<Long> = emptySet(),
@@ -525,11 +526,12 @@ fun TopicListScreen(
             info.totalItemsCount > 0 && lastVisible >= info.totalItemsCount - 4
         }
     }
-    LaunchedEffect(active, nearEnd, state.hasMore, state.loadingMore, state.items.size, state.error) {
+    LaunchedEffect(active, nearEnd, state.hasMore, state.loadingMore, state.items.size, state.error, state.loadMoreError) {
         val canLoadMore = active && state.hasMore && !state.refreshing && !state.initialLoading &&
             !state.loadingMore &&
             state.items.isNotEmpty() &&
-            state.error == null
+            state.error == null &&
+            state.loadMoreError == null
         if (nearEnd && canLoadMore) onLoadMore()
     }
 
@@ -914,6 +916,12 @@ fun TopicListScreen(
 
         if (pageState.loadingMore) {
             item(key = "${keyPrefix}_load_more") { IosLoadingBox() }
+        } else if (pageState.items.isNotEmpty()) {
+            pageState.loadMoreError?.let { message ->
+                item(key = "${keyPrefix}_load_more_error") {
+                    LoadMoreErrorNotice(message = message, onRetry = onLoadMore)
+                }
+            }
         }
     }
 
@@ -1079,7 +1087,7 @@ fun TopicListScreen(
                 )
 
                 AnimatedVisibility(
-                    visible = effectiveState.incomingTopicIds.isNotEmpty(),
+                    visible = effectiveState.incomingTopicIds.isNotEmpty() && effectiveState.error == null,
                     enter = fadeIn(tween(200)) + slideInVertically(tween(250)) { -it },
                     exit = fadeOut(tween(150)) + slideOutVertically(tween(200)) { -it },
                     modifier = Modifier
@@ -3523,6 +3531,34 @@ internal fun ErrorNotice(message: String, onRetry: () -> Unit) {
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(onClick = onRetry)
                 .padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+internal fun LoadMoreErrorNotice(message: String, onRetry: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = IosMetrics.screenPadding, vertical = 14.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = message,
+            style = IosTheme.type.footnote,
+            color = IosTheme.colors.secondaryLabel,
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = "重试",
+            style = IosTheme.type.footnote,
+            color = IosTheme.colors.accent,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onRetry)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
 }

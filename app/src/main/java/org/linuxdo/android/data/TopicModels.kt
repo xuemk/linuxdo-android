@@ -1276,12 +1276,12 @@ data class DiscoursePoll(
  * Discourse / LINUX DO 信任等级称号映射 (TL0 ~ TL4)
  */
 fun trustLevelTitle(level: Int?): String = when (level) {
-    0 -> "访问者"
+    0 -> "新用户"
     1 -> "基本用户"
-    2 -> "活跃用户"
-    3 -> "领袖"
+    2 -> "成员"
+    3 -> "活跃用户"
     4 -> "领导者"
-    else -> "活跃用户"
+    else -> "基本用户"
 }
 
 @Serializable
@@ -2044,6 +2044,19 @@ data class ProfileEntry(
     val postNumber: Int? = null,
     /** 用于打开资料卡的真实用户名；[actor] 是展示文案，合并通知会是「xxx 和其他 N 人」。 */
     val actorUsername: String? = null,
+    /** 通知原始 ISO-8601 时间戳（如 `2026-12-20T12:34:56.789Z`），用于同徽章多次获奖时精确匹配获奖记录。 */
+    val createdAt: String? = null,
+    /** 获赠徽章通知（notification_type == 12）携带的徽章元数据。 */
+    val badgeId: Long? = null,
+    val badgeSlug: String? = null,
+    val badgeName: String? = null,
+    val badgeUsername: String? = null,
+)
+
+data class BadgeNotificationTarget(
+    val topicId: Long,
+    val title: String,
+    val postNumber: Int? = null,
 )
 
 data class ProfilePage(
@@ -2552,4 +2565,58 @@ data class ExportHistoryItem(
     val target: String,
     val postCount: Int,
     val createdAtMillis: Long = System.currentTimeMillis(),
+)
+
+enum class LeaderboardPeriod(
+    val apiValue: String,
+    val label: String,
+    val serverIndex: Int,
+) {
+    AllTime("all", "总榜", 0),
+    Yearly("yearly", "年榜", 1),
+    Quarterly("quarterly", "季榜", 2),
+    Monthly("monthly", "月榜", 3),
+    Weekly("weekly", "周榜", 4),
+    Daily("daily", "日榜", 5);
+
+    companion object {
+        fun fromServer(raw: String?): LeaderboardPeriod {
+            val trimmed = raw?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+            if (trimmed.isEmpty()) return AllTime
+            trimmed.toIntOrNull()?.let { idx ->
+                entries.firstOrNull { it.serverIndex == idx }?.let { return it }
+            }
+            return when (trimmed) {
+                "all", "all_time" -> AllTime
+                "yearly", "year" -> Yearly
+                "quarterly", "quarter" -> Quarterly
+                "monthly", "month" -> Monthly
+                "weekly", "week" -> Weekly
+                "daily", "day" -> Daily
+                else -> AllTime
+            }
+        }
+    }
+}
+
+data class LeaderboardEntry(
+    val id: Long,
+    val username: String,
+    val name: String,
+    val avatarUrl: String?,
+    val totalScore: Int,
+    val position: Int,
+)
+
+data class LeaderboardPageResult(
+    val leaderboardId: Long,
+    val leaderboardName: String,
+    val period: LeaderboardPeriod,
+    val periodFilterDisabled: Boolean,
+    val updatedAt: String?,
+    val personal: LeaderboardEntry?,
+    val users: List<LeaderboardEntry>,
+    val page: Int,
+    val hasMore: Boolean,
+    val pendingNotice: String? = null,
 )

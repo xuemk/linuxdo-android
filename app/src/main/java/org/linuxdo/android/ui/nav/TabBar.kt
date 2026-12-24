@@ -46,6 +46,7 @@ fun TabBar(
     // Icon choice only; kept separate from the (localized) label text.
     categoriesTabIsTags: Boolean = false,
     unreadCount: Int = 0,
+    hasProfileUpdateDot: Boolean = false,
     hazeState: HazeState? = null,
     onSelect: (MainTab) -> Unit,
 ) {
@@ -243,6 +244,15 @@ fun TabBar(
                                     lineHeight = 11.sp,
                                 )
                             }
+                        } else if (tab == MainTab.Profile && hasProfileUpdateDot) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 3.dp, y = (-2).dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFFF3B30)),
+                            )
                         }
                     }
                     Spacer(Modifier.height(3.dp))

@@ -33,8 +33,14 @@ class DohFailoverInterceptor(
             return chain.proceed(request)
         } catch (e: IOException) {
             val isVpnBypassFallback = e.message?.contains("vpn_bypass_denied") == true
-            // 1. 仅对常规网络/DoH 故障上报节点惩罚，严格 VPN 拒绝绕过不误杀健康 DoH 节点
-            val maySwitchEpoch = if (!isVpnBypassFallback && coordinator.isFailoverEligible(e)) {
+            val host = request.url.host.lowercase()
+            val isStaticCdnOrImage = request.tag(SiteImageGateInterceptor.PassiveImageRequest::class.java) != null ||
+                host == "ldstatic.com" || host.endsWith(".ldstatic.com")
+            // 1. 仅对主站 DoH 故障上报节点惩罚；静态 CDN/图片连接抖动与严格 VPN 拒绝绕过不误杀健康 DoH 节点
+            val shouldReportServerFailure = !isVpnBypassFallback &&
+                coordinator.isFailoverEligible(e) &&
+                (!isStaticCdnOrImage || coordinator.isDefinitiveDohEchError(e))
+            val maySwitchEpoch = if (shouldReportServerFailure) {
                 coordinator.reportFailure(currentEpoch.generation, currentEpoch.server.id, e)
             } else false
 

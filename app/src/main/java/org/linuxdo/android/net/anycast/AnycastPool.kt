@@ -95,6 +95,9 @@ class AnycastPool(
     @Volatile
     private var dohCdnAlignedIps: List<String> = emptyList()
 
+    /** CDN 节点近期失败软降级截止时间（ms）：避免单个异常 CDN IP 持续卡死图片下载，过期自动恢复。 */
+    private val cdnDemotedUntilMs = ConcurrentHashMap<String, Long>()
+
     /** 已确认非 linux.do Zone 的不良 IP，进程期内不再入选与合并。 */
     private val invalidZoneIps: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
 
@@ -136,21 +139,27 @@ class AnycastPool(
         return listOf(currentWinner) + prioritized.filterNot { it == currentWinner }
     }
 
-    /** 针对具体域名给出有序候选 IP：静态 CDN 域优先走其 DoH 对齐列表，且同域复用当前主赢家。 */
+    /** 针对具体域名给出有序候选 IP：静态 CDN 域优先走其 DoH 对齐列表，且同域复用当前主赢家，近期失败节点自动后置。 */
     fun orderedForHost(hostname: String): List<String> {
         val host = hostname.trimEnd('.').lowercase()
         val isCdn = host == "ldstatic.com" || host.endsWith(".ldstatic.com")
         val mainOrdered = ordered()
         if (!isCdn) return mainOrdered
         val cdnAligned = dohCdnAlignedIps
-        if (cdnAligned.isEmpty()) return mainOrdered
-        val currentWinner = winner()
-        val prioritizedCdn = if (currentWinner != null && currentWinner in cdnAligned) {
-            listOf(currentWinner) + cdnAligned.filterNot { it == currentWinner }
+        val combined = if (cdnAligned.isEmpty()) {
+            mainOrdered
         } else {
-            cdnAligned
+            val currentWinner = winner()
+            val prioritizedCdn = if (currentWinner != null && currentWinner in cdnAligned) {
+                listOf(currentWinner) + cdnAligned.filterNot { it == currentWinner }
+            } else {
+                cdnAligned
+            }
+            (prioritizedCdn + mainOrdered).distinct()
         }
-        return (prioritizedCdn + mainOrdered).distinct()
+        val now = System.currentTimeMillis()
+        val (active, demoted) = combined.partition { (cdnDemotedUntilMs[it] ?: 0L) <= now }
+        return active + demoted
     }
 
     /** 同步当前活跃 DoH 节点的已校验边缘 IP，使直连/代理/图片统一到一致边缘。 */
@@ -421,6 +430,17 @@ class AnycastPool(
             latencyMs = latencyMs.coerceAtLeast(0),
             consecutiveFailures = 0,
         ))
+    }
+
+    /** CDN 大图/资源在某 IP 下载失败时短暂软降级并记录主池失败，促使下次自动优先选用其他边缘 IP。 */
+    fun reportCdnFailure(ip: String) {
+        cdnDemotedUntilMs[ip] = System.currentTimeMillis() + 120_000L
+        reportFailure(ip)
+    }
+
+    /** CDN IP 下载成功后解除软降级。 */
+    fun reportCdnSuccess(ip: String) {
+        cdnDemotedUntilMs.remove(ip)
     }
 
     /** 合并新节点（L3 的 OTA 列表、L4 的借壳结果）。已存在的节点保留其既有健康状态，已证实无效的 IP 不再合并。 */

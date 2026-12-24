@@ -229,6 +229,37 @@ class AccountManager(context: Context) {
         }
     }
 
+    @Synchronized
+    fun updateTrustLevel(
+        trustLevel: Int,
+        userId: Long? = null,
+        username: String? = null,
+    ): Boolean {
+        if (trustLevel !in 0..4) return false
+        val validUserId = userId?.takeIf { it > 0L }
+        val cleanName = username?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+        if (validUserId == null && cleanName == null) return false
+        val current = read()
+        var changed = false
+        val nextAccounts = current.accounts.map { account ->
+            val matches = if (validUserId != null) {
+                account.userId == validUserId
+            } else {
+                account.username.equals(cleanName, ignoreCase = true)
+            }
+            if (matches && account.trustLevel != trustLevel) {
+                changed = true
+                account.copy(trustLevel = trustLevel)
+            } else {
+                account
+            }
+        }
+        if (changed) {
+            write(current.copy(accounts = nextAccounts))
+        }
+        return changed
+    }
+
     private fun read(): StoredAccounts {
         if (storageFailure == null) memoryCache?.let { return it }
         try {

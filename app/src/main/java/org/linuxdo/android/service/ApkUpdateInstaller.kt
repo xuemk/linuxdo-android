@@ -197,14 +197,19 @@ object ApkUpdateInstaller {
         url: String,
         userAgent: String,
         accept: String,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): TextResponse = withContext(Dispatchers.IO) {
-        val request = Request.Builder()
+        val builder = Request.Builder()
             .url(url)
             .header("Accept", accept)
             .header("Cache-Control", "no-cache")
             .header("User-Agent", userAgent)
-            .get()
-            .build()
+        for ((name, value) in extraHeaders) {
+            if (name.isNotBlank() && value.isNotBlank()) {
+                builder.header(name, value)
+            }
+        }
+        val request = builder.get().build()
         manifestClient.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("Manifest HTTP ${resp.code}")
@@ -216,8 +221,17 @@ object ApkUpdateInstaller {
         }
     }
 
-    suspend fun fetchText(url: String, userAgent: String, accept: String): String =
-        fetchTextResponse(url = url, userAgent = userAgent, accept = accept).body
+    suspend fun fetchText(
+        url: String,
+        userAgent: String,
+        accept: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): String = fetchTextResponse(
+        url = url,
+        userAgent = userAgent,
+        accept = accept,
+        extraHeaders = extraHeaders,
+    ).body
 
     /**
      * 按候选地址列表顺序尝试下载安装包，单节点失败（建连超时、HTTP 错误、连接中断或校验不一致）

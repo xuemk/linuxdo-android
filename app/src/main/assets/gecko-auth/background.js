@@ -107,6 +107,7 @@ browser.webRequest.onBeforeSendHeaders.addListener(async details => {
     else authorization.cookies.delete("_t");
   } else if (details.tabId >= 0 && response.bound !== false) {
     sharedAuthTabs.set(details.tabId, response.generation);
+    responseSyncTabs.add(details.tabId);
   }
   const incoming = authorization ? authorization.cookies : new Map();
   const cookies = existing.filter(([name, value]) => name !== "_t" &&
@@ -356,6 +357,25 @@ function connectCookieControl() {
           lastChallengePlatformCompletedAt = 0;
           const cookies = await cookiesInStore("firefox-default");
           for (const cookie of cookies) await removeCookie(cookie, "firefox-default");
+          port.postMessage({ id: request.id, value: true });
+        } else if (request.command === "clearCfClearance") {
+          latestHeaderCfClearance = "";
+          lastHeaderClearanceAt = 0;
+          lastChallengePlatformCompletedAt = 0;
+          const store = "firefox-default";
+          const cookies = await cookiesInStore(store);
+          const filterSet = Array.isArray(request.onlyValues) && request.onlyValues.length > 0
+            ? new Set(request.onlyValues)
+            : null;
+          const stripAuth = request.stripAuthCookies === true;
+          for (const cookie of cookies) {
+            const lowerName = cookie.name ? cookie.name.toLowerCase() : "";
+            const isTargetClearance = lowerName === "cf_clearance" && (!filterSet || filterSet.has(cookie.value));
+            const isTargetAuth = stripAuth && (lowerName === "_t" || lowerName === "_forum_session");
+            if (isTargetClearance || isTargetAuth) {
+              try { await removeCookie(cookie, store); } catch (error) {}
+            }
+          }
           port.postMessage({ id: request.id, value: true });
         } else if (request.command === "prepareTargetChallenge") {
           latestHeaderCfClearance = "";

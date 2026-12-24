@@ -19,8 +19,8 @@ interface DohConfigProvider {
     /** 用户自定义节点的 JSON 序列化字符串 */
     fun getDohCustomServersJson(): String?
 
-    /** 是否在开启系统代理/VPN 时强制保持 DoH + ECH 直连 */
-    fun isDohForceOverProxyEnabled(): Boolean = false
+    /** 是否在开启系统代理/VPN 时强制保持 DoH + ECH 直连（默认开启） */
+    fun isDohForceOverProxyEnabled(): Boolean = true
 
     /** 是否开启定时优选（按优先级回到可用的更靠前节点） */
     fun isDohAutoOptimizeEnabled(): Boolean = false

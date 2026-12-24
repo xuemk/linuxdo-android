@@ -110,6 +110,8 @@ import org.linuxdo.android.data.AttachedMedia
 import org.linuxdo.android.data.SearchOrder
 import org.linuxdo.android.data.ProfileSection
 import org.linuxdo.android.data.ProfilePage
+import org.linuxdo.android.data.ProfileEntry
+import org.linuxdo.android.data.BadgeNotificationTarget
 import org.linuxdo.android.data.NotificationFilter
 import org.linuxdo.android.data.UnreadSummary
 import org.linuxdo.android.data.UploadLimits
@@ -168,6 +170,7 @@ data class UpdateUiState(
     val checking: Boolean = false,
     val manualChecking: Boolean = false,
     val updateInfo: UpdateInfo? = null,
+    val ignoredUpdateVersion: String? = null,
     val showDialog: Boolean = false,
     val statusMessage: String? = null,
     val apkStage: ApkUpdateStage = ApkUpdateStage.Idle,
@@ -177,7 +180,14 @@ data class UpdateUiState(
     val apkError: String? = null,
     /** PackageInstaller.Session 产出的用户确认 Intent，由前台界面安全拉起。 */
     val pendingInstallConfirmIntent: Intent? = null,
-)
+) {
+    /** 非侵入小红点：存在未忽略的新版本或必升版本时亮起。 */
+    val hasUpdateBadge: Boolean
+        get() {
+            val info = updateInfo ?: return false
+            return info.mandatory || ignoredUpdateVersion != info.latestVersion
+        }
+}
 
 data class LoginUiState(
     val loading: Boolean = false,
@@ -645,6 +655,23 @@ data class CdkScoreUiState(
     val loading: Boolean = false,
 )
 
+data class LeaderboardUiState(
+    val leaderboardId: Long? = null,
+    val leaderboardName: String = "社区分数排行榜",
+    val period: org.linuxdo.android.data.LeaderboardPeriod = org.linuxdo.android.data.LeaderboardPeriod.AllTime,
+    val periodFilterDisabled: Boolean = false,
+    val personal: org.linuxdo.android.data.LeaderboardEntry? = null,
+    val users: List<org.linuxdo.android.data.LeaderboardEntry> = emptyList(),
+    val page: Int = 0,
+    val hasMore: Boolean = false,
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    val pendingNotice: String? = null,
+    val cachedAt: Long = 0L,
+)
+
 data class ChatUiState(
     val channels: List<ChatChannelSummary> = emptyList(),
     val canLoadMorePastByChannel: Map<Long, Boolean> = emptyMap(),
@@ -979,6 +1006,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var sessionStorageNeedsRetry = false
     private var autoJob: Job? = null
     private var reconcileSessionJob: Job? = null
+    private var trustLevelReconcileJob: Job? = null
+    @Volatile private var sessionReconciledForUserId: Long = 0L
+    @Volatile private var lastTrustLevelReconcileAttemptElapsed: Long = 0L
+    @Volatile private var lastTrustLevelMismatchCooldownUntil: Long = 0L
+    @Volatile private var lastInviteTrustCheckElapsed: Long = 0L
     private var verifying = false
     private var resumeAfterVerification: (() -> Unit)? = null
     private val loadingFeeds = java.util.concurrent.ConcurrentHashMap<HomeFeedType, Long>()
@@ -1063,6 +1095,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isUserBadgesLoading = _isUserBadgesLoading.asStateFlow()
     private val _notificationFilter = MutableStateFlow(NotificationFilter.All)
     val notificationFilter = _notificationFilter.asStateFlow()
+    private val _resolvingNotificationId = MutableStateFlow<String?>(null)
+    val resolvingNotificationId = _resolvingNotificationId.asStateFlow()
+    /** 徽章通知 -> 获奖话题映射缓存（key = "${entry.id}:${badgeId}:${username.lowercase()}"，null 表示已确认非帖子型徽章）。 */
+    private val badgeNotificationTargetCache = mutableMapOf<String, BadgeNotificationTarget?>()
     /**
      * 通知各分类的数据。`_profile` 的键是 ProfileSection,四个分类挤同一个槽位,
      * 所以额外按分类留一份,切标签才能命中缓存直接显示。
@@ -1100,6 +1136,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val ldcState: StateFlow<LdcUiState> = _ldcState.asStateFlow()
     private val _cdkScore = MutableStateFlow(CdkScoreUiState())
     val cdkScore: StateFlow<CdkScoreUiState> = _cdkScore.asStateFlow()
+    private val _leaderboard = MutableStateFlow(LeaderboardUiState())
+    val leaderboard: StateFlow<LeaderboardUiState> = _leaderboard.asStateFlow()
+    private val leaderboardPeriodCache =
+        mutableMapOf<org.linuxdo.android.data.LeaderboardPeriod, Pair<LeaderboardUiState, Long>>()
     private var cdkScoreJob: Job? = null
     private var cdkScoreBackoffUntil: Long = 0L
     private val connectManualRefreshTimestamps = mutableListOf<Long>()
@@ -1661,6 +1701,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     repository.saveCachedTrustReport(username, fresh)
                                     connectSilentBackoffUntil = 0L
                                     _trustReport.update { it.copy(report = fresh, cachedAt = updateTime, error = null, needsAuthorization = false) }
+                                    targetTrustLevelFromReport(fresh)?.let { targetLevel ->
+                                        scheduleLowPeakTrustLevelReconcile("低峰升级进度已达标", expectedMinLevel = targetLevel)
+                                    }
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: org.linuxdo.android.net.RateLimitException) {
@@ -1973,10 +2016,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDohForceOverProxy(enabled: Boolean) {
         store.setDohForceOverProxyEnabled(enabled)
         _dohForceOverProxy.value = enabled
-        container.syncProcessNetworkBinding()
+        container.networkMonitor.clearTemporaryProxyOrVpnYield(notifyStateCallback = false)
+        container.syncRouteSignature()
         container.dohCoordinator.refresh()
         container.updateWebViewProxyState()
-        org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(getApplication())
         container.dohCoordinator.triggerSmartRouteEvaluation()
     }
 
@@ -2280,6 +2323,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (bgAt > 0L && idleMs >= 2_000L) {
             // 最小化期间长轮询已断开，标记待校准探测，避免回前台后被重连的健康状态短路。
             globalBusPendingIncoming = true
+            clearStaleListTimeoutErrors()
+            if (_state.value.screen == Screen.List && !store.sessionChanging && !_accounts.value.switching) {
+                val resumeFeed = _state.value.homeFeed
+                val feedState = _feedStates.value[resumeFeed] ?: _state.value.latest
+                if (feedState.items.isEmpty() && isTransientTimeoutError(feedState.error) &&
+                    !feedState.refreshing && !feedState.initialLoading && !feedState.loadingMore
+                ) {
+                    viewModelScope.launch {
+                        delay(1_200L)
+                        if (!store.isAppInForeground() || _state.value.screen != Screen.List ||
+                            _state.value.homeFeed != resumeFeed || store.sessionChanging ||
+                            _accounts.value.switching || repository.isRateLimitCoolingDown() ||
+                            store.shouldPauseBackgroundForChallengedClearance()
+                        ) return@launch
+                        val latestState = _feedStates.value[resumeFeed] ?: _state.value.latest
+                        if (latestState.items.isEmpty() && isTransientTimeoutError(latestState.error) &&
+                            !latestState.refreshing && !latestState.initialLoading && !latestState.loadingMore
+                        ) {
+                            diagnostics.log("回前台检测到 ${getApplication<Application>().getString(resumeFeed.labelRes)} 仍为空且上次连接超时，自动重拉首页")
+                            loadFeed(resumeFeed, page = 0, pullRefresh = false)
+                        }
+                    }
+                }
+            }
         }
         startGlobalMessageBusIfEligible()
         if (bgAt > 0L && canProbeIncomingTopics()) {
@@ -2288,12 +2355,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (bgAt > 0L && idleMs >= 60_000L && _state.value.screen == Screen.List && !store.sessionChanging) {
             scheduleIdleConnectWarmup(initialDelayFloorMs = AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS)
+            scheduleLowPeakTrustLevelReconcile("长时间后台回前台")
+        }
+        if (bgAt > 0L && idleMs >= UPDATE_FOREGROUND_MIN_BG_MS) {
+            scheduleForegroundUpdateCheck()
         }
     }
 
     fun onProfileTabVisible() {
         loadCdkScore()
         scheduleIdleConnectWarmup(initialDelayFloorMs = 15_000L)
+        scheduleLowPeakTrustLevelReconcile("进入我的页面")
     }
 
     private fun wakeAutoProbeForPendingBus() {
@@ -3050,30 +3122,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (currentInfo != null) {
             _updateState.update { it.copy(showDialog = true) }
         } else {
-            checkForUpdates(manual = true)
+            checkForUpdates(manual = true, trigger = "manual")
         }
     }
 
     private val _updateState = MutableStateFlow(
         UpdateUiState(
             updateInfo = loadCachedUpdateInfo(),
+            ignoredUpdateVersion = container.preferences.getString(KEY_IGNORED_UPDATE_VERSION, null),
         )
     )
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
     private var apkUpdateJob: Job? = null
     private var pendingApkFile: File? = null
+    private var foregroundUpdateCheckJob: Job? = null
+    @Volatile private var lastUpdateCheckFailedElapsed: Long = 0L
 
     fun dismissUpdateDialog(ignoreThisVersion: Boolean = false) {
         val current = _updateState.value
         val info = current.updateInfo ?: return
         if (info.mandatory) return
-        if (ignoreThisVersion) {
-            container.preferences.edit { putString("ignored_update_version", info.latestVersion) }
+        val nowWall = System.currentTimeMillis()
+        container.preferences.edit {
+            putString(KEY_LAST_UPDATE_DISMISSED_VERSION, info.latestVersion)
+            putLong(KEY_LAST_UPDATE_DISMISSED_WALL_MS, nowWall)
+            if (ignoreThisVersion) {
+                putString(KEY_IGNORED_UPDATE_VERSION, info.latestVersion)
+            }
         }
         // 关掉对话框就不该再占着带宽继续下。
         cancelApkUpdate()
-        _updateState.update { it.copy(showDialog = false) }
+        _updateState.update {
+            it.copy(
+                showDialog = false,
+                ignoredUpdateVersion = if (ignoreThisVersion) info.latestVersion else it.ignoredUpdateVersion,
+            )
+        }
+    }
+
+    /**
+     * 长驻进程切回前台时的低开销静默版本检查：
+     * - 上次检查失败：至少退避 30 分钟后才重试，避免离线用户反复切屏高频重试；
+     * - 上次检查成功：距上次成功检查满 2 小时，或跨过自然日（上海时区）后才触发；
+     * - 延迟 2.5 秒错开 onResume 首帧与未读刷新，不干扰正在展示的更新弹窗或下载安装流程。
+     */
+    private fun scheduleForegroundUpdateCheck() {
+        val current = _updateState.value
+        if (current.checking || current.showDialog || current.apkStage != ApkUpdateStage.Idle || store.sessionChanging) {
+            return
+        }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val failedAt = lastUpdateCheckFailedElapsed
+        val due = if (failedAt > 0L) {
+            (nowElapsed - failedAt) >= UPDATE_FAILED_RETRY_INTERVAL_MS
+        } else {
+            val nowWall = System.currentTimeMillis()
+            val lastSuccessWall = container.preferences.getLong(KEY_LAST_UPDATE_CHECK_WALL_MS, 0L)
+            lastSuccessWall <= 0L ||
+                (nowWall - lastSuccessWall) !in 0L until UPDATE_AUTO_CHECK_INTERVAL_MS ||
+                repository.creditDateStrOf(lastSuccessWall) != repository.currentCreditDateStr()
+        }
+        if (!due) return
+        foregroundUpdateCheckJob?.cancel()
+        foregroundUpdateCheckJob = viewModelScope.launch {
+            delay(UPDATE_FOREGROUND_DELAY_MS)
+            val stateNow = _updateState.value
+            if (!store.isAppInForeground() ||
+                stateNow.checking ||
+                stateNow.showDialog ||
+                stateNow.apkStage != ApkUpdateStage.Idle ||
+                store.sessionChanging
+            ) {
+                return@launch
+            }
+            checkForUpdates(manual = false, trigger = "fg")
+        }
     }
 
     /**
@@ -3316,7 +3440,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 2. `version.json` 中 `minVersionCode` 大于当前 `versionCode`（或 `minVersionName` 高于当前版本）
      * 3. 回退 Release 正文包含 `[force]`、`[mandatory]`、`[必升]`、`[min_version: X.Y.Z]` 或 `[min_code: N]`
      */
-    fun checkForUpdates(manual: Boolean = false) {
+    fun checkForUpdates(
+        manual: Boolean = false,
+        trigger: String = if (manual) "manual" else "cold",
+    ) {
         if (_updateState.value.checking) {
             if (manual) {
                 viewModelScope.launch(Dispatchers.Main) {
@@ -3336,19 +3463,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val currentVersion = _updateState.value.currentVersion
                 val currentCode = _updateState.value.currentVersionCode
+                val mirrorStatsHeaders = mapOf(
+                    "X-App-Version" to currentVersion,
+                    "X-App-Code" to currentCode.toString(),
+                    "X-App-Trigger" to trigger,
+                )
+                var sawJsDelivrCachedUpToDate = false
                 val info = withContext(Dispatchers.IO) {
+                    var sawCachedUpToDate = false
                     for (manifestUrl in Config.UPDATE_VERSION_JSON_URLS) {
+                        val isSelfMirror = runCatching {
+                            val host = java.net.URI(manifestUrl).host.orEmpty().lowercase(java.util.Locale.US)
+                            host == "mkx.cc.cd" || host.endsWith(".mkx.cc.cd")
+                        }.getOrDefault(false)
                         val manifestJson = runCatching {
                             ApkUpdateInstaller.fetchText(
                                 url = manifestUrl,
                                 userAgent = container.userAgent,
                                 accept = "application/vnd.github.raw+json, application/json;q=0.9",
+                                extraHeaders = if (isSelfMirror) mirrorStatsHeaders else emptyMap(),
                             )
                         }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                         if (!manifestJson.isNullOrBlank()) {
                             val (parsed, manifestInfo) = parseVersionManifest(manifestJson, currentVersion, currentCode)
                             if (parsed) {
-                                return@withContext manifestInfo
+                                if (manifestInfo != null) {
+                                    return@withContext manifestInfo
+                                }
+                                // jsDelivr 默认可能存在最长约 12 小时缓存；命中「已是最新」时不直接短路，继续核对 GitHub 上游。
+                                if (manifestUrl.contains("jsdelivr.net", ignoreCase = true)) {
+                                    sawCachedUpToDate = true
+                                    sawJsDelivrCachedUpToDate = true
+                                    continue
+                                }
+                                return@withContext null
                             }
                         }
                     }
@@ -3374,25 +3522,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         parseReleaseUpdateInfo(apiJson, currentVersion, currentCode)
                     } else {
                         // 兜底：若 api.github.com 触发匿名限流或连接受阻，直接请求 GitHub Releases 页面利用 302 重定向提取最新 tag。
-                        val pageResp = ApkUpdateInstaller.fetchTextResponse(
-                            url = Config.UPDATE_RELEASES_PAGE_URL,
-                            userAgent = container.userAgent,
-                            accept = "text/html,application/xhtml+xml",
-                        )
+                        val pageResp = runCatching {
+                            ApkUpdateInstaller.fetchTextResponse(
+                                url = Config.UPDATE_RELEASES_PAGE_URL,
+                                userAgent = container.userAgent,
+                                accept = "text/html,application/xhtml+xml",
+                            )
+                        }.onFailure { if (it is CancellationException) throw it }.getOrElse { error ->
+                            if (sawCachedUpToDate) return@withContext null
+                            throw error
+                        }
                         parseReleaseHtmlFallback(pageResp.finalUrl, pageResp.body, currentVersion, currentCode)
                     }
                 }
+                if (sawJsDelivrCachedUpToDate) {
+                    diagnostics.log("版本检查命中 jsDelivr 缓存（未发现新版本），已穿透校验 GitHub 上游")
+                }
+                val nowWall = System.currentTimeMillis()
+                container.preferences.edit { putLong(KEY_LAST_UPDATE_CHECK_WALL_MS, nowWall) }
+                lastUpdateCheckFailedElapsed = 0L
                 if (info != null) {
                     saveCachedUpdateInfo(info)
-                    val ignoredVersion = container.preferences.getString("ignored_update_version", null)
-                    val shouldPopup = info.mandatory || manual || ignoredVersion != info.latestVersion
-                    diagnostics.log("检测到新版本: v${info.latestVersion} (必升=${info.mandatory})")
+                    val ignoredVersion = container.preferences.getString(KEY_IGNORED_UPDATE_VERSION, null)
+                    val dismissedVersion = container.preferences.getString(KEY_LAST_UPDATE_DISMISSED_VERSION, null)
+                    val dismissedAt = container.preferences.getLong(KEY_LAST_UPDATE_DISMISSED_WALL_MS, 0L)
+                    val recentlyDismissed = dismissedVersion == info.latestVersion &&
+                        dismissedAt > 0L &&
+                        (nowWall - dismissedAt) in 0L until UPDATE_DISMISS_REMIND_INTERVAL_MS
+                    val shouldPopup = info.mandatory || manual ||
+                        (ignoredVersion != info.latestVersion && !recentlyDismissed)
+                    diagnostics.log("检测到新版本: v${info.latestVersion} (必升=${info.mandatory}, 弹窗=$shouldPopup)")
                     _updateState.update {
                         it.copy(
                             checking = false,
                             manualChecking = false,
                             updateInfo = info,
-                            showDialog = shouldPopup,
+                            ignoredUpdateVersion = ignoredVersion,
+                            showDialog = it.showDialog || shouldPopup,
                             statusMessage = "发现新版本 v${info.latestVersion}",
                         )
                     }
@@ -3417,6 +3583,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                lastUpdateCheckFailedElapsed = SystemClock.elapsedRealtime()
                 diagnostics.log("检查更新失败: ${error.message}")
                 _updateState.update {
                     it.copy(
@@ -3824,8 +3991,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 邮件链接/令牌登录兑换：与账号密码登录共用同一套内联安全认证 (hCaptcha / CF / 2FA)
-     * 并在验证通过后通过 Native 直连通道提交 POST /session/email-login/:token。
+     * 邮件链接/令牌登录兑换：直接在认证浏览器中打开 L 站官方确认页，
+     * 由站点页内完成登录、可选 2FA/Passkey 及 CF 校验，无需额外重复过一次 hCaptcha。
      */
     private fun openEmailLinkModal(
         email: String,
@@ -3886,22 +4053,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (!secondFactorToken.isNullOrBlank() && browser.resumeSecondFactorLogin(
-                secondFactorToken = secondFactorToken,
-                secondFactorMethod = secondFactorMethod,
-                onResult = onResult,
-            )
-        ) {
-            diagnostics.log("在原邮件认证会话中续交 2FA 验证码")
-            return
-        }
-        browser.loadCaptchaLogin(
-            login = email,
-            password = "",
-            secondFactorToken = secondFactorToken,
-            secondFactorMethod = secondFactorMethod,
+        val loginUrl = "${Config.BASE_URL}/session/email-login/${android.net.Uri.encode(token)}"
+        browser.loadEmailLinkLogin(
+            url = loginUrl,
             isDark = isDarkMode(),
-            emailLoginToken = token,
             onResult = onResult,
         )
     }
@@ -3947,7 +4102,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         loginJob?.cancel()
         loginJob = null
-        diagnostics.log("转入内联安全认证会话兑换邮件登录令牌")
+        diagnostics.log("转入认证浏览器直接打开官方邮件登录链接")
         _loginUiState.update { it.copy(loading = false, error = null) }
         openEmailLinkModal(email, sanitizedToken, secondFactorToken, secondFactorMethod)
     }
@@ -4026,6 +4181,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 userApiKeyAuthService.handleAuthRedirect(uri)
+                runCatching { store.clearCurrentUserId() }
                 diagnostics.log("网页授权登录成功，重新加载会话")
                 _loginUiState.update { it.copy(webAuthMessage = null) }
                 _loginUiState.update { LoginUiState() }
@@ -4132,6 +4288,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 userApiKeyAuthService.redeemSharedLogin(payload.otp, payload.apiKey)
+                runCatching { store.clearCurrentUserId() }
                 diagnostics.log("扫码登录兑换成功，重新加载会话")
                 _loginUiState.update { LoginUiState() }
                 boot()
@@ -5413,6 +5570,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (fromDisk != null) {
                 _trustReport.update { it.copy(report = fromDisk.first, cachedAt = fromDisk.second) }
                 cached = fromDisk
+                targetTrustLevelFromReport(fromDisk.first)?.let { targetLevel ->
+                    scheduleLowPeakTrustLevelReconcile("本地升级进度已达标", expectedMinLevel = targetLevel)
+                }
             }
         }
 
@@ -5468,6 +5628,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repository.saveCachedTrustReport(username, report)
                     connectSilentBackoffUntil = 0L
                     _trustReport.update { it.copy(loading = false, report = report, error = null, cachedAt = updateTime, needsAuthorization = false) }
+                    targetTrustLevelFromReport(report)?.let { targetLevel ->
+                        scheduleLowPeakTrustLevelReconcile("升级进度已达标", expectedMinLevel = targetLevel)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: org.linuxdo.android.net.SiteAuthorizationDeferredException) {
@@ -5901,7 +6064,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             healMissingUsernameIfNeeded()
             return
         }
-        if (section == ProfileSection.Summary && refresh && !more) loadUserBadges(refresh = true)
+        if (section == ProfileSection.Summary && refresh && !more) {
+            loadUserBadges(refresh = true)
+            scheduleLowPeakTrustLevelReconcile("手动刷新个人概览")
+        }
         val filter = _notificationFilter.value
         val previous = _profile.value[section] ?: ProfileUiState()
         if (previous.loading) return
@@ -5966,17 +6132,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (cached != null) {
                     _userBadges.value = cached.badges
                     _isUserBadgesLoading.value = false
+                    inferredTrustLevelFromBadges(cached.badges)?.let { inferred ->
+                        scheduleLowPeakTrustLevelReconcile("本地徽章含更高等级", expectedMinLevel = inferred)
+                    }
                     if (!forceUserBadgesRefresh && cached.isFresh()) return@launch
                 }
                 val foregroundFetch = forceUserBadgesRefresh || _userBadges.value == null
                 // 有缓存走后台慢速错峰；新安装/无缓存走短错峰并接入前台配速排队，避免撞后台 30s 水位直接拒发。
                 delay(if (foregroundFetch) 600L else 3_000L)
                 try {
-                    _userBadges.value = repository.fetchUserBadges(
+                    val fetchedBadges = repository.fetchUserBadges(
                         username = username,
                         forceRefresh = forceUserBadgesRefresh,
                         present = foregroundFetch,
                     )
+                    _userBadges.value = fetchedBadges
+                    inferredTrustLevelFromBadges(fetchedBadges)?.let { inferred ->
+                        scheduleLowPeakTrustLevelReconcile("已解锁更高等级徽章", expectedMinLevel = inferred)
+                    }
                 } catch (firstError: Exception) {
                     if (firstError is CancellationException) throw firstError
                     if (_userBadges.value != null) throw firstError
@@ -5986,11 +6159,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     diagnostics.log("首次加载徽章暂未就绪(${firstError.message})，${retryDelayMs / 1_000L}s 后自动补拉一次")
                     delay(retryDelayMs)
-                    _userBadges.value = repository.fetchUserBadges(
+                    val retriedBadges = repository.fetchUserBadges(
                         username = username,
                         forceRefresh = true,
                         present = true,
                     )
+                    _userBadges.value = retriedBadges
+                    inferredTrustLevelFromBadges(retriedBadges)?.let { inferred ->
+                        scheduleLowPeakTrustLevelReconcile("已解锁更高等级徽章", expectedMinLevel = inferred)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -6872,6 +7049,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { diagnostics.log("通知已读状态未同步: ${error.javaClass.simpleName}") }
         }
+    }
+
+    fun resolveBadgeNotificationTarget(
+        entry: ProfileEntry,
+        onOpenTopic: (topicId: Long, title: String, postNumber: Int?) -> Unit,
+        onFallbackWebUrl: (String) -> Unit,
+    ) {
+        val badgeId = entry.badgeId ?: return
+        val username = entry.badgeUsername?.takeIf { it.isNotBlank() } ?: _state.value.username
+        val fallbackUrl = buildBadgeWebUrl(badgeId, entry.badgeSlug, username)
+        if (username.isNullOrBlank()) {
+            onFallbackWebUrl(fallbackUrl)
+            return
+        }
+        val cacheKey = "${entry.id}:$badgeId:${username.lowercase()}"
+        if (badgeNotificationTargetCache.containsKey(cacheKey)) {
+            val cached = badgeNotificationTargetCache[cacheKey]
+            if (cached != null) {
+                onOpenTopic(cached.topicId, cached.title.ifBlank { entry.title }, cached.postNumber)
+            } else {
+                onFallbackWebUrl(fallbackUrl)
+            }
+            return
+        }
+        val generation = accountScopeGeneration
+        pageJobs["badge_notification_target"]?.cancel()
+        _resolvingNotificationId.value = entry.id
+        pageJobs["badge_notification_target"] = viewModelScope.launch {
+            try {
+                val target = repository.resolveBadgeNotificationTopic(
+                    badgeId = badgeId,
+                    username = username,
+                    notificationCreatedAt = entry.createdAt,
+                    present = true,
+                )
+                if (accountScopeGeneration != generation) return@launch
+                badgeNotificationTargetCache[cacheKey] = target
+                if (target != null) {
+                    onOpenTopic(target.topicId, target.title.ifBlank { entry.title }, target.postNumber)
+                } else {
+                    onFallbackWebUrl(fallbackUrl)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (accountScopeGeneration != generation) return@launch
+                if (error is NeedsInteractiveVerification) {
+                    handlePageFailure(error) {
+                        resolveBadgeNotificationTarget(entry, onOpenTopic, onFallbackWebUrl)
+                    }
+                } else {
+                    diagnostics.log("解析徽章通知目标失败: ${error.message}")
+                    onFallbackWebUrl(fallbackUrl)
+                }
+            } finally {
+                if (_resolvingNotificationId.value == entry.id) {
+                    _resolvingNotificationId.value = null
+                }
+            }
+        }
+    }
+
+    private fun buildBadgeWebUrl(badgeId: Long, badgeSlug: String?, username: String?): String {
+        val slug = badgeSlug?.trim()?.takeIf { it.isNotBlank() } ?: "badge"
+        val user = username?.trim()?.takeIf { it.isNotBlank() }
+        val query = user?.let {
+            "?username=${java.net.URLEncoder.encode(it, java.nio.charset.StandardCharsets.UTF_8.name())}"
+        }.orEmpty()
+        return "${Config.BASE_URL}/badges/$badgeId/$slug$query"
     }
 
     /**
@@ -8519,6 +8765,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val networkTimeoutMessage: String = NetworkTimeoutException().message.orEmpty()
+
+    private fun isTransientTimeoutError(message: String?): Boolean =
+        !message.isNullOrBlank() && message == networkTimeoutMessage
+
+    /**
+     * 当主站请求重新连通、验证通过或长时间后台回前台时，清理已有数据列表上的僵尸超时/翻页错误，
+     * 保留空列表错误与登录/权限类业务提示，无变化时不发射新状态。
+     */
+    private fun clearStaleListTimeoutErrors() {
+        mapTopicLists { list ->
+            if (list.items.isEmpty()) return@mapTopicLists list
+            val clearTopError = isTransientTimeoutError(list.error)
+            val clearMoreError = list.loadMoreError != null
+            if (!clearTopError && !clearMoreError) {
+                list
+            } else {
+                list.copy(
+                    error = if (clearTopError) null else list.error,
+                    loadMoreError = null,
+                )
+            }
+        }
+    }
+
     private fun mapTopicLists(transform: (TopicListUiState) -> TopicListUiState) {
         _feedStates.update { lists -> lists.mapValues { transform(it.value) } }
         _categoryTopics.update { lists -> lists.mapValues { transform(it.value) } }
@@ -8837,6 +9108,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!isActive || generation != accountScopeGeneration) return@launch
                 markTopicsCounterSynced(targetIds)
                 updateTopicsCounters(fresh)
+                clearStaleListTimeoutErrors()
                 val freshIds = fresh.asSequence().map { it.id }.toHashSet()
                 val missingIds = targetIds.filterNot { it in freshIds }.toSet()
                 if (missingIds.isNotEmpty()) {
@@ -8997,6 +9269,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else existing.items.filterNot { it.topic.id in vanishedIds }
                         current + (categoryId to existing.copy(
                             items = prunedItems,
+                            error = null,
+                            loadMoreError = null,
                             pendingPage = if (incomingIds.isNotEmpty()) freshPage else existing.pendingPage,
                             incomingTopicIds = if (incomingIds.isNotEmpty()) incomingIds else existing.incomingTopicIds - vanishedIds,
                         ))
@@ -9012,6 +9286,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             "incoming-probe:hit",
                             "新话题探测命中: ${incomingIds.size} 条 (target=$categoryId)",
                         )
+                    }
+                } else if (latestCategoryState.error != null || latestCategoryState.loadMoreError != null) {
+                    _categoryTopics.update { current ->
+                        val existing = current[categoryId] ?: return@update current
+                        if (existing.error == null && existing.loadMoreError == null) {
+                            current
+                        } else {
+                            current + (categoryId to existing.copy(error = null, loadMoreError = null))
+                        }
                     }
                 }
             } else {
@@ -9053,6 +9336,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else existing.items.filterNot { it.topic.id in vanishedIds }
                         val next = existing.copy(
                             items = prunedItems,
+                            error = null,
+                            loadMoreError = null,
                             pendingPage = if (incomingIds.isNotEmpty()) freshPage else existing.pendingPage,
                             incomingTopicIds = if (incomingIds.isNotEmpty()) incomingIds else existing.incomingTopicIds - vanishedIds,
                         )
@@ -9068,6 +9353,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             currentUi.copy(
                                 latest = currentLatest.copy(
                                     items = prunedItems,
+                                    error = null,
+                                    loadMoreError = null,
                                     pendingPage = syncedUi.pendingPage,
                                     incomingTopicIds = syncedUi.incomingTopicIds,
                                 ),
@@ -9085,6 +9372,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             "incoming-probe:hit",
                             "新话题探测命中: ${incomingIds.size} 条 (target=${feed.name})",
                         )
+                    }
+                } else if (
+                    latestFeedState.error != null ||
+                    latestFeedState.loadMoreError != null ||
+                    (_state.value.homeFeed == feed && (_state.value.latest.error != null || _state.value.latest.loadMoreError != null))
+                ) {
+                    var clearedFeedUi: TopicListUiState? = null
+                    _feedStates.update { current ->
+                        val existing = current[feed] ?: return@update current
+                        if (existing.error == null && existing.loadMoreError == null) {
+                            current
+                        } else {
+                            val next = existing.copy(error = null, loadMoreError = null)
+                            clearedFeedUi = next
+                            current + (feed to next)
+                        }
+                    }
+                    if (_state.value.homeFeed == feed) {
+                        _state.update { currentUi ->
+                            val currentLatest = currentUi.latest
+                            if (currentLatest.error == null && currentLatest.loadMoreError == null) {
+                                currentUi
+                            } else {
+                                currentUi.copy(
+                                    latest = currentLatest.copy(error = null, loadMoreError = null),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -9121,9 +9436,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val current = _categoryTopics.value[categoryId] ?: return
             val pending = current.pendingPage
             if (pending == null) {
-                if (current.incomingTopicIds.isNotEmpty()) {
+                if (current.incomingTopicIds.isNotEmpty() || current.error != null || current.loadMoreError != null) {
                     _categoryTopics.update { map ->
-                        map + (categoryId to current.copy(incomingTopicIds = emptySet()))
+                        map + (categoryId to current.copy(incomingTopicIds = emptySet(), error = null, loadMoreError = null))
                     }
                 }
                 return
@@ -9143,6 +9458,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _categoryTopics.update { map ->
                 map + (categoryId to current.copy(
                     items = newItems,
+                    error = null,
+                    loadMoreError = null,
                     pendingPage = null,
                     incomingTopicIds = emptySet(),
                     highlightedTopicIds = refreshedIds,
@@ -9159,8 +9476,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val current = _feedStates.value[feed] ?: _state.value.latest
             val pending = current.pendingPage
             if (pending == null) {
-                if (current.incomingTopicIds.isNotEmpty()) {
-                    val updated = current.copy(incomingTopicIds = emptySet())
+                if (current.incomingTopicIds.isNotEmpty() || current.error != null || current.loadMoreError != null) {
+                    val updated = current.copy(incomingTopicIds = emptySet(), error = null, loadMoreError = null)
                     _feedStates.update { it + (feed to updated) }
                     if (_state.value.homeFeed == feed) {
                         _state.update { it.copy(latest = updated) }
@@ -9183,6 +9500,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pageJobs[highlightJobKey]?.cancel()
             val updatedState = current.copy(
                 items = newItems,
+                error = null,
+                loadMoreError = null,
                 pendingPage = null,
                 incomingTopicIds = emptySet(),
                 highlightedTopicIds = refreshedIds,
@@ -9453,7 +9772,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val page = if (more) previous.page + 1 else 0
         pageJobs["category:$id"] = viewModelScope.launch {
             _categoryTopics.update { it + (id to previous.copy(
-                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null,
+                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null, loadMoreError = null,
             )) }
             try {
                 val sortOrder = _topicSortOrder.value.apiValue
@@ -9475,7 +9794,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _categoryTopics.update { it + (id to previous.copy(initialLoading = false, error = error.message ?: "加载失败")) }
+                val errorMessage = error.message ?: "加载失败"
+                _categoryTopics.update { states ->
+                    val latest = states[id] ?: previous
+                    val routeToFooter = more && latest.items.isNotEmpty()
+                    states + (id to latest.copy(
+                        initialLoading = false,
+                        refreshing = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ))
+                }
                 handlePageFailure(error) { loadCategory(id, slug, refresh = !more, more = more) }
             } finally {
                 _categoryTopics.update { states -> states[id]?.let {
@@ -9495,7 +9825,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val page = if (more) previous.page + 1 else 0
         pageJobs[key] = viewModelScope.launch {
             _userTopicStates.update { it + (key to previous.copy(
-                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null,
+                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null, loadMoreError = null,
             )) }
             try {
                 val result = if (isBookmark) repository.fetchUserBookmarks(username, page) else repository.fetchUserCreatedTopics(username, page)
@@ -9507,7 +9837,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _userTopicStates.update { it + (key to previous.copy(initialLoading = false, error = error.message ?: "加载失败")) }
+                val errorMessage = error.message ?: "加载失败"
+                _userTopicStates.update { states ->
+                    val latest = states[key] ?: previous
+                    val routeToFooter = more && latest.items.isNotEmpty()
+                    states + (key to latest.copy(
+                        initialLoading = false,
+                        refreshing = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ))
+                }
                 handlePageFailure(error) { loadUserTopics(username, isBookmark, refresh = !more, more = more) }
             } finally {
                 _userTopicStates.update { states -> states[key]?.let {
@@ -9872,7 +10213,7 @@ fun openTopicSearch(topicId: Long, title: String) {
         val previous = _search.value
         val sequence = searchSequence
         val accountGeneration = accountScopeGeneration
-        _search.update { it.copy(results = it.results.copy(initialLoading = page == 1, loadingMore = page > 1, error = null)) }
+        _search.update { it.copy(results = it.results.copy(initialLoading = page == 1, loadingMore = page > 1, error = null, loadMoreError = null)) }
         try {
             val result = repository.search(query, page, previous.order)
             if (sequence != searchSequence || accountGeneration != accountScopeGeneration) return
@@ -9889,7 +10230,18 @@ fun openTopicSearch(topicId: Long, title: String) {
             throw error
         } catch (error: Exception) {
             if (sequence != searchSequence || accountGeneration != accountScopeGeneration) return
-            _search.update { it.copy(results = it.results.copy(initialLoading = false, loadingMore = false, error = error.message ?: "搜索失败")) }
+            val errorMessage = error.message ?: "搜索失败"
+            _search.update { state ->
+                val routeToFooter = page > 1 && state.results.items.isNotEmpty()
+                state.copy(
+                    results = state.results.copy(
+                        initialLoading = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ),
+                )
+            }
             handlePageFailure(error) { updateSearch(_search.value.query) }
         }
     }
@@ -9927,6 +10279,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             readSyncVerificationProbePath = null
         }
         browser.onSilentChallengeCleared = {
+            clearStaleListTimeoutErrors()
             if (_readSyncVerifyBanner.value) {
                 diagnostics.log("后台静默过盾已自动恢复，收起手工验证提示")
                 _readSyncVerifyBanner.value = false
@@ -9949,6 +10302,13 @@ fun openTopicSearch(topicId: Long, title: String) {
                 if (info.gamificationScore == score && info.gamificationScoreUpdatedAt >= updatedAt) return@update state
                 state.copy(userInfo = info.copy(gamificationScore = score, gamificationScoreUpdatedAt = updatedAt))
             }
+        }
+        repository.onUserTrustLevelSynced = { syncedUsername, syncedTrustLevel, syncedUserId ->
+            syncCachedAccountTrustLevel(
+                trustLevel = syncedTrustLevel,
+                userId = syncedUserId,
+                username = syncedUsername,
+            )
         }
         NotificationHelper.ensureNotificationChannels(app)
         if (store.isBackgroundNotificationEnabled()) {
@@ -9976,7 +10336,7 @@ fun openTopicSearch(topicId: Long, title: String) {
         }
         boot()
         restartAutoProbeLoop()
-        checkForUpdates(manual = false)
+        checkForUpdates(manual = false, trigger = "cold")
     }
 
     fun testPushNotification() {
@@ -9995,14 +10355,30 @@ fun openTopicSearch(topicId: Long, title: String) {
     @Volatile private var lastFollowingWarmUser: String? = null
     @Volatile private var lastTagsSyncAt = 0L
 
+    private suspend fun clearSubsiteCookiesIfAccountChanged(previousCachedUid: Long, newUserId: Long) {
+        if (previousCachedUid > 0L && newUserId > 0L && previousCachedUid != newUserId) {
+            diagnostics.log("检测到重登账号变更($previousCachedUid -> $newUserId)，清理旧账号子站会话 Cookie")
+            runCatching { store.clearSubsiteCookiesOnAccountMismatch() }
+                .onFailure { diagnostics.log("清理旧账号子站会话 Cookie 跳过: ${it.javaClass.simpleName}") }
+        }
+    }
+
     private fun applyAuthenticatedUserSeed(user: org.linuxdo.android.data.DiscourseUser) {
         if (user.id <= 0L || user.username.isBlank()) return
+        val previousCachedUid = container.preferences.getLong("cached_username_user_id", 0L)
+        if (previousCachedUid > 0L && previousCachedUid != user.id) {
+            viewModelScope.launch { clearSubsiteCookiesIfAccountChanged(previousCachedUid, user.id) }
+        }
         lastAuthenticatedSeedAt = SystemClock.elapsedRealtime()
         store.saveCurrentUserId(user.id)
         container.reading.switchUser(user.id)
         container.historyStore.switchUser(user.id)
         restoreAccountScopedLocalState(user.id)
         rememberCurrentAccount(user)
+        if (user.trustLevel != null) {
+            sessionReconciledForUserId = user.id
+            recordTrustLevelSynced(user.id)
+        }
         container.preferences.edit {
             putString("cached_username", user.username)
             putLong("cached_username_user_id", user.id)
@@ -10084,7 +10460,6 @@ fun openTopicSearch(topicId: Long, title: String) {
                         restoreAccountScopedLocalState(currentId)
                     }
                     _state.update { it.copy(username = cachedUser, screen = Screen.List) }
-                    browser.prewarmCfClearanceIfNeeded("会话缓存启动")
                     resumeAfterVerification?.also { resumeAfterVerification = null }?.invoke()
                     loadLatest(page = 0, pullRefresh = false)
                     viewModelScope.launch {
@@ -10121,18 +10496,23 @@ fun openTopicSearch(topicId: Long, title: String) {
                 } else {
                     val username = currentUser.username
                     diagnostics.log("登录态有效: $username")
+                    val previousCachedUid = container.preferences.getLong("cached_username_user_id", 0L)
+                    clearSubsiteCookiesIfAccountChanged(previousCachedUid, currentUser.id)
                     lastAuthenticatedSeedAt = SystemClock.elapsedRealtime()
                     store.saveCurrentUserId(currentUser.id)
                     container.reading.switchUser(currentUser.id)
                     container.historyStore.switchUser(currentUser.id)
                     restoreAccountScopedLocalState(currentUser.id)
                     rememberCurrentAccount(currentUser)
+                    if (currentUser.trustLevel != null) {
+                        sessionReconciledForUserId = currentUser.id
+                        recordTrustLevelSynced(currentUser.id)
+                    }
                     container.preferences.edit {
                         putString("cached_username", username)
                         putLong("cached_username_user_id", currentUser.id)
                     }
                     _state.update { it.copy(username = username, screen = Screen.List) }
-                    browser.prewarmCfClearanceIfNeeded("登录完成启动")
                     resumeAfterVerification?.also { resumeAfterVerification = null }?.invoke()
                     loadLatest(page = 0, pullRefresh = false)
                     viewModelScope.launch {
@@ -10178,8 +10558,9 @@ fun openTopicSearch(topicId: Long, title: String) {
         if (container.preferences.getString("cached_tags_json", null).isNullOrBlank()) {
             syncTagsInBackground(delayMs = if (isFreshLogin) 12_000L else 8_000L)
         }
-        if (isFreshLogin) {
-            // 刚通过登录流写入新鲜身份种子不足 60 秒，无需立刻重复查询 /session/current.json
+        if (isFreshLogin && currentActiveAccount()?.trustLevel != null) {
+            // 刚通过登录流写入完整身份种子不足 60 秒，无需立刻重复查询 /session/current.json
+            sessionReconciledForUserId = expectedUserId
             return
         }
         reconcileSessionJob?.cancel()
@@ -10218,6 +10599,10 @@ fun openTopicSearch(topicId: Long, title: String) {
                     container.historyStore.switchUser(realUser.id)
                     restoreAccountScopedLocalState(realUser.id)
                     rememberCurrentAccount(realUser)
+                    if (realUser.trustLevel != null) {
+                        sessionReconciledForUserId = realUser.id
+                        recordTrustLevelSynced(realUser.id)
+                    }
                 }
                 prewarmCurrentUserAvatar(realUser?.username ?: cachedUser)
             } catch (error: CancellationException) {
@@ -10409,7 +10794,7 @@ fun openTopicSearch(topicId: Long, title: String) {
         val page = if (more) previous.page + 1 else 0
         pageJobs["tag:$tag"] = viewModelScope.launch {
             _tagTopics.update { it + (tag to previous.copy(
-                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null,
+                refreshing = refresh, loadingMore = more, initialLoading = previous.items.isEmpty(), error = null, loadMoreError = null,
             )) }
             try {
                 val sortOrder = _topicSortOrder.value.apiValue
@@ -10428,7 +10813,18 @@ fun openTopicSearch(topicId: Long, title: String) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _tagTopics.update { it + (tag to previous.copy(initialLoading = false, error = error.message ?: "加载失败")) }
+                val errorMessage = error.message ?: "加载失败"
+                _tagTopics.update { states ->
+                    val latest = states[tag] ?: previous
+                    val routeToFooter = more && latest.items.isNotEmpty()
+                    states + (tag to latest.copy(
+                        initialLoading = false,
+                        refreshing = false,
+                        loadingMore = false,
+                        error = if (routeToFooter) null else errorMessage,
+                        loadMoreError = if (routeToFooter) errorMessage else null,
+                    ))
+                }
                 handlePageFailure(error) { loadTagTopics(tag, refresh = !more, more = more) }
             } finally {
                 _tagTopics.update { states -> states[tag]?.let {
@@ -10797,9 +11193,11 @@ fun openTopicSearch(topicId: Long, title: String) {
             val resume = resumeAfterVerification
             resumeAfterVerification = null
             _state.update { it.copy(screen = verificationReturnScreen) }
+            browser.onInteractiveVerificationExited()
             verificationDismissed = false
             startGlobalMessageBusIfEligible()
             if (verificationReturnScreen == Screen.List) {
+                clearStaleListTimeoutErrors()
                 activeTopicIds.toList().forEach { tid ->
                     beginReadTracking(tid)
                     startTopicLiveUpdates(tid)
@@ -10944,6 +11342,10 @@ fun openTopicSearch(topicId: Long, title: String) {
                 container.historyStore.switchUser(currentUser.id)
                 restoreAccountScopedLocalState(currentUser.id)
                 rememberCurrentAccount(currentUser)
+                if (currentUser.trustLevel != null) {
+                    sessionReconciledForUserId = currentUser.id
+                    recordTrustLevelSynced(currentUser.id)
+                }
                 container.preferences.edit {
                     putString("cached_username", currentUser.username)
                     putLong("cached_username_user_id", currentUser.id)
@@ -11184,6 +11586,183 @@ fun openTopicSearch(topicId: Long, title: String) {
         warmFollowedUsernames(user.username)
     }
 
+    private fun currentActiveAccount(): org.linuxdo.android.data.AccountSession? {
+        val snapshot = _accounts.value
+        val activeName = _state.value.username?.trim()?.removePrefix("@")
+        return snapshot.accounts.firstOrNull { it.userId == snapshot.activeUserId }
+            ?: activeName?.let { name -> snapshot.accounts.firstOrNull { it.username.equals(name, ignoreCase = true) } }
+    }
+
+    private fun trustLevelSyncedKey(userId: Long): String = "trust_level_synced_at_$userId"
+
+    private fun getLastTrustLevelSyncedAt(userId: Long): Long {
+        if (userId <= 0L) return 0L
+        return container.preferences.getLong(trustLevelSyncedKey(userId), 0L)
+    }
+
+    private fun recordTrustLevelSynced(userId: Long, atWallMs: Long = System.currentTimeMillis()) {
+        if (userId <= 0L) return
+        container.preferences.edit { putLong(trustLevelSyncedKey(userId), atWallMs) }
+    }
+
+    private fun syncCachedAccountTrustLevel(
+        trustLevel: Int,
+        userId: Long? = null,
+        username: String? = null,
+    ) {
+        if (trustLevel !in 0..4) return
+        val validId = userId?.takeIf { it > 0L }
+        val cleanName = username?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+        if (validId == null && cleanName == null) return
+        val matched = _accounts.value.accounts.firstOrNull { account ->
+            if (validId != null) {
+                account.userId == validId
+            } else {
+                account.username.equals(cleanName, ignoreCase = true)
+            }
+        } ?: return
+        if (matched.userId == store.currentUserId()) {
+            recordTrustLevelSynced(matched.userId)
+        }
+        if (matched.trustLevel != trustLevel) {
+            val updated = runCatching {
+                container.accountManager.updateTrustLevel(
+                    trustLevel = trustLevel,
+                    userId = matched.userId,
+                    username = matched.username,
+                )
+            }.getOrDefault(false)
+            if (updated) {
+                diagnostics.log("信任等级缓存已同步: ${matched.username} Lv.${matched.trustLevel?.toString() ?: "?"} -> Lv.$trustLevel")
+                publishAccountState()
+            }
+        }
+        _userCard.update { cardState ->
+            val card = cardState.user ?: return@update cardState
+            if (!card.username.equals(matched.username, ignoreCase = true) || card.trustLevel == trustLevel) {
+                cardState
+            } else {
+                cardState.copy(user = card.copy(trustLevel = trustLevel))
+            }
+        }
+    }
+
+    private fun inferredTrustLevelFromBadges(badges: List<org.linuxdo.android.data.UserBadgeItem>?): Int? {
+        if (badges.isNullOrEmpty()) return null
+        return badges.asSequence()
+            .filter { it.isEarned && it.badgeId in 1L..4L }
+            .maxOfOrNull { it.badgeId.toInt() }
+    }
+
+    private fun targetTrustLevelFromReport(report: org.linuxdo.android.data.TrustReport?): Int? {
+        if (report == null || !report.isStatusMet) return null
+        val parsed = TRUST_REPORT_LEVEL_REGEX.find(report.title)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return (parsed ?: 3).takeIf { it in 1..4 }
+    }
+
+    /**
+     * 零额外风控的低峰单次信任等级复核：
+     * 仅在冷启复核未成功、跨天/超 6h 未校准、或本地等级与已解锁徽章/达标报告冲突时触发，
+     * 严格让行前台交互与冷却静默窗口，静默拉取单次 /session/current.json。
+     */
+    private fun scheduleLowPeakTrustLevelReconcile(
+        reason: String,
+        expectedMinLevel: Int? = null,
+    ) {
+        val currentUserId = store.currentUserId()
+        if (currentUserId <= 0L || _state.value.username.isNullOrBlank()) return
+        if (store.sessionChanging || _accounts.value.switching) return
+        if (trustLevelReconcileJob?.isActive == true) return
+        val cachedLevel = currentActiveAccount()?.trustLevel
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val mismatch = expectedMinLevel != null && (cachedLevel == null || cachedLevel < expectedMinLevel)
+        if (!mismatch) {
+            val lastSyncedAt = getLastTrustLevelSyncedAt(currentUserId)
+            val stale = cachedLevel == null ||
+                sessionReconciledForUserId != currentUserId ||
+                lastSyncedAt <= 0L ||
+                (nowWall - lastSyncedAt) >= TRUST_LEVEL_SYNC_INTERVAL_MS ||
+                repository.creditDateStrOf(lastSyncedAt) != repository.currentCreditDateStr()
+            if (!stale) return
+        } else if (nowElapsed < lastTrustLevelMismatchCooldownUntil) {
+            return
+        }
+        if (lastTrustLevelReconcileAttemptElapsed > 0L &&
+            nowElapsed - lastTrustLevelReconcileAttemptElapsed < TRUST_LEVEL_RECONCILE_MIN_RETRY_MS
+        ) {
+            return
+        }
+        val expectedGen = store.sessionGeneration
+        val expectedScopeGen = accountScopeGeneration
+        trustLevelReconcileJob = viewModelScope.launch {
+            try {
+                var ready = false
+                for (attempt in 0 until 4) {
+                    if (store.currentUserId() != currentUserId ||
+                        store.sessionGeneration != expectedGen ||
+                        accountScopeGeneration != expectedScopeGen
+                    ) {
+                        return@launch
+                    }
+                    val lowPeak = store.isAppInForeground() &&
+                        !store.sessionChanging &&
+                        !_accounts.value.switching &&
+                        !store.isClearanceRecoveryInProgress() &&
+                        !TopicRepository.isSilentRevalidating() &&
+                        !TopicRepository.isSubsiteAuthInProgress() &&
+                        !repository.isRateLimitCoolingDown() &&
+                        TopicRepository.backgroundChallengeQuietRemainingMs() == 0L &&
+                        TopicRepository.postOAuthQuietRemainingMs() == 0L &&
+                        !scrollBusySignal.isBusy &&
+                        ApiQuotaPool.sinceLastForegroundActivityMs() >= 5_000L &&
+                        org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(10_000L) <= 1
+                    if (lowPeak) {
+                        ready = true
+                        break
+                    }
+                    delay(6_000L)
+                }
+                if (!ready) return@launch
+                if (store.currentUserId() != currentUserId ||
+                    store.sessionGeneration != expectedGen ||
+                    accountScopeGeneration != expectedScopeGen
+                ) {
+                    return@launch
+                }
+                lastTrustLevelReconcileAttemptElapsed = SystemClock.elapsedRealtime()
+                val realUser = repository.fetchCurrentUserDetails(present = false)
+                if (store.currentUserId() != currentUserId ||
+                    store.sessionGeneration != expectedGen ||
+                    accountScopeGeneration != expectedScopeGen
+                ) {
+                    return@launch
+                }
+                if (realUser != null) {
+                    if (realUser.trustLevel != null) {
+                        sessionReconciledForUserId = realUser.id
+                        recordTrustLevelSynced(realUser.id)
+                    }
+                    if (expectedMinLevel != null && (realUser.trustLevel ?: -1) < expectedMinLevel) {
+                        lastTrustLevelMismatchCooldownUntil =
+                            SystemClock.elapsedRealtime() + TRUST_LEVEL_MISMATCH_COOLDOWN_MS
+                        diagnostics.log(
+                            "低峰等级校准($reason): 服务端当前仍为 Lv.${realUser.trustLevel ?: "?"}, 30 分钟内不再重复探测",
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (verify: NeedsInteractiveVerification) {
+                diagnostics.logThrottled("trust-reconcile", "低峰等级校准遇 CF 挑战，已静默跳过: ${verify.message}")
+            } catch (rateLimited: RateLimitException) {
+                diagnostics.logThrottled("trust-reconcile", "低峰等级校准遇限流，已静默跳过: ${rateLimited.message}")
+            } catch (error: Exception) {
+                diagnostics.logThrottled("trust-reconcile", "低峰等级校准跳过: ${error.javaClass.simpleName}")
+            }
+        }
+    }
+
     /** 仅从本地缓存恢复关注列表（0 网络请求），避免冷启动与登录 5s 后额外请求源站接口。 */
     private fun warmFollowedUsernames(username: String?) {
         val cleanUser = username?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() } ?: return
@@ -11288,10 +11867,18 @@ fun openTopicSearch(topicId: Long, title: String) {
         loadUserBadgesJob?.cancel()
         loadUserBadgesJob = null
         userBadgesOwner = null
+        badgeNotificationTargetCache.clear()
+        _resolvingNotificationId.value = null
         lastCustomSectionSyncAt = 0L
         customSectionSyncJob?.cancel()
         customSectionSyncJob = null
         reconcileSessionJob?.cancel()
+        trustLevelReconcileJob?.cancel()
+        trustLevelReconcileJob = null
+        sessionReconciledForUserId = 0L
+        lastTrustLevelReconcileAttemptElapsed = 0L
+        lastTrustLevelMismatchCooldownUntil = 0L
+        lastInviteTrustCheckElapsed = 0L
         highestVisiblePostByTopic.forEach { (topicId, postNumber) ->
             container.reading.recordLastSeenPost(topicId, postNumber)
         }
@@ -11356,6 +11943,10 @@ fun openTopicSearch(topicId: Long, title: String) {
         cdkScoreJob = null
         cdkScoreBackoffUntil = 0L
         _cdkScore.value = CdkScoreUiState()
+        pageJobs["leaderboard"]?.cancel()
+        pageJobs.remove("leaderboard")
+        leaderboardPeriodCache.clear()
+        _leaderboard.value = LeaderboardUiState()
         idleWarmupJob?.cancel()
         idleWarmupJob = null
         val deferredJobs = deferredSiteAuthJobs.values.toList()
@@ -11474,8 +12065,6 @@ fun openTopicSearch(topicId: Long, title: String) {
         // Verify 时打开根 URL 触发 Cloudflare 人机验证。
         if (screen == Screen.Verify) {
             browser.beginInteractiveVerification()
-        } else if (screen == Screen.Login) {
-            browser.prewarmCfClearanceIfNeeded("进入登录页")
         }
     }
 
@@ -11807,6 +12396,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             loadingMore = page > 0,
             initialLoading = page == 0 && current.items.isEmpty() && !pullRefresh,
             error = null,
+            loadMoreError = null,
         )
         _feedStates.update { it + (feed to loadingState) }
         if (_state.value.homeFeed == feed) {
@@ -11845,6 +12435,7 @@ fun openTopicSearch(topicId: Long, title: String) {
                 loadingMore = false,
                 initialLoading = false,
                 error = null,
+                loadMoreError = null,
                 pendingPage = if (page == 0) null else current.pendingPage,
                 incomingTopicIds = if (page == 0) emptySet() else current.incomingTopicIds,
             )
@@ -11861,19 +12452,19 @@ fun openTopicSearch(topicId: Long, title: String) {
             if (requestScopeGeneration != accountScopeGeneration) return
             if (!pullRefresh && current.items.isNotEmpty()) {
                 diagnostics.log("自动刷新列表遇 CF 挑战，保留当前缓存列表: ${error.message}")
-                settleFeedLoading(feed, null)
+                settleFeedLoading(feed, null, isLoadMore = page > 0)
                 return
             }
-            settleFeedLoading(feed)
+            settleFeedLoading(feed, isLoadMore = page > 0)
             enterWebScreen(Screen.Verify, error.message.orEmpty(), error.readProbePath)
         } catch (error: RateLimitException) {
             if (requestScopeGeneration != accountScopeGeneration) return
             val current = _feedStates.value[feed] ?: TopicListUiState()
             if (current.items.isNotEmpty()) {
                 diagnostics.log("列表受限流冷却保护，继续展示本地缓存: ${error.message}")
-                settleFeedLoading(feed, null)
+                settleFeedLoading(feed, null, isLoadMore = page > 0)
             } else {
-                settleFeedLoading(feed, error.message)
+                settleFeedLoading(feed, error.message, isLoadMore = page > 0)
             }
         } catch (error: HttpStatusException) {
             if (requestScopeGeneration != accountScopeGeneration) return
@@ -11884,11 +12475,11 @@ fun openTopicSearch(topicId: Long, title: String) {
                 error.message ?: appContext.getString(org.linuxdo.android.R.string.feed_load_failed, error.status)
             }
             diagnostics.log("加载 ${feed.name} 失败: $msg")
-            settleFeedLoading(feed, msg)
+            settleFeedLoading(feed, msg, isLoadMore = page > 0)
         } catch (error: Exception) {
             if (requestScopeGeneration != accountScopeGeneration) return
             diagnostics.log("加载 ${feed.name} 异常: ${error.message}")
-            settleFeedLoading(feed, error.message ?: error.javaClass.simpleName)
+            settleFeedLoading(feed, error.message ?: error.javaClass.simpleName, isLoadMore = page > 0)
         } finally {
             loadingFeeds.remove(feed, requestScopeGeneration)
         }
@@ -11904,13 +12495,19 @@ fun openTopicSearch(topicId: Long, title: String) {
         }
     }
 
-    private fun settleFeedLoading(feed: HomeFeedType, message: String? = null) {
+    private fun settleFeedLoading(
+        feed: HomeFeedType,
+        message: String? = null,
+        isLoadMore: Boolean = false,
+    ) {
         val current = _feedStates.value[feed] ?: if (_state.value.homeFeed == feed) _state.value.latest else TopicListUiState()
+        val routeToFooter = message != null && isLoadMore && current.items.isNotEmpty()
         val settled = current.copy(
             refreshing = false,
             loadingMore = false,
             initialLoading = false,
-            error = message,
+            error = if (routeToFooter) null else message,
+            loadMoreError = if (routeToFooter) message else null,
         )
         _feedStates.update { it + (feed to settled) }
         if (_state.value.homeFeed == feed) {
@@ -12064,6 +12661,145 @@ fun openTopicSearch(topicId: Long, title: String) {
                     it.copy(loading = false, error = error.message ?: "待审核内容加载失败")
                 }
                 handlePageFailure(error) { loadPendingPosts(refresh = true) }
+            }
+        }
+    }
+
+    fun loadLeaderboard(
+        period: org.linuxdo.android.data.LeaderboardPeriod? = null,
+        refresh: Boolean = false,
+    ) {
+        val current = _leaderboard.value
+        val targetPeriod = period ?: current.period
+        val switchingPeriod = period != null && period != current.period
+        if (!refresh && !switchingPeriod && current.loading) return
+
+        val now = System.currentTimeMillis()
+        val cached = leaderboardPeriodCache[targetPeriod]
+        if (!refresh && cached != null && (now - cached.second) in 0L until LEADERBOARD_CACHE_TTL_MS) {
+            _leaderboard.value = cached.first.copy(loading = false, loadingMore = false, error = null)
+            return
+        }
+        if (!refresh && !switchingPeriod && current.loaded && current.users.isNotEmpty() &&
+            (now - current.cachedAt) in 0L until LEADERBOARD_CACHE_TTL_MS
+        ) {
+            return
+        }
+
+        val generation = accountScopeGeneration
+        pageJobs["leaderboard"]?.cancel()
+        pageJobs["leaderboard"] = viewModelScope.launch {
+            _leaderboard.update { prev ->
+                if (switchingPeriod) {
+                    (cached?.first ?: LeaderboardUiState(
+                        leaderboardId = prev.leaderboardId,
+                        leaderboardName = prev.leaderboardName,
+                        period = targetPeriod,
+                        periodFilterDisabled = prev.periodFilterDisabled,
+                    )).copy(
+                        period = targetPeriod,
+                        loading = true,
+                        loadingMore = false,
+                        error = null,
+                        pendingNotice = null,
+                    )
+                } else {
+                    prev.copy(
+                        period = targetPeriod,
+                        loading = true,
+                        loadingMore = false,
+                        error = null,
+                        pendingNotice = null,
+                    )
+                }
+            }
+            try {
+                // 首次加载（未指定周期且尚未加载过）不传 period，尊重服务端 default_period；切换周期或刷新传目标周期。
+                val requestPeriod = if (period == null && !current.loaded && !refresh) null else targetPeriod
+                val result = repository.fetchLeaderboard(
+                    period = requestPeriod,
+                    page = 0,
+                    leaderboardId = current.leaderboardId,
+                    present = true,
+                )
+                if (generation != accountScopeGeneration) return@launch
+                val fetchedAt = System.currentTimeMillis()
+                val nextState = LeaderboardUiState(
+                    leaderboardId = result.leaderboardId,
+                    leaderboardName = result.leaderboardName,
+                    period = result.period,
+                    periodFilterDisabled = result.periodFilterDisabled,
+                    personal = result.personal,
+                    users = result.users,
+                    page = result.page,
+                    hasMore = result.hasMore,
+                    loading = false,
+                    loadingMore = false,
+                    loaded = true,
+                    error = null,
+                    pendingNotice = result.pendingNotice,
+                    cachedAt = fetchedAt,
+                )
+                leaderboardPeriodCache[result.period] = nextState to fetchedAt
+                _leaderboard.value = nextState
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation != accountScopeGeneration) return@launch
+                _leaderboard.update {
+                    it.copy(
+                        loading = false,
+                        loadingMore = false,
+                        error = error.message ?: "排行榜加载失败",
+                    )
+                }
+                handlePageFailure(error) { loadLeaderboard(period = targetPeriod, refresh = true) }
+            }
+        }
+    }
+
+    fun loadMoreLeaderboard() {
+        val current = _leaderboard.value
+        if (!current.loaded || current.loading || current.loadingMore || !current.hasMore) return
+        val nextPage = current.page + 1
+        val targetPeriod = current.period
+        val generation = accountScopeGeneration
+        pageJobs["leaderboard"] = viewModelScope.launch {
+            _leaderboard.update { it.copy(loadingMore = true, error = null) }
+            try {
+                val result = repository.fetchLeaderboard(
+                    period = targetPeriod,
+                    page = nextPage,
+                    leaderboardId = current.leaderboardId,
+                    present = true,
+                )
+                if (generation != accountScopeGeneration) return@launch
+                val fetchedAt = System.currentTimeMillis()
+                val existingKeys = current.users.mapTo(HashSet()) { it.username.lowercase(java.util.Locale.US) }
+                val appended = result.users.filter { existingKeys.add(it.username.lowercase(java.util.Locale.US)) }
+                val merged = current.users + appended
+                val nextState = current.copy(
+                    users = merged,
+                    personal = result.personal ?: current.personal,
+                    page = result.page,
+                    hasMore = result.hasMore && appended.isNotEmpty(),
+                    loadingMore = false,
+                    pendingNotice = result.pendingNotice,
+                    cachedAt = fetchedAt,
+                )
+                leaderboardPeriodCache[targetPeriod] = nextState to fetchedAt
+                _leaderboard.value = nextState
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation != accountScopeGeneration) return@launch
+                _leaderboard.update {
+                    it.copy(
+                        loadingMore = false,
+                        error = error.message ?: "加载更多排行失败",
+                    )
+                }
+                handlePageFailure(error) { loadMoreLeaderboard() }
             }
         }
     }
@@ -12260,10 +12996,13 @@ fun openTopicSearch(topicId: Long, title: String) {
         email: String? = null,
     ) {
         if (_inviteLinks.value.creating) return
-        val activeTrustLevel = _accounts.value.let { st ->
-            st.accounts.firstOrNull { it.userId == st.activeUserId }?.trustLevel
-        }
-        if (activeTrustLevel != null && activeTrustLevel < 3) {
+        val activeTrustLevel = currentActiveAccount()?.trustLevel
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val shouldRecheckTrust = activeTrustLevel != null &&
+            activeTrustLevel < 3 &&
+            !repository.isRateLimitCoolingDown() &&
+            (lastInviteTrustCheckElapsed == 0L || nowElapsed - lastInviteTrustCheckElapsed >= INVITE_TRUST_RECHECK_COOLDOWN_MS)
+        if (activeTrustLevel != null && activeTrustLevel < 3 && !shouldRecheckTrust) {
             val msg = "当前账号尚未达到 L3，无法创建邀请链接"
             _inviteLinks.update { it.copy(createError = msg, createdNotice = null) }
             Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
@@ -12273,6 +13012,26 @@ fun openTopicSearch(topicId: Long, title: String) {
         viewModelScope.launch {
             _inviteLinks.update { it.copy(creating = true, createError = null, createdNotice = null) }
             try {
+                if (shouldRecheckTrust) {
+                    lastInviteTrustCheckElapsed = SystemClock.elapsedRealtime()
+                    val freshUser = try {
+                        repository.fetchCurrentUserDetails(present = true)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (verify: NeedsInteractiveVerification) {
+                        throw verify
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (generation != accountScopeGeneration) return@launch
+                    val confirmedLevel = freshUser?.trustLevel ?: currentActiveAccount()?.trustLevel
+                    if (confirmedLevel != null && confirmedLevel < 3) {
+                        val msg = "当前账号尚未达到 L3，无法创建邀请链接"
+                        _inviteLinks.update { it.copy(creating = false, createError = msg, createdNotice = null) }
+                        Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                }
                 val expiresIso = expiresDays?.takeIf { it > 0 }?.let { days ->
                     java.time.Instant.now().plus(days.toLong(), java.time.temporal.ChronoUnit.DAYS).toString()
                 }
@@ -12661,7 +13420,7 @@ fun openTopicSearch(topicId: Long, title: String) {
         /** 未恢复挑战的避让、进首页/回前台稳定期、低峰静默门槛与子站串行间隔。 */
         private const val AUTO_SITE_AUTH_INTERVAL_MS = 6 * 60 * 60 * 1_000L
         private const val AUTO_SITE_AUTH_AFTER_CHALLENGE_MS = 5 * 60_000L
-        private const val AUTO_SITE_AUTH_START_DELAY_MS = 60_000L
+        private const val AUTO_SITE_AUTH_START_DELAY_MS = 180_000L
         private const val AUTO_SITE_AUTH_FOREGROUND_SETTLE_MS = 20_000L
         private const val AUTO_SITE_AUTH_LOW_PEAK_FG_IDLE_MS = 15_000L
         private const val AUTO_SITE_READ_LOW_PEAK_FG_IDLE_MS = 10_000L
@@ -12671,6 +13430,21 @@ fun openTopicSearch(topicId: Long, title: String) {
         /** 子站读取完成后再读主站等级分的最短间隔。 */
         private const val LDC_GAMIFICATION_AFTER_SITE_DELAY_MS = 45_000L
         private const val COUNTER_SYNC_STALE_MS = 45_000L
+        private const val TRUST_LEVEL_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1_000L
+        private const val TRUST_LEVEL_RECONCILE_MIN_RETRY_MS = 10 * 60_000L
+        private const val TRUST_LEVEL_MISMATCH_COOLDOWN_MS = 30 * 60_000L
+        private const val INVITE_TRUST_RECHECK_COOLDOWN_MS = 5 * 60_000L
+        private const val LEADERBOARD_CACHE_TTL_MS = 5 * 60_000L
+        private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
+        private const val KEY_LAST_UPDATE_CHECK_WALL_MS = "last_update_check_wall_ms"
+        private const val KEY_LAST_UPDATE_DISMISSED_VERSION = "last_update_dismissed_version"
+        private const val KEY_LAST_UPDATE_DISMISSED_WALL_MS = "last_update_dismissed_wall_ms"
+        private const val UPDATE_AUTO_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1_000L
+        private const val UPDATE_FAILED_RETRY_INTERVAL_MS = 30 * 60_000L
+        private const val UPDATE_DISMISS_REMIND_INTERVAL_MS = 24 * 60 * 60 * 1_000L
+        private const val UPDATE_FOREGROUND_DELAY_MS = 2_500L
+        private const val UPDATE_FOREGROUND_MIN_BG_MS = 10_000L
+        private val TRUST_REPORT_LEVEL_REGEX = Regex("""信任级别\s*([1-4])""")
         private val excerptAttemptedIds = mutableSetOf<Long>()
         private var excerptNextAllowedAt = 0L
     }

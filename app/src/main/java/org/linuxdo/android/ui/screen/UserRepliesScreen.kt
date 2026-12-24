@@ -593,7 +593,7 @@ fun UserProfileScreen(
                             color = Color(0xFFA1A1AA),
                             maxLines = 1,
                         )
-                        LevelBadge(card?.trustLevel ?: 2)
+                        card?.trustLevel?.let { LevelBadge(it) }
                     }
                 }
             }

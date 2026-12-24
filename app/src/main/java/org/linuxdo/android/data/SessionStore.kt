@@ -199,6 +199,8 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     /** 当前活跃账号的备份凭据回退提供者（由容器注入，在加密库或 WebView 意外丢失 _t 时兜底恢复）。 */
     var accountCookieFallback: ((expectedUserId: Long) -> Map<String, String>?)? = null
     var onAccountCookiesChanged: ((userId: Long, cookies: Map<String, String>) -> Unit)? = null
+    /** 2xx/3xx 等非强登出响应携带 _t 过期/删除指令时，暂缓直接抹除并回调上层触发单飞 /session/current 二次核验。 */
+    var onDeferredSessionDeletion: ((generation: Long, sentTokenHash: String, source: String, path: String) -> Unit)? = null
     @Volatile var cookieVersion: Long = 0L
         private set
     @Volatile var sessionGeneration: Long = 1L
@@ -934,6 +936,18 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
 
     suspend fun clearBusinessCookies() = replaceBusinessCookies(token = null, forumSession = null)
 
+    /** 重登发现真实账号与旧缓存账号不一致时，仅清理旧账号的子站独立会话 Cookie，不触碰刚写入的主站 _t。 */
+    suspend fun clearSubsiteCookiesOnAccountMismatch() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+        cookieMutationGate.withLock {
+            val manager = CookieManager.getInstance()
+            val clearedKeys = clearSubsiteAuthCookies(manager)
+            val current = storedCookies()
+            if (current.keys.any { it in clearedKeys }) {
+                save(current - clearedKeys)
+            }
+        }
+    }
+
     fun isSessionRecoveryPending(): Boolean = plainPrefs.getBoolean(KEY_SESSION_SWITCH_PENDING, false) ||
         prefs.getLong(KEY_COOKIE_OWNER, currentUserId()) != currentUserId()
 
@@ -1038,6 +1052,13 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         return remaining.isEmpty()
     }
 
+    private data class DeferredSessionDeletion(
+        val generation: Long,
+        val sentTokenHash: String,
+        val source: String,
+        val path: String,
+    )
+
     /** 应用 OkHttp 或认证浏览器响应里的 Set-Cookie,同时写入加密存储与 WebView,保证两边一致。 */
     suspend fun applyResponseCookies(
         cookies: List<Cookie>,
@@ -1049,115 +1070,151 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         authorityStillValid: (() -> Boolean)? = null,
         authBrowserSnapshot: Boolean = false,
         source: String = "HTTP",
-    ) = cookieMutationGate.withLock {
-        fun checkAuthority() {
-            if (authorityStillValid != null && (!authorityStillValid() || sessionChanging ||
-                    (requestGeneration != null && requestGeneration != sessionGeneration))) {
-                throw CancellationException("登录或会话已变更，忽略旧凭据")
-            }
-        }
-        checkAuthority()
-        if (cookies.isEmpty() || sessionChanging) return@withLock
-        if (requestGeneration != null && requestGeneration != sessionGeneration) return@withLock
-        if (expectedCookieVersion != null && expectedCookieVersion != cookieVersion) return@withLock
-        val manager = CookieManager.getInstance()
-        val merged = syncFromWebView().toMutableMap()
-        val now = System.currentTimeMillis()
-        val cookiesToApply = if (authoritativeAuth) {
-            check(authorityStillValid != null) { "登录凭据缺少提交校验" }
-            val authNames = setOf(Config.SESSION_COOKIE, FORUM_SESSION_COOKIE)
-            val chosen = authNames.mapNotNull { name ->
-                val candidates = cookies.filter {
-                    it.name == name && it.domain == Config.HOST && it.path == "/" &&
-                        it.expiresAt > now && it.value.isNotBlank()
+        deferAuthTokenDeletion: Boolean = false,
+        ignoreAuthTokenDeletion: Boolean = false,
+    ) {
+        var deferredDeletion: DeferredSessionDeletion? = null
+        cookieMutationGate.withLock {
+            fun checkAuthority() {
+                if (authorityStillValid != null && (!authorityStillValid() || sessionChanging ||
+                        (requestGeneration != null && requestGeneration != sessionGeneration))) {
+                    throw CancellationException("登录或会话已变更，忽略旧凭据")
                 }
-                check(candidates.map { it.value }.distinct().size <= 1) { "登录凭据存在冲突，请重新登录" }
-                candidates.firstOrNull { it.hostOnly } ?: candidates.firstOrNull()
             }
-            check(chosen.any { it.name == Config.SESSION_COOKIE }) { "登录未取得有效凭据，请重试" }
-            cookies.filterNot { it.name in authNames } + chosen
-        } else cookies
-        cookiesToApply.forEach { cookie ->
             checkAuthority()
-            if ((requestGeneration != null && requestGeneration != sessionGeneration) || sessionChanging) return@withLock
-            val targetUrl = requestUrl
-            val auth = cookie.name == Config.SESSION_COOKIE || cookie.name == FORUM_SESSION_COOKIE
-            val mainAuth = auth && requestUrl.toHttpUrl().host == Config.HOST && cookie.domain == Config.HOST
-            // A 的旧 token 被撤销，不表示同账号刚轮换得到的 B 也被撤销；但认证浏览器明确完成登录同步时必须覆盖落盘。
-            if (mainAuth && !authoritativeAuth && sentCookies[cookie.name] != merged[cookie.name]) {
-                if (cookie.name == Config.SESSION_COOKIE) {
-                    org.linuxdo.android.net.NetDiagnostics.log(
-                        "会话Cookie忽略迟到响应: source=$source path=${requestUrl.toHttpUrl().encodedPath}" +
-                            " sent=${org.linuxdo.android.net.NetDiagnostics.fingerprint(sentCookies[cookie.name])}" +
-                            " current=${org.linuxdo.android.net.NetDiagnostics.fingerprint(merged[cookie.name])}",
-                    )
+            if (cookies.isEmpty() || sessionChanging) return@withLock
+            if (requestGeneration != null && requestGeneration != sessionGeneration) return@withLock
+            if (expectedCookieVersion != null && expectedCookieVersion != cookieVersion) return@withLock
+            val manager = CookieManager.getInstance()
+            val merged = syncFromWebView().toMutableMap()
+            val now = System.currentTimeMillis()
+            val cookiesToApply = if (authoritativeAuth) {
+                check(authorityStillValid != null) { "登录凭据缺少提交校验" }
+                val authNames = setOf(Config.SESSION_COOKIE, FORUM_SESSION_COOKIE)
+                val chosen = authNames.mapNotNull { name ->
+                    val candidates = cookies.filter {
+                        it.name == name && it.domain == Config.HOST && it.path == "/" &&
+                            it.expiresAt > now && it.value.isNotBlank()
+                    }
+                    check(candidates.map { it.value }.distinct().size <= 1) { "登录凭据存在冲突，请重新登录" }
+                    candidates.firstOrNull { it.hostOnly } ?: candidates.firstOrNull()
                 }
-                return@forEach
-            }
-            if (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.expiresAt >= now && isRejectedAuthToken(cookie.value)) {
-                if (authoritativeAuth) error("登录凭据已失效，请重新登录")
-                return@forEach
-            }
-            if (mainAuth) {
-                listOf("; Domain=${Config.HOST}", "; Domain=.${Config.HOST}").forEach { domain ->
-                    checkAuthority()
-                    setWebCookie(manager, "${cookie.name}=; Max-Age=0; Path=/$domain; Secure; HttpOnly")
-                    checkAuthority()
-                }
-            }
-            if ((requestGeneration != null && requestGeneration != sessionGeneration) || sessionChanging) return@withLock
-            val previousToken = if (mainAuth && cookie.name == Config.SESSION_COOKIE) merged[cookie.name] else null
-            val expired = cookie.expiresAt <= now || (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.value.isBlank())
-            if (expired) {
-                if (mainAuth && cookie.name == Config.SESSION_COOKIE) {
-                    noteRejectedAuthToken(authTokenHash(sentCookies[cookie.name]), currentUserId(), sessionGeneration)
-                    org.linuxdo.android.net.NetDiagnostics.log(
-                        "[会话状态] 服务端响应撤销/过期 _t Cookie: source=$source, path=${requestUrl.toHttpUrl().encodedPath}, uid=${currentUserId()}, gen=$sessionGeneration",
-                    )
-                } else if (requestUrl.toHttpUrl().host == Config.HOST && cookie.name == Config.SESSION_COOKIE) {
-                    org.linuxdo.android.net.NetDiagnostics.log(
-                        "[会话状态] 响应移除 _t Cookie(domain=${cookie.domain}, source=$source, uid=${currentUserId()}, gen=$sessionGeneration)",
-                    )
-                }
-                if (requestUrl.toHttpUrl().host == Config.HOST) merged.remove(cookie.name)
-                val domain = if (mainAuth || cookie.hostOnly) "" else "; Domain=${cookie.domain}"
-                setWebCookie(manager, "${cookie.name}=; Max-Age=0; Path=${cookie.path}$domain; Secure", targetUrl)
-            } else {
-                // 防止已被挑战判废的 cf_clearance 借响应 Set-Cookie 回写覆盖刚签发的新值
-                if (requestUrl.toHttpUrl().host == Config.HOST && cookie.name.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true) && isClearanceChallenged(cookie.value)) {
+                check(chosen.any { it.name == Config.SESSION_COOKIE }) { "登录未取得有效凭据，请重试" }
+                cookies.filterNot { it.name in authNames } + chosen
+            } else cookies
+            cookiesToApply.forEach { cookie ->
+                checkAuthority()
+                if ((requestGeneration != null && requestGeneration != sessionGeneration) || sessionChanging) return@withLock
+                val targetUrl = requestUrl
+                val targetHttpUrl = requestUrl.toHttpUrl()
+                val auth = cookie.name == Config.SESSION_COOKIE || cookie.name == FORUM_SESSION_COOKIE
+                val mainAuth = auth && targetHttpUrl.host == Config.HOST && cookie.domain == Config.HOST
+                // A 的旧 token 被撤销，不表示同账号刚轮换得到的 B 也被撤销；但认证浏览器明确完成登录同步时必须覆盖落盘。
+                if (mainAuth && !authoritativeAuth && sentCookies[cookie.name] != merged[cookie.name]) {
+                    if (cookie.name == Config.SESSION_COOKIE) {
+                        org.linuxdo.android.net.NetDiagnostics.log(
+                            "会话Cookie忽略迟到响应: source=$source path=${targetHttpUrl.encodedPath}" +
+                                " sent=${org.linuxdo.android.net.NetDiagnostics.fingerprint(sentCookies[cookie.name])}" +
+                                " current=${org.linuxdo.android.net.NetDiagnostics.fingerprint(merged[cookie.name])}",
+                        )
+                    }
                     return@forEach
                 }
-                if (requestUrl.toHttpUrl().host == Config.HOST &&
-                    cookie.matches(Config.BASE_URL.toHttpUrl()) &&
-                    !isSubsiteOnlyCookie(cookie.name)
+                if (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.expiresAt >= now && isRejectedAuthToken(cookie.value)) {
+                    if (authoritativeAuth) error("登录凭据已失效，请重新登录")
+                    return@forEach
+                }
+                val previousToken = if (mainAuth && cookie.name == Config.SESSION_COOKIE) merged[cookie.name] else null
+                val expired = cookie.expiresAt <= now || (mainAuth && cookie.name == Config.SESSION_COOKIE && cookie.value.isBlank())
+                if (mainAuth && cookie.name == Config.SESSION_COOKIE && expired &&
+                    !previousToken.isNullOrBlank() && sentCookies[cookie.name] == previousToken
                 ) {
-                    merged[cookie.name] = cookie.value
+                    if (ignoreAuthTokenDeletion) {
+                        return@forEach
+                    }
+                    if (deferAuthTokenDeletion) {
+                        val encodedPath = targetHttpUrl.encodedPath
+                        org.linuxdo.android.net.NetDiagnostics.log(
+                            "[会话状态] 暂缓执行服务端响应删除 _t: source=$source, path=$encodedPath, uid=${currentUserId()}, " +
+                                "gen=$sessionGeneration, fp=${org.linuxdo.android.net.NetDiagnostics.fingerprint(previousToken)}，转入 /session/current 二次核验",
+                        )
+                        deferredDeletion = DeferredSessionDeletion(
+                            generation = sessionGeneration,
+                            sentTokenHash = authTokenHash(previousToken),
+                            source = source,
+                            path = encodedPath,
+                        )
+                        return@forEach
+                    }
                 }
-                val normalized = if (mainAuth) cookie.toString().replace(Regex("; domain=[^;]+", RegexOption.IGNORE_CASE), "") else cookie.toString()
-                val accepted = setWebCookie(manager, normalized, targetUrl)
-                if (authoritativeAuth && mainAuth) check(accepted) { "登录凭据保存失败，请重试" }
+                if (mainAuth) {
+                    listOf("; Domain=${Config.HOST}", "; Domain=.${Config.HOST}").forEach { domain ->
+                        checkAuthority()
+                        setWebCookie(manager, "${cookie.name}=; Max-Age=0; Path=/$domain; Secure; HttpOnly")
+                        checkAuthority()
+                    }
+                }
+                if ((requestGeneration != null && requestGeneration != sessionGeneration) || sessionChanging) return@withLock
+                if (expired) {
+                    if (mainAuth && cookie.name == Config.SESSION_COOKIE) {
+                        noteRejectedAuthToken(authTokenHash(sentCookies[cookie.name]), currentUserId(), sessionGeneration)
+                        org.linuxdo.android.net.NetDiagnostics.log(
+                            "[会话状态] 服务端响应撤销/过期 _t Cookie: source=$source, path=${targetHttpUrl.encodedPath}, uid=${currentUserId()}, gen=$sessionGeneration",
+                        )
+                    } else if (targetHttpUrl.host == Config.HOST && cookie.name == Config.SESSION_COOKIE) {
+                        org.linuxdo.android.net.NetDiagnostics.log(
+                            "[会话状态] 响应移除 _t Cookie(domain=${cookie.domain}, source=$source, uid=${currentUserId()}, gen=$sessionGeneration)",
+                        )
+                    }
+                    if (targetHttpUrl.host == Config.HOST) merged.remove(cookie.name)
+                    val domain = if (mainAuth || cookie.hostOnly) "" else "; Domain=${cookie.domain}"
+                    setWebCookie(manager, "${cookie.name}=; Max-Age=0; Path=${cookie.path}$domain; Secure", targetUrl)
+                } else {
+                    // 防止已被挑战判废的 cf_clearance 借响应 Set-Cookie 回写覆盖刚签发的新值
+                    if (targetHttpUrl.host == Config.HOST && cookie.name.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true) && isClearanceChallenged(cookie.value)) {
+                        return@forEach
+                    }
+                    if (targetHttpUrl.host == Config.HOST &&
+                        cookie.matches(Config.BASE_URL.toHttpUrl()) &&
+                        !isSubsiteOnlyCookie(cookie.name)
+                    ) {
+                        merged[cookie.name] = cookie.value
+                    }
+                    val normalized = if (mainAuth) cookie.toString().replace(Regex("; domain=[^;]+", RegexOption.IGNORE_CASE), "") else cookie.toString()
+                    val accepted = setWebCookie(manager, normalized, targetUrl)
+                    if (authoritativeAuth && mainAuth) check(accepted) { "登录凭据保存失败，请重试" }
+                }
+                if (mainAuth && cookie.name == Config.SESSION_COOKIE && (expired || previousToken != cookie.value)) {
+                    org.linuxdo.android.net.NetDiagnostics.log(
+                        "会话Cookie${if (expired) "服务端撤销" else "更新"}: source=$source" +
+                            " path=${targetHttpUrl.encodedPath} generation=$sessionGeneration" +
+                            " old=${org.linuxdo.android.net.NetDiagnostics.fingerprint(previousToken)}" +
+                            " new=${org.linuxdo.android.net.NetDiagnostics.fingerprint(if (expired) null else cookie.value)}",
+                    )
+                }
+                checkAuthority()
             }
-            if (mainAuth && cookie.name == Config.SESSION_COOKIE && (expired || previousToken != cookie.value)) {
-                org.linuxdo.android.net.NetDiagnostics.log(
-                    "会话Cookie${if (expired) "服务端撤销" else "更新"}: source=$source" +
-                        " path=${requestUrl.toHttpUrl().encodedPath} generation=$sessionGeneration" +
-                        " old=${org.linuxdo.android.net.NetDiagnostics.fingerprint(previousToken)}" +
-                        " new=${org.linuxdo.android.net.NetDiagnostics.fingerprint(if (expired) null else cookie.value)}",
-                )
-            }
+            manager.flush()
             checkAuthority()
-        }
-        manager.flush()
-        checkAuthority()
-        if (!sessionChanging && (requestGeneration == null || requestGeneration == sessionGeneration)) {
-            if (authoritativeAuth) {
-                check(parseCookieHeader(manager.getCookie(Config.BASE_URL))[Config.SESSION_COOKIE] == merged[Config.SESSION_COOKIE]) {
-                    "登录凭据读回不一致，请重试"
+            if (!sessionChanging && (requestGeneration == null || requestGeneration == sessionGeneration)) {
+                if (authoritativeAuth) {
+                    check(parseCookieHeader(manager.getCookie(Config.BASE_URL))[Config.SESSION_COOKIE] == merged[Config.SESSION_COOKIE]) {
+                        "登录凭据读回不一致，请重试"
+                    }
                 }
+                // 新登录的身份由后续 /session/current 或登录种子确认，同步归零 currentUserId，
+                // 避免 KEY_COOKIE_OWNER=0 与残留旧 uid 失配导致 boot() 误判为「中断切号」并误清子站 Cookie。
+                val newLoginToken = authBrowserSnapshot && merged[Config.SESSION_COOKIE] != sentCookies[Config.SESSION_COOKIE]
+                if (authoritativeAuth || newLoginToken) {
+                    if (!plainPrefs.edit().putLong(KEY_CURRENT_USER_ID, 0L).commit()) {
+                        throw EncryptedStorageUnavailableException()
+                    }
+                }
+                save(merged, durable = authoritativeAuth || newLoginToken, ownerUserId = if (authoritativeAuth || newLoginToken) 0L else currentUserId())
             }
-            // 新登录的身份由后续 /session/current 确认，不能继承登录前残留的旧账号 ID。
-            val newLoginToken = authBrowserSnapshot && merged[Config.SESSION_COOKIE] != sentCookies[Config.SESSION_COOKIE]
-            save(merged, durable = authoritativeAuth || newLoginToken, ownerUserId = if (authoritativeAuth || newLoginToken) 0L else currentUserId())
+        }
+        deferredDeletion?.let { pending ->
+            onDeferredSessionDeletion?.invoke(pending.generation, pending.sentTokenHash, pending.source, pending.path)
         }
     }
 
@@ -1732,11 +1789,36 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         plainPrefs.edit().putBoolean(KEY_DOH_AUTO_OPTIMIZE, enabled).apply()
     }
 
-    /** 是否在开启系统代理/VPN 时强制保持 DoH + ECH 直连（防止直连分流规则导致阻断，默认关闭由系统让渡） */
-    override fun isDohForceOverProxyEnabled(): Boolean = plainPrefs.getBoolean(KEY_DOH_FORCE_OVER_PROXY, false)
+    @Volatile
+    private var dohForceOverProxyDefaultMigrated = false
+
+    /**
+     * 是否在开启 VPN 时强制保持 DoH + ECH 物理网卡直连（默认开启，避免代理切换出口 IP 触发 CF 认证）。
+     * 新装默认开启；历史安装首次升级到本版本时一次性迁移为开启，之后始终尊重用户手动开关。
+     */
+    override fun isDohForceOverProxyEnabled(): Boolean {
+        if (!dohForceOverProxyDefaultMigrated) {
+            synchronized(this) {
+                if (!dohForceOverProxyDefaultMigrated) {
+                    if (!plainPrefs.getBoolean(KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1, false)) {
+                        plainPrefs.edit()
+                            .putBoolean(KEY_DOH_FORCE_OVER_PROXY, true)
+                            .putBoolean(KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1, true)
+                            .apply()
+                    }
+                    dohForceOverProxyDefaultMigrated = true
+                }
+            }
+        }
+        return plainPrefs.getBoolean(KEY_DOH_FORCE_OVER_PROXY, true)
+    }
 
     fun setDohForceOverProxyEnabled(enabled: Boolean) {
-        plainPrefs.edit().putBoolean(KEY_DOH_FORCE_OVER_PROXY, enabled).apply()
+        dohForceOverProxyDefaultMigrated = true
+        plainPrefs.edit()
+            .putBoolean(KEY_DOH_FORCE_OVER_PROXY, enabled)
+            .putBoolean(KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1, true)
+            .apply()
     }
 
     /** 首页信息流显示模式：允许 大图(no_excerpt) / 小图(small_image) / 无图(text_only)，全部只显示标题不抓正文。 */
@@ -2069,6 +2151,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         const val KEY_DOH_SERVERS_JSON = "doh_servers_json"
         const val KEY_DOH_CUSTOM_SERVERS_JSON = "doh_custom_servers_json"
         const val KEY_DOH_FORCE_OVER_PROXY = "doh_force_over_proxy"
+        const val KEY_DOH_FORCE_OVER_PROXY_DEFAULT_ON_V1 = "doh_force_over_proxy_default_on_v1"
         const val KEY_DOH_BACKUP_PRESET_MIGRATED_V1 = "doh_backup_preset_migrated_v1"
         const val KEY_FEED_GRAPHIC_MODE = "feed_graphic_mode"
         const val KEY_FEED_DISPLAY_MODE = "feed_display_mode"

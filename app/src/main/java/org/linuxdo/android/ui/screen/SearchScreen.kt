@@ -78,7 +78,8 @@ fun SearchScreen(
     } }
     LaunchedEffect(active, nearEnd, state.results) {
         if (active && nearEnd && state.results.items.isNotEmpty() && state.results.hasMore &&
-            !state.results.loadingMore && !state.results.initialLoading && state.results.error == null) onLoadMore()
+            !state.results.loadingMore && !state.results.initialLoading && state.results.error == null &&
+            state.results.loadMoreError == null) onLoadMore()
     }
     var previousQuery by rememberSaveable { mutableStateOf(state.query) }
     var previousOrder by rememberSaveable { mutableStateOf(state.order) }
@@ -387,7 +388,13 @@ fun SearchScreen(
                         }
                     }
                 }
-                if (state.results.loadingMore) item("more") { IosLoadingBox() }
+                if (state.results.loadingMore) {
+                    item("more") { IosLoadingBox() }
+                } else if (state.results.items.isNotEmpty()) {
+                    state.results.loadMoreError?.let { message ->
+                        item("more_error") { LoadMoreErrorNotice(message = message, onRetry = onLoadMore) }
+                    }
+                }
             }
         }
     }

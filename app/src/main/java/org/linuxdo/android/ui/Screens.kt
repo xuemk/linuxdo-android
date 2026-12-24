@@ -63,6 +63,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import org.linuxdo.android.data.UserBadgeItem
+import org.linuxdo.android.data.ProfileEntry
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -554,6 +555,9 @@ fun ProfileScreen(
     cdkNeedsAuthorization: Boolean = false,
     cdkLoading: Boolean = false,
     onAuthorizeCdk: () -> Unit = {},
+    hasAppUpdate: Boolean = false,
+    onOpenNotificationEntry: ((ProfileEntry) -> Unit)? = null,
+    resolvingNotificationId: String? = null,
     trailing: @Composable () -> Unit = {},
 ) {
     var selectedBadge by remember { mutableStateOf<UserBadgeItem?>(null) }
@@ -605,6 +609,7 @@ fun ProfileScreen(
     }
     var showAccountSwitchSheet by remember { mutableStateOf(false) }
     val activeAccount = accountState.accounts.firstOrNull { it.userId == accountState.activeUserId }
+        ?: username?.let { name -> accountState.accounts.firstOrNull { it.username.equals(name, ignoreCase = true) } }
 
     val daysVisited = remember(summaryFields) { findMetric(summaryFields, "访问天数") }
     val timeRead = remember(summaryFields) { findMetric(summaryFields, "阅读时长") }
@@ -640,6 +645,16 @@ fun ProfileScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         ProfileSettingsGearIcon(tint = IosTheme.colors.secondaryLabel)
+                        if (hasAppUpdate) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 5.dp, end = 5.dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFFF3B30)),
+                            )
+                        }
                     }
                 }
             } else {
@@ -1245,7 +1260,12 @@ fun ProfileScreen(
                 IosGroupCard(Modifier.padding(bottom = if (notification) 4.dp else 8.dp)) {
                     IosRow(onClick = {
                         if (section == ProfileSection.Notifications && entry.unread) entry.id.toLongOrNull()?.let(onReadNotification)
-                        entry.topicId?.let { onOpenTopic(it, entry.title, entry.postNumber) }
+                        when {
+                            entry.topicId != null -> onOpenTopic(entry.topicId, entry.title, entry.postNumber)
+                            section == ProfileSection.Notifications && onOpenNotificationEntry != null -> onOpenNotificationEntry(entry)
+                            entry.notificationType == 800 && !(entry.actorUsername ?: entry.actor).isNullOrBlank() ->
+                                onOpenUser((entry.actorUsername ?: entry.actor)!!, entry.avatarUrl, null)
+                        }
                     }) {
                         if (entry.unread) Text("•", color = IosTheme.colors.accent, modifier = Modifier.padding(end = 6.dp))
                         if (notification) {
@@ -1329,6 +1349,10 @@ fun ProfileScreen(
                             )
                             if (!notification && entry.subtitle.isNotBlank()) Text(entry.subtitle, style = IosTheme.type.footnote,
                                 color = IosTheme.colors.secondaryLabel, maxLines = 3, modifier = Modifier.padding(top = 6.dp))
+                        }
+                        if (notification && resolvingNotificationId == entry.id) {
+                            Spacer(Modifier.width(8.dp))
+                            IosActivityIndicator(diameter = 14.dp)
                         }
                     }
                 }
@@ -3749,7 +3773,7 @@ fun SettingsScreen(
                             style = IosTheme.type.body.copy(fontSize = 14.5.sp),
                         )
                         Text(
-                            "开启 VPN 时绑定物理网络直连",
+                            "开启 VPN 时绑物理网卡直连免换 IP 弹盾；外网图或仅靠代理访问时可关闭",
                             style = IosTheme.type.footnote.copy(fontSize = 12.sp),
                             color = IosTheme.colors.secondaryLabel,
                             modifier = Modifier.padding(top = 2.dp),

@@ -447,13 +447,8 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
 
     private fun resolvePictureUrls(img: Element): Pair<String, String>? {
         val rawSrc = contentUrl(img.attr("src"))
-        val srcsetBest = img.attr("srcset")
-            .split(",")
-            .mapNotNull { entry ->
-                val candidate = entry.trim().substringBefore(" ").trim()
-                contentUrl(candidate)
-            }
-            .lastOrNull()
+        val dataOrigSrc = contentUrl(img.attr("data-orig-src"))
+        val srcsetBest = parseBestSrcsetUrl(img.attr("srcset"))
         val lightboxHref = img.parents()
             .firstOrNull { it.normalName() == "a" && (it.hasClass("lightbox") || it.hasAttr("data-download-href")) }
             ?.let { anchor ->
@@ -461,9 +456,31 @@ class CookedParser(private val onUnknown: (String) -> Unit = {}) {
             }
         val linkedImage = img.parents().firstOrNull { it.normalName() == "a" }
             ?.attr("href")?.let(::contentUrl)?.takeIf(::isImageLinkUrl)
-        val originalUrl = lightboxHref ?: linkedImage ?: srcsetBest ?: rawSrc ?: return null
-        val displayUrl = rawSrc ?: srcsetBest ?: lightboxHref ?: originalUrl
+        val originalUrl = lightboxHref ?: linkedImage ?: dataOrigSrc ?: srcsetBest ?: rawSrc ?: return null
+        val displayUrl = rawSrc ?: srcsetBest ?: dataOrigSrc ?: lightboxHref ?: originalUrl
         return displayUrl to originalUrl
+    }
+
+    private fun parseBestSrcsetUrl(srcset: String): String? {
+        if (srcset.isBlank()) return null
+        var bestUrl: String? = null
+        var bestWeight = -1f
+        for (rawEntry in srcset.split(",")) {
+            val parts = rawEntry.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (parts.isEmpty()) continue
+            val candidate = contentUrl(parts[0]) ?: continue
+            val descriptor = parts.getOrNull(1)?.lowercase().orEmpty()
+            val weight = when {
+                descriptor.endsWith("x") -> descriptor.removeSuffix("x").toFloatOrNull()?.times(1000f) ?: 1000f
+                descriptor.endsWith("w") -> descriptor.removeSuffix("w").toFloatOrNull() ?: 1000f
+                else -> 1000f
+            }
+            if (weight >= bestWeight) {
+                bestWeight = weight
+                bestUrl = candidate
+            }
+        }
+        return bestUrl
     }
 
     private fun pictureLinkOf(element: Element, displayUrl: String, originalUrl: String): String? {

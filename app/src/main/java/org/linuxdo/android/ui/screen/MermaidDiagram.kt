@@ -299,8 +299,12 @@ private fun MermaidViewerDialog(source: String, onDismiss: () -> Unit) {
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 // WebView 始终保留在组合树里：切到源码再切回不必重新渲染。
                 AndroidView(
-                    factory = { ctx -> createMermaidWebView(ctx, bridge).also { webView = it } },
-                    update = { view ->
+                    factory = { ctx ->
+                        createMermaidWebView(ctx, bridge)?.also { webView = it }
+                            ?: android.view.View(ctx).also { bridge.failed("图表渲染组件初始化失败") }
+                    },
+                    update = { rawView ->
+                        val view = rawView as? WebView ?: return@AndroidView
                         // 深浅色切换时按新主题重新渲染一次。
                         val html = buildMermaidHtml(source, dark, pageBackground.toArgb())
                         if (view.tag != html.hashCode()) {
@@ -310,7 +314,8 @@ private fun MermaidViewerDialog(source: String, onDismiss: () -> Unit) {
                             view.loadDataWithBaseURL(MERMAID_BASE_URL, html, "text/html", "utf-8", null)
                         }
                     },
-                    onRelease = { view ->
+                    onRelease = { rawView ->
+                        val view = rawView as? WebView ?: return@AndroidView
                         webView = null
                         runCatching { view.removeJavascriptInterface(MERMAID_JS_BRIDGE) }
                         destroyWebViewSafely(view)
@@ -430,12 +435,12 @@ private class MermaidBridge(
  * 禁止文件访问、新窗口与页面跳转。
  */
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
-private fun createMermaidWebView(context: Context, bridge: MermaidBridge): WebView {
+private fun createMermaidWebView(context: Context, bridge: MermaidBridge): WebView? {
     val assetLoader = WebViewAssetLoader.Builder()
         .setDomain(MERMAID_ASSET_DOMAIN)
         .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
         .build()
-    return WebView(context).apply {
+    return org.linuxdo.android.net.WebViewSafety.createSafeWebView(context, "Mermaid")?.apply {
         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         settings.apply {
             javaScriptEnabled = true

@@ -1420,7 +1420,8 @@ object MiniAppSessionPool {
         val store = (appContext as? App)?.container?.sessionStore
         if (existing != null && existing.key == targetKey &&
             existing.accountId == resolveAccountId(appContext) &&
-            existing.accountGeneration == (store?.sessionGeneration ?: 0L)) {
+            existing.accountGeneration == (store?.sessionGeneration ?: 0L) &&
+            existing.session.isOpen()) {
             if (!initialTitle.isNullOrBlank() && existing.title == defaultMiniAppTitle(existing.entryUrl, null)) {
                 existing.title = initialTitle
             }
@@ -1447,7 +1448,9 @@ object MiniAppSessionPool {
         if (activeHolder !== expectedHolder) return
         isContainerVisible = false
         val holder = activeHolder ?: return
-        holder.session.setActive(false)
+        if (holder.session.isOpen()) {
+            holder.session.setActive(false)
+        }
         if (keepFloating) {
             isFloating = true
             expireJob?.cancel()
@@ -1576,6 +1579,19 @@ object MiniAppSessionPool {
         runCatching { old.session.setActive(false) }
         runCatching { old.session.stop() }
         runCatching { old.session.close() }
+    }
+
+    /** 退后台或系统内存告警时，立即释放已关闭且未开启浮窗的空闲小程序 GeckoSession，压低 :tab2 后台驻留内存。 */
+    fun trimIdleOnBackground() {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            poolScope.launch { trimIdleOnBackground() }
+            return
+        }
+        if (!isContainerVisible && !isFloating && activeHolder != null) {
+            expireJob?.cancel()
+            expireJob = null
+            destroyCurrentInternal()
+        }
     }
 
     private fun createNewSession(
@@ -1937,6 +1953,23 @@ object MiniAppSessionPool {
                     "H5 容器 epoch=${holder.loadEpoch} challenge=${holder.showChallenge} " +
                         "ready=${holder.hasRenderedFirstPage} $message " + GeckoManager.runtimeNetworkSummary(appContext),
                 )
+            },
+            onContentProcessGone = { isCrash ->
+                org.linuxdo.android.net.NetDiagnostics.log(
+                    "内置浏览器 Gecko 内容进程退出(crash=$isCrash, visible=$isContainerVisible)",
+                )
+                if (activeHolder === holder) {
+                    if (!isContainerVisible) {
+                        destroyCurrentInternal()
+                    } else {
+                        holder.bootstrapping = false
+                        holder.mainFrameError = if (isCrash) {
+                            "页面渲染进程异常退出，请关闭后重新打开"
+                        } else {
+                            "页面进程已被系统回收，请关闭后重新打开"
+                        }
+                    }
+                }
             },
         )
 
@@ -2804,7 +2837,7 @@ fun InAppBrowserSheet(
                             factory = { geckoView },
                             modifier = Modifier.fillMaxSize().clipToBounds(),
                             update = { view ->
-                                view.alpha = if (showPage) 1f else 0f
+                                view.alpha = if (showPage) 1f else org.linuxdo.android.net.BrowserSession.HIDDEN_ACTIVE_VIEW_ALPHA
                             },
                         )
                     }
@@ -4149,7 +4182,7 @@ private fun NativeMailReader(body: NativeMailBody, modifier: Modifier) {
             val colors = IosTheme.colors
             val fontScale = LocalDensity.current.fontScale
             val view = remember(body.summary.uid, colors.isDark) {
-                android.webkit.WebView(context).apply {
+                org.linuxdo.android.net.WebViewSafety.createSafeWebView(context, "MailHtml")?.apply {
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                     settings.javaScriptEnabled = false
                     settings.blockNetworkLoads = true
@@ -4180,8 +4213,14 @@ private fun NativeMailReader(body: NativeMailBody, modifier: Modifier) {
                         "</head><body>${body.html}</body></html>", "text/html", "UTF-8", null)
                 }
             }
-            DisposableEffect(view) { onDispose { destroyWebViewSafely(view) } }
-            AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
+            if (view == null) {
+                SelectionContainer(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    Text(body.text, color = IosTheme.colors.label, fontSize = 16.sp, modifier = Modifier.padding(16.dp))
+                }
+            } else {
+                DisposableEffect(view) { onDispose { destroyWebViewSafely(view) } }
+                AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
+            }
         }
     }
 }

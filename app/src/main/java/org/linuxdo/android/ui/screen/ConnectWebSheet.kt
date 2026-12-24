@@ -5,9 +5,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,6 +18,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,12 +65,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.viewinterop.AndroidView
+import coil.compose.AsyncImage
+import java.text.NumberFormat
+import java.util.Locale
 import org.linuxdo.android.App
 import org.linuxdo.android.Config
 import androidx.compose.ui.graphics.Brush
+import org.linuxdo.android.data.LeaderboardEntry
+import org.linuxdo.android.data.LeaderboardPeriod
 import org.linuxdo.android.data.LdcUserInfo
+import org.linuxdo.android.ui.LeaderboardUiState
 import org.linuxdo.android.ui.LdcUiState
 import org.linuxdo.android.data.TrustBarMetric
 import org.linuxdo.android.data.TrustQuotaMetric
@@ -82,23 +95,31 @@ import org.linuxdo.android.ui.design.sheetScrollable
 fun ConnectWebSheet(
     state: TrustReportUiState = TrustReportUiState(),
     ldcState: LdcUiState = LdcUiState(),
+    leaderboardState: LeaderboardUiState = LeaderboardUiState(),
+    currentUsername: String? = null,
     onLoad: () -> Unit = {},
     onRefresh: () -> Unit = {},
     onLoadLdc: () -> Unit = {},
     onRefreshLdc: () -> Unit = {},
     onAuthorizeLdc: () -> Unit = {},
+    onLoadLeaderboard: () -> Unit = {},
+    onRefreshLeaderboard: () -> Unit = {},
+    onSelectLeaderboardPeriod: (LeaderboardPeriod) -> Unit = {},
+    onLoadMoreLeaderboard: () -> Unit = {},
+    onOpenUser: (username: String, avatarUrl: String?, displayName: String?) -> Unit = { _, _, _ -> },
     onOpenWebUrl: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0: 升级进度, 1: 我的积分
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0: 升级进度, 1: 我的积分, 2: 排行榜
 
     LaunchedEffect(Unit) {
         onLoad()
     }
     LaunchedEffect(selectedTab) {
-        if (selectedTab == 1) {
-            onLoadLdc()
+        when (selectedTab) {
+            1 -> onLoadLdc()
+            2 -> onLoadLeaderboard()
         }
     }
 
@@ -130,12 +151,17 @@ fun ConnectWebSheet(
                     )
                 }
                 Spacer(Modifier.width(4.dp))
+                val tabDotColor = when (selectedTab) {
+                    0 -> Color(0xFFE5A00D)
+                    1 -> Color(0xFF007AFF)
+                    else -> Color(0xFFA855F7)
+                }
                 // LINUX DO 品牌图标
                 Box(
                     modifier = Modifier
                         .size(22.dp)
                         .clip(CircleShape)
-                        .background(if (selectedTab == 0) Color(0xFFE5A00D) else Color(0xFF007AFF)),
+                        .background(tabDotColor),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(Color.White))
@@ -147,26 +173,56 @@ fun ConnectWebSheet(
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
                 )
-                val currentCachedAt = if (selectedTab == 0) state.cachedAt else ldcState.cachedAt
-                val isRefreshing = if (selectedTab == 0) state.loading else ldcState.loading
+                val currentCachedAt = when (selectedTab) {
+                    0 -> state.cachedAt
+                    1 -> ldcState.cachedAt
+                    else -> leaderboardState.cachedAt
+                }
+                val isRefreshing = when (selectedTab) {
+                    0 -> state.loading
+                    1 -> ldcState.loading
+                    else -> leaderboardState.loading
+                }
                 if (currentCachedAt > 0L) {
                     Text(
-                        text = "更新于 " + java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(currentCachedAt)),
+                        text = "更新于 " + java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(currentCachedAt)),
                         fontSize = 11.5.sp,
                         color = Color(0xFF8E8E93),
                         modifier = Modifier.padding(start = 6.dp),
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                if (selectedTab == 2) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF1F1F23))
+                            .border(0.5.dp, Color(0xFF333338), RoundedCornerShape(8.dp))
+                            .clickable { onOpenWebUrl("${Config.BASE_URL}/leaderboard") }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = "网页版",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFFD1D1D6),
+                        )
+                    }
+                }
                 IconButton(
                     onClick = {
-                        if (selectedTab == 0) onRefresh() else onRefreshLdc()
+                        when (selectedTab) {
+                            0 -> onRefresh()
+                            1 -> onRefreshLdc()
+                            else -> onRefreshLeaderboard()
+                        }
                     },
                     enabled = !isRefreshing,
                     modifier = Modifier.size(36.dp),
                 ) {
                     if (isRefreshing) {
-                        IosActivityIndicator(diameter = 16.dp, color = Color(0xFF007AFF))
+                        IosActivityIndicator(diameter = 16.dp, color = tabDotColor)
                     } else {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = Color(0xFF9E9E9E))
                     }
@@ -176,7 +232,14 @@ fun ConnectWebSheet(
                 }
             }
 
-            // 选项卡切换: [ 升级进度 ]  [ 我的积分 ]
+            // 选项卡切换: [ 升级进度 ]  [ 我的积分 ]  [ 排行榜 ]
+            val tabItems = remember {
+                listOf(
+                    Triple(0, "升级进度", Color(0xFFE5A00D)),
+                    Triple(1, "我的积分", Color(0xFF007AFF)),
+                    Triple(2, "排行榜", Color(0xFFA855F7)),
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -185,58 +248,36 @@ fun ConnectWebSheet(
                     .background(Color(0xFF1C1C1E))
                     .padding(3.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (selectedTab == 0) Color(0xFF2C2C2E) else Color.Transparent)
-                        .clickable { selectedTab = 0 }
-                        .padding(vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                tabItems.forEach { (index, label, accent) ->
+                    val selected = selectedTab == index
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) Color(0xFF2C2C2E) else Color.Transparent)
+                            .clickable { selectedTab = index }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (selectedTab == 0) Color(0xFFE5A00D) else Color(0xFF8E8E93))
-                        )
-                        Text(
-                            text = "升级进度",
-                            fontSize = 13.5.sp,
-                            fontWeight = if (selectedTab == 0) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selectedTab == 0) Color.White else Color(0xFF8E8E93),
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (selectedTab == 1) Color(0xFF2C2C2E) else Color.Transparent)
-                        .clickable { selectedTab = 1 }
-                        .padding(vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (selectedTab == 1) Color(0xFF007AFF) else Color(0xFF8E8E93))
-                        )
-                        Text(
-                            text = "我的积分",
-                            fontSize = 13.5.sp,
-                            fontWeight = if (selectedTab == 1) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selectedTab == 1) Color.White else Color(0xFF8E8E93),
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selected) accent else Color(0xFF8E8E93)),
+                            )
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) Color.White else Color(0xFF8E8E93),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -289,7 +330,7 @@ fun ConnectWebSheet(
 
                     Spacer(Modifier.height(16.dp))
                 }
-            } else {
+            } else if (selectedTab == 1) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -343,7 +384,628 @@ fun ConnectWebSheet(
 
                     Spacer(Modifier.height(16.dp))
                 }
+            } else {
+                NativeLeaderboardTab(
+                    state = leaderboardState,
+                    currentUsername = currentUsername,
+                    onSelectPeriod = onSelectLeaderboardPeriod,
+                    onRefresh = onRefreshLeaderboard,
+                    onLoadMore = onLoadMoreLeaderboard,
+                    onOpenUser = onOpenUser,
+                    onOpenWeb = {
+                        val suffix = if (leaderboardState.periodFilterDisabled) "" else "?period=${leaderboardState.period.apiValue}"
+                        onOpenWebUrl("${Config.BASE_URL}/leaderboard$suffix")
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun NativeLeaderboardTab(
+    state: LeaderboardUiState,
+    currentUsername: String?,
+    onSelectPeriod: (LeaderboardPeriod) -> Unit,
+    onRefresh: () -> Unit,
+    onLoadMore: () -> Unit,
+    onOpenUser: (username: String, avatarUrl: String?, displayName: String?) -> Unit,
+    onOpenWeb: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val numberFmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
+    val listState = rememberLazyListState()
+
+    val showPodium = state.users.size >= 3
+    val listEntries = remember(state.users, showPodium) {
+        if (showPodium) state.users.drop(3) else state.users
+    }
+
+    Column(modifier = modifier) {
+        if (!state.periodFilterDisabled) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LeaderboardPeriod.entries.forEach { period ->
+                    val selected = state.period == period
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (selected) Color(0xFF7C3AED) else Color(0xFF1C1C1E))
+                            .border(
+                                width = 0.5.dp,
+                                color = if (selected) Color(0xFFA855F7) else Color(0xFF2C2C2E),
+                                shape = RoundedCornerShape(999.dp),
+                            )
+                            .clickable { onSelectPeriod(period) }
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = period.label,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) Color.White else Color(0xFFAEAEB2),
+                        )
+                    }
+                }
+            }
+        }
+
+        when {
+            state.loading && state.users.isEmpty() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        IosActivityIndicator(diameter = 24.dp, color = Color(0xFFA855F7))
+                        Text(
+                            text = "正在加载${state.period.label}数据...",
+                            fontSize = 13.sp,
+                            color = Color(0xFF8E8E93),
+                        )
+                    }
+                }
+            }
+            state.error != null && state.users.isEmpty() -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = "排行榜加载失败",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = state.error,
+                        fontSize = 13.sp,
+                        color = Color(0xFFFF453A),
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            onClick = onRefresh,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED)),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("重新加载", color = Color.White)
+                        }
+                        TextButton(onClick = onOpenWeb) {
+                            Text("网页版查看", color = Color(0xFFA855F7))
+                        }
+                    }
+                }
+            }
+            else -> {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    state.personal?.let { me ->
+                        item(key = "personal") {
+                            NativeLeaderboardPersonalCard(
+                                entry = me,
+                                periodLabel = state.period.label,
+                                leaderboardName = state.leaderboardName,
+                                scoreText = numberFmt.format(me.totalScore),
+                                onClick = {
+                                    onOpenUser(me.username, me.avatarUrl, me.name.ifBlank { null })
+                                },
+                            )
+                        }
+                    }
+
+                    state.pendingNotice?.let { notice ->
+                        item(key = "pending_notice") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF231F2E))
+                                    .border(0.5.dp, Color(0xFF4C3A75), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = notice,
+                                    fontSize = 12.5.sp,
+                                    color = Color(0xFFD8B4FE),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onRefresh) {
+                                    Text("刷新", fontSize = 12.5.sp, color = Color(0xFFA855F7))
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.error != null) {
+                        item(key = "inline_error") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF2A1618))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = state.error,
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFFF6961),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onRefresh) {
+                                    Text("重试", fontSize = 12.sp, color = Color.White)
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.users.isEmpty()) {
+                        item(key = "empty") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xFF18181A))
+                                    .border(0.5.dp, Color(0xFF2C2C2E), RoundedCornerShape(16.dp))
+                                    .padding(28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "当前周期暂无上榜数据",
+                                    fontSize = 14.sp,
+                                    color = Color(0xFFAEAEB2),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    TextButton(onClick = onRefresh) {
+                                        Text("重新加载", color = Color(0xFFA855F7))
+                                    }
+                                    TextButton(onClick = onOpenWeb) {
+                                        Text("网页版查看", color = Color(0xFF8E8E93))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if (showPodium) {
+                            item(key = "podium") {
+                                NativeLeaderboardPodiumCard(
+                                    topThree = state.users.take(3),
+                                    currentUsername = currentUsername,
+                                    numberFmt = numberFmt,
+                                    onClickUser = onOpenUser,
+                                )
+                            }
+                        }
+
+                        itemsIndexed(
+                            items = listEntries,
+                            key = { idx, entry -> "${entry.position}_${entry.username}_$idx" },
+                        ) { _, entry ->
+                            val isSelf = currentUsername != null &&
+                                entry.username.equals(currentUsername, ignoreCase = true)
+                            NativeLeaderboardRow(
+                                entry = entry,
+                                isSelf = isSelf,
+                                scoreText = numberFmt.format(entry.totalScore),
+                                onClick = {
+                                    onOpenUser(entry.username, entry.avatarUrl, entry.name.ifBlank { null })
+                                },
+                            )
+                        }
+
+                        item(key = "footer") {
+                            when {
+                                state.loadingMore -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 14.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        IosActivityIndicator(diameter = 20.dp, color = Color(0xFFA855F7))
+                                    }
+                                }
+                                state.hasMore -> {
+                                    LaunchedEffect(state.users.size, state.period) {
+                                        onLoadMore()
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TextButton(onClick = onLoadMore) {
+                                            Text("加载更多排名", color = Color(0xFFA855F7), fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    Text(
+                                        text = "${state.leaderboardName} · ${state.period.label} · 已加载 ${state.users.size} 名",
+                                        fontSize = 11.5.sp,
+                                        color = Color(0xFF636366),
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeLeaderboardPersonalCard(
+    entry: LeaderboardEntry,
+    periodLabel: String,
+    leaderboardName: String,
+    scoreText: String,
+    onClick: () -> Unit,
+) {
+    val rankLabel = if (entry.position > 0) "#${entry.position}" else "--"
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF2D1B4E), Color(0xFF4C1D95), Color(0xFF7C3AED)),
+                ),
+            )
+            .border(1.dp, Color(0x55C084FC), RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.14f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = "我的排名",
+                    fontSize = 10.sp,
+                    color = Color.White.copy(alpha = 0.78f),
+                )
+                Text(
+                    text = rankLabel,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFFDE68A),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            LeaderboardAvatar(
+                avatarUrl = entry.avatarUrl,
+                username = entry.username,
+                sizeDp = 42,
+                borderColor = Color(0x88FFFFFF),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.name.ifBlank { entry.username },
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "@${entry.username} · $leaderboardName($periodLabel)",
+                    fontSize = 11.5.sp,
+                    color = Color.White.copy(alpha = 0.75f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = scoreText,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+                Text(
+                    text = "社区分数",
+                    fontSize = 10.5.sp,
+                    color = Color.White.copy(alpha = 0.72f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeLeaderboardPodiumCard(
+    topThree: List<LeaderboardEntry>,
+    currentUsername: String?,
+    numberFmt: NumberFormat,
+    onClickUser: (username: String, avatarUrl: String?, displayName: String?) -> Unit,
+) {
+    val first = topThree.getOrNull(0) ?: return
+    val second = topThree.getOrNull(1)
+    val third = topThree.getOrNull(2)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF18181A))
+            .border(1.dp, Color(0xFF28282C), RoundedCornerShape(16.dp))
+            .padding(horizontal = 10.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        if (second != null) {
+            PodiumSlot(
+                entry = second,
+                rank = 2,
+                medalColor = Color(0xFFD1D5DB),
+                avatarSize = 46,
+                isSelf = currentUsername != null && second.username.equals(currentUsername, ignoreCase = true),
+                scoreText = numberFmt.format(second.totalScore),
+                onClick = { onClickUser(second.username, second.avatarUrl, second.name.ifBlank { null }) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+        PodiumSlot(
+            entry = first,
+            rank = 1,
+            medalColor = Color(0xFFFBBF24),
+            avatarSize = 56,
+            isSelf = currentUsername != null && first.username.equals(currentUsername, ignoreCase = true),
+            scoreText = numberFmt.format(first.totalScore),
+            onClick = { onClickUser(first.username, first.avatarUrl, first.name.ifBlank { null }) },
+            modifier = Modifier.weight(1.1f),
+        )
+        if (third != null) {
+            PodiumSlot(
+                entry = third,
+                rank = 3,
+                medalColor = Color(0xFFD97706),
+                avatarSize = 46,
+                isSelf = currentUsername != null && third.username.equals(currentUsername, ignoreCase = true),
+                scoreText = numberFmt.format(third.totalScore),
+                onClick = { onClickUser(third.username, third.avatarUrl, third.name.ifBlank { null }) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PodiumSlot(
+    entry: LeaderboardEntry,
+    rank: Int,
+    medalColor: Color,
+    avatarSize: Int,
+    isSelf: Boolean,
+    scoreText: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (rank == 1) Color(0xFF231F2A) else Color(0xFF1F1F22))
+            .border(
+                width = if (isSelf || rank == 1) 1.dp else 0.5.dp,
+                color = if (isSelf) Color(0xFFA855F7) else medalColor.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(medalColor.copy(alpha = 0.18f))
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = "No.$rank",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = medalColor,
+            )
+        }
+        LeaderboardAvatar(
+            avatarUrl = entry.avatarUrl,
+            username = entry.username,
+            sizeDp = avatarSize,
+            borderColor = medalColor,
+        )
+        Text(
+            text = entry.name.ifBlank { entry.username },
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = scoreText,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = medalColor,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun NativeLeaderboardRow(
+    entry: LeaderboardEntry,
+    isSelf: Boolean,
+    scoreText: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (isSelf) Color(0xFF231934) else Color(0xFF18181A))
+            .border(
+                width = if (isSelf) 1.dp else 0.5.dp,
+                color = if (isSelf) Color(0xFFA855F7) else Color(0xFF262629),
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "${entry.position}",
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (isSelf) Color(0xFFD8B4FE) else Color(0xFF8E8E93),
+            modifier = Modifier.width(34.dp),
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.width(6.dp))
+        LeaderboardAvatar(
+            avatarUrl = entry.avatarUrl,
+            username = entry.username,
+            sizeDp = 36,
+            borderColor = if (isSelf) Color(0xFFA855F7) else Color(0xFF3A3A3C),
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = entry.name.ifBlank { entry.username },
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (isSelf) {
+                    Text(
+                        text = "我",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFE9D5FF),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF6D28D9))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            Text(
+                text = "@${entry.username}",
+                fontSize = 11.5.sp,
+                color = Color(0xFF8E8E93),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = scoreText,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isSelf) Color(0xFFD8B4FE) else Color(0xFFF5F5F7),
+        )
+    }
+}
+
+@Composable
+private fun LeaderboardAvatar(
+    avatarUrl: String?,
+    username: String,
+    sizeDp: Int,
+    borderColor: Color,
+) {
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF2C2C2E))
+            .border(1.dp, borderColor, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (!avatarUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = avatarUrl,
+                contentDescription = username,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().clip(CircleShape),
+            )
+        } else {
+            Text(
+                text = username.take(1).uppercase(Locale.US),
+                fontSize = (sizeDp / 2.4f).sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
         }
     }
 }

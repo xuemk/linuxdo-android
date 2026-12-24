@@ -3,6 +3,8 @@ package org.linuxdo.android.data
 import android.os.SystemClock
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.OffsetDateTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -192,6 +194,7 @@ internal class MessageBusConfiguration(
     val topicTrackingStateMeta: Map<String, Long> = emptyMap(),
     val currentUserId: Long? = null,
     val currentUsername: String? = null,
+    val currentUserTrustLevel: Int? = null,
     val gamificationScore: Int? = null,
     val notificationChannelPosition: Long = -1L,
     val unreadNotifications: Int = 0,
@@ -270,6 +273,7 @@ internal fun parseMessageBusConfiguration(html: String): MessageBusConfiguration
     val currentUserObj = runCatching { embeddedObject(preloaded?.get("currentUser")) }.getOrNull()
     val currentUserId = (currentUserObj?.get("id") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
     val currentUsername = (currentUserObj?.get("username") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+    val currentUserTrustLevel = (currentUserObj?.get("trust_level") as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..4 }
     val gamificationScore = (currentUserObj?.get("gamification_score") as? JsonPrimitive)?.intOrNull
     val notificationPos = (currentUserObj?.get("notification_channel_position") as? JsonPrimitive)?.longOrNull ?: -1L
     val unreadNotifications = (currentUserObj?.get("unread_notifications") as? JsonPrimitive)?.intOrNull ?: 0
@@ -325,6 +329,7 @@ internal fun parseMessageBusConfiguration(html: String): MessageBusConfiguration
         topicTrackingStateMeta = trackingMeta,
         currentUserId = currentUserId,
         currentUsername = currentUsername,
+        currentUserTrustLevel = currentUserTrustLevel,
         gamificationScore = gamificationScore,
         notificationChannelPosition = notificationPos,
         unreadNotifications = unreadNotifications,
@@ -455,11 +460,185 @@ class TopicRepository(
     private var pollingConfigGeneration: Long? = null
     private var pollingConfig: MessageBusConfiguration? = null
     private var nextPollingConfigAttemptAt = 0L
+    private val deferredSessionVerifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val deferredSessionVerifyInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var lastDeferredSessionVerifyTokenHash: String? = null
+    @Volatile private var lastDeferredSessionVerifyAt = 0L
     // 双轨调度器 (策略二)：getSemaphore, postGate 及滑动窗口限流器全部位于 companion object，全进程单例共享
 
     init {
         sessionStore?.let { store ->
             restoreRateLimitCooldown(store, diagnostics)
+        }
+    }
+
+    /**
+     * 收到非显式退出路径（涵盖 OkHttp 与 GeckoView）携带的当前 `_t` 删除指令时，
+     * 按 tokenHash 去抖单飞，先等待 1.5s 让令牌轮换与子站 SSO 握手落定，再连续两次（间隔 2s）
+     * 通过独立 `/session/current.json` 探针复核服务端真实登录态；仅连续两次明确确认未登录时才清除本地 `_t`。
+     */
+    fun scheduleDeferredSessionVerification(
+        expectedGeneration: Long,
+        sentTokenHash: String,
+        triggerSource: String,
+        triggerPath: String,
+    ) {
+        val store = sessionStore ?: return
+        val clientProvider = httpClientProvider ?: return
+        if (sentTokenHash.isBlank()) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastDeferredSessionVerifyTokenHash == sentTokenHash &&
+            lastDeferredSessionVerifyAt > 0L &&
+            now - lastDeferredSessionVerifyAt < 30_000L
+        ) return
+        if (!deferredSessionVerifyInFlight.compareAndSet(false, true)) return
+        val expectedUserId = store.currentUserId()
+
+        deferredSessionVerifyScope.launch {
+            suspend fun stillCurrent(): Boolean {
+                if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return false
+                if (expectedUserId > 0L && store.currentUserId() != expectedUserId) return false
+                val currentToken = withContext(Dispatchers.Main) {
+                    store.syncFromWebView()[Config.SESSION_COOKIE]
+                }
+                return !currentToken.isNullOrBlank() && SessionStore.authTokenHash(currentToken) == sentTokenHash
+            }
+
+            try {
+                // 留出 Discourse 令牌轮换或 Connect SSO 跳转落定窗口，避免拿握手中间态误判会话失效。
+                delay(1_500L)
+                if (!stillCurrent()) {
+                    diagnostics.log("[会话状态] 二次核验跳过：当前 _t 已轮换或账号已切换，保留当前会话")
+                    return@launch
+                }
+
+                val probeClient = clientProvider().newBuilder()
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .retryOnConnectionFailure(false)
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(10, TimeUnit.SECONDS)
+                    .build()
+                val probeReq = Request.Builder()
+                    .url("${Config.BASE_URL}$DEFAULT_VERIFY_PROBE_PATH")
+                    .tag(
+                        ActiveSessionRequest::class.java,
+                        ActiveSessionRequest(expectedGeneration, isSessionDeletionProbe = true),
+                    )
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Accept", "application/json")
+                    .header("Cache-Control", "no-cache")
+                    .build()
+
+                var confirmedCount = 0
+                var lastConfirmedCode = 0
+                for (attempt in 0 until 2) {
+                    if (!stillCurrent()) {
+                        diagnostics.log("[会话状态] 二次核验跳过：当前 _t 已轮换或账号已切换，保留当前会话")
+                        return@launch
+                    }
+                    if (isRateLimitCoolingDown() || store.isClearanceRecoveryInProgress() || challengeCircuitRemainingMs() > 0L) {
+                        diagnostics.log("[会话状态] 二次核验暂缓(限流或安全验证进行中)，保守保留当前 _t")
+                        return@launch
+                    }
+
+                    val probeResult = getSemaphore.withPermit {
+                        if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return@withPermit null
+                        probeClient.newCall(probeReq).execute().use { resp ->
+                            val body = resp.body?.string().orEmpty()
+                            val challenged = ChallengeDetector.isChallenge(resp.code, resp.header("cf-mitigated"), body) ||
+                                ChallengeDetector.isChallenge429(resp.code, resp.header("cf-mitigated"), body)
+                            Triple(resp.code, challenged, body)
+                        }
+                    } ?: return@launch
+
+                    val (code, challenged, body) = probeResult
+                    if (code == 429 || challenged || code in 500..599 || code in 300..399) {
+                        diagnostics.log("[会话状态] 二次核验无确定结论(HTTP $code, challenged=$challenged)，保守保留本地 _t")
+                        return@launch
+                    }
+
+                    when (code) {
+                        200 -> {
+                            val rootObj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                            if (rootObj == null) {
+                                diagnostics.log("[会话状态] 二次核验响应非 JSON(HTTP 200)，保守保留本地 _t")
+                                return@launch
+                            }
+                            val userObj = rootObj["current_user"] as? JsonObject
+                            val uid = userObj?.get("id")?.jsonPrimitive?.longOrNull ?: 0L
+                            val uname = userObj?.get("username")?.jsonPrimitive?.contentOrNull.orEmpty()
+                            if (uid > 0L) {
+                                if (expectedUserId <= 0L || uid == expectedUserId) {
+                                    diagnostics.log(
+                                        "[会话状态] 二次核验确认登录态仍然有效(uid=$uid, user=$uname)，" +
+                                            "已阻止 $triggerSource ($triggerPath) 误删 _t",
+                                    )
+                                } else {
+                                    diagnostics.log(
+                                        "[会话状态] 二次核验账号不一致(expected=$expectedUserId, actual=$uid)，保守保留凭据交由常规对账处理",
+                                    )
+                                }
+                                return@launch
+                            }
+                            confirmedCount++
+                            lastConfirmedCode = code
+                        }
+                        404 -> {
+                            confirmedCount++
+                            lastConfirmedCode = code
+                        }
+                        401, 403 -> {
+                            if (isNotLoggedIn403(body)) {
+                                confirmedCount++
+                                lastConfirmedCode = code
+                            } else {
+                                diagnostics.log("[会话状态] 二次核验遇非未登录 HTTP $code，保守保留本地 _t")
+                                return@launch
+                            }
+                        }
+                        else -> {
+                            diagnostics.log("[会话状态] 二次核验遇未知状态 HTTP $code，保守保留本地 _t")
+                            return@launch
+                        }
+                    }
+
+                    if (attempt == 0) {
+                        delay(2_000L)
+                    }
+                }
+
+                if (confirmedCount < 2) return@launch
+                withContext(Dispatchers.Main) {
+                    if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return@withContext
+                    if (expectedUserId > 0L && store.currentUserId() != expectedUserId) return@withContext
+                    val latestToken = store.syncFromWebView()[Config.SESSION_COOKIE]
+                    when {
+                        !latestToken.isNullOrBlank() && SessionStore.authTokenHash(latestToken) == sentTokenHash -> {
+                            store.noteRejectedAuthToken(sentTokenHash, store.currentUserId(), expectedGeneration)
+                            store.clearSessionCookie(
+                                "二次核验连续2次确认 /session/current.json 服务端已注销(HTTP $lastConfirmedCode, 触发=$triggerSource $triggerPath)",
+                            )
+                        }
+                        latestToken.isNullOrBlank() -> {
+                            diagnostics.log(
+                                "[会话状态] 二次核验连续2次确认服务端已注销 _t (HTTP $lastConfirmedCode, 触发=$triggerSource $triggerPath)",
+                            )
+                        }
+                        else -> {
+                            diagnostics.log("[会话状态] 二次核验返回后本地 _t 已换新，放弃清理")
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                diagnostics.log("[会话状态] 二次核验异常(${error.javaClass.simpleName})，保守保留本地 _t")
+            } finally {
+                lastDeferredSessionVerifyTokenHash = sentTokenHash
+                lastDeferredSessionVerifyAt = SystemClock.elapsedRealtime()
+                deferredSessionVerifyInFlight.set(false)
+            }
         }
     }
 
@@ -1232,6 +1411,30 @@ class TopicRepository(
 
     /** 主站任意接口同步到最新活跃度积分 (gamification_score) 时回调。 */
     var onGamificationScoreSynced: ((username: String, score: Int, updatedAt: Long) -> Unit)? = null
+
+    /** 主站任意权威接口同步到用户信任等级 (trust_level) 时回调。 */
+    var onUserTrustLevelSynced: ((username: String, trustLevel: Int, userId: Long?) -> Unit)? = null
+
+    private fun notifyUserTrustLevel(username: String?, trustLevel: Int?, userId: Long? = null) {
+        val level = trustLevel?.takeIf { it in 0..4 } ?: return
+        val cleanUser = username?.trim()?.removePrefix("@").orEmpty()
+        val validId = userId?.takeIf { it > 0L }
+        if (cleanUser.isEmpty() && validId == null) return
+        if (cleanUser.isNotEmpty()) {
+            userCardCache.computeIfPresent(cleanUser.lowercase()) { _, existing ->
+                if (existing.trustLevel == level) existing else existing.copy(trustLevel = level)
+            }
+        }
+        onUserTrustLevelSynced?.invoke(cleanUser, level, validId)
+    }
+
+    private fun notifyUserTrustLevelFromJson(userObj: JsonObject, fallbackUsername: String? = null) {
+        val level = (userObj["trust_level"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..4 } ?: return
+        val uid = (userObj["id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+        val uname = (userObj["username"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackUsername
+        notifyUserTrustLevel(uname, level, uid)
+    }
 
     private fun timingsGateBusyReason(): String = when {
         rateLimitRemainingMs() > 0L -> "发送前进入 429 冷却"
@@ -2077,6 +2280,9 @@ class TopicRepository(
         if (!config.currentUsername.isNullOrBlank() && config.gamificationScore != null) {
             saveCachedGamificationScore(config.currentUsername, config.gamificationScore)
         }
+        if (generation == sessionStore?.sessionGeneration) {
+            notifyUserTrustLevel(config.currentUsername, config.currentUserTrustLevel, config.currentUserId)
+        }
         if (config.preloadedCustomEmojis.isNotEmpty()) {
             preloadedCustomEmojis = config.preloadedCustomEmojis
         }
@@ -2502,6 +2708,7 @@ class TopicRepository(
         val fromUser = runCatching {
             val uJson = objectRequest("/u/${encode(cleanUser)}.json", present = present)
             val uUser = uJson["user"] as? JsonObject ?: uJson
+            notifyUserTrustLevelFromJson(uUser, fallbackUsername = cleanUser)
             (uUser["gamification_score"] as? JsonPrimitive)?.intOrNull?.let { score ->
                 saveCachedGamificationScore(cleanUser, score)
             }
@@ -2544,6 +2751,9 @@ class TopicRepository(
     suspend fun isUserApiKeyAlive(username: String, applicationName: String): Boolean? = try {
         val root = objectRequest("/u/${encode(username)}.json", present = true, retryAllowed = false)
         val user = root["user"] as? JsonObject
+        if (user != null) {
+            notifyUserTrustLevelFromJson(user, fallbackUsername = username)
+        }
         when (val keys = user?.get("user_api_keys")) {
             // 字段缺失说明不是本人视角（或接口变化），无法判断，不能误报为已登录。
             null -> null
@@ -2597,6 +2807,11 @@ class TopicRepository(
             badges = if (card.badges.isNotEmpty()) card.badges else (existingCached?.badges ?: emptyList()),
         )
         userCardCache[key] = resolved
+        notifyUserTrustLevel(
+            username = resolved.username.ifBlank { username },
+            trustLevel = resolved.trustLevel,
+            userId = resolved.id.takeIf { it > 0L },
+        )
         return resolved
     }
 
@@ -2610,6 +2825,7 @@ class TopicRepository(
         return try {
             val raw = objectRequest("/u/$userPath.json", burst = true)
             val userObj = raw["user"] as? JsonObject ?: raw
+            notifyUserTrustLevelFromJson(userObj, fallbackUsername = cleanUser)
             (userObj["gamification_score"] as? JsonPrimitive)?.intOrNull?.let { score ->
                 saveCachedGamificationScore(cleanUser, score)
             }
@@ -4221,6 +4437,7 @@ class TopicRepository(
             }
             ProfileSection.Account -> {
                 val user = objectRequest("/u/$userPath.json", present = present)["user"] as? JsonObject ?: error("账号信息格式不正确")
+                notifyUserTrustLevelFromJson(user, fallbackUsername = username)
                 (user["gamification_score"] as? JsonPrimitive)?.intOrNull?.let { score ->
                     saveCachedGamificationScore(username, score)
                 }
@@ -4792,6 +5009,103 @@ class TopicRepository(
         )
     }
 
+    private data class BadgeTopicCandidate(
+        val topicId: Long,
+        val title: String,
+        val postNumber: Int?,
+        val grantedAtMillis: Long?,
+    )
+
+    /**
+     * 获赠徽章通知（notification_type == 12）的 Discourse 载荷不包含 topic_id / post_number，
+     * 通过 `/user_badges.json?badge_id={id}&username={user}` 反查该用户获得此徽章的记录，
+     * 并按通知时间与 `granted_at` 最接近原则定位对应的话题与楼层；若该徽章非帖子型（无 topic_id）则返回 null。
+     */
+    suspend fun resolveBadgeNotificationTopic(
+        badgeId: Long,
+        username: String,
+        notificationCreatedAt: String? = null,
+        present: Boolean = true,
+    ): BadgeNotificationTarget? = withContext(Dispatchers.IO) {
+        val cleanUser = username.trim()
+        if (badgeId <= 0L || cleanUser.isBlank()) return@withContext null
+
+        val targetMillis = parseIsoEpochMillis(notificationCreatedAt)
+        val topicsById = mutableMapOf<Long, String>()
+        val candidates = mutableListOf<BadgeTopicCandidate>()
+
+        suspend fun fetchPage(offset: Int): Pair<Int, Long?> {
+            val offsetPart = if (offset > 0) "&offset=$offset" else ""
+            val root = objectRequest(
+                "/user_badges.json?badge_id=$badgeId&username=${encode(cleanUser)}$offsetPart",
+                burst = false,
+                present = present,
+                retryAllowed = true,
+            )
+            root.objects("topics").forEach { topicObj ->
+                val tid = topicObj.number("id") ?: return@forEach
+                val rawTitle = topicObj.text("fancy_title").ifBlank { topicObj.text("title") }
+                if (rawTitle.isNotBlank()) {
+                    topicsById[tid] = Jsoup.parseBodyFragment(rawTitle).text().trim()
+                }
+            }
+            val badgeInfo = root["user_badge_info"] as? JsonObject
+            val userBadges = badgeInfo?.objects("user_badges")?.takeIf { it.isNotEmpty() }
+                ?: root.objects("user_badges")
+            var oldestMillis: Long? = null
+            userBadges.forEach { ub ->
+                val grantedMillis = parseIsoEpochMillis(
+                    ub.text("granted_at").ifBlank { ub.text("created_at") },
+                )
+                if (grantedMillis != null && (oldestMillis == null || grantedMillis < oldestMillis!!)) {
+                    oldestMillis = grantedMillis
+                }
+                val topicId = ub.number("topic_id")
+                    ?: (ub["topic"] as? JsonObject)?.number("id")
+                    ?: return@forEach
+                val postNumber = ub.number("post_number")?.toInt()
+                    ?: ub.text("post_number").toIntOrNull()?.takeIf { it > 0 }
+                val fallbackTitle = Jsoup.parseBodyFragment(ub.text("topic_title")).text().trim()
+                candidates += BadgeTopicCandidate(
+                    topicId = topicId,
+                    title = topicsById[topicId].orEmpty().ifBlank { fallbackTitle },
+                    postNumber = postNumber,
+                    grantedAtMillis = grantedMillis,
+                )
+            }
+            return userBadges.size to oldestMillis
+        }
+
+        val (firstCount, firstOldestMillis) = fetchPage(0)
+        // 若单徽章获奖超单页上限(96)且目标通知早于首页最旧记录，最多补翻 1 页避免高频请求
+        if (targetMillis != null && firstCount >= 96 && firstOldestMillis != null && targetMillis < firstOldestMillis) {
+            fetchPage(firstCount)
+        }
+
+        if (candidates.isEmpty()) return@withContext null
+        val chosen = if (targetMillis != null) {
+            candidates
+                .filter { it.grantedAtMillis != null }
+                .minByOrNull { kotlin.math.abs(it.grantedAtMillis!! - targetMillis) }
+                ?: candidates.first()
+        } else {
+            candidates.first()
+        }
+        BadgeNotificationTarget(
+            topicId = chosen.topicId,
+            title = chosen.title,
+            postNumber = chosen.postNumber,
+        )
+    }
+
+    private fun parseIsoEpochMillis(raw: String?): Long? {
+        val text = raw?.trim().orEmpty()
+        if (text.isBlank()) return null
+        return runCatching { Instant.parse(text).toEpochMilli() }
+            .recoverCatching { OffsetDateTime.parse(text).toInstant().toEpochMilli() }
+            .getOrNull()
+    }
+
     private fun toNotificationEntry(notice: JsonObject): ProfileEntry {
         val data = notice["data"] as? JsonObject ?: JsonObject(emptyMap())
         val rawType = notice.text("notification_type").toIntOrNull() ?: 0
@@ -4839,6 +5153,11 @@ class TopicRepository(
             actor = resolvedActor,
             postNumber = resolvedPostNumber,
             actorUsername = baseActor,
+            createdAt = notice.text("created_at").takeIf { it.isNotBlank() },
+            badgeId = data.number("badge_id"),
+            badgeSlug = data.text("badge_slug").takeIf { it.isNotBlank() },
+            badgeName = badgeName.takeIf { it.isNotBlank() },
+            badgeUsername = data.text("username").ifBlank { baseActor },
         )
     }
 
@@ -5142,13 +5461,15 @@ class TopicRepository(
         } else {
             AvatarCache.recordNonAnimated(username)
         }
+        val trustLevel = user["trust_level"]?.jsonPrimitive?.intOrNull
+        notifyUserTrustLevel(username, trustLevel, id)
         return DiscourseUser(
             id = id,
             username = username,
             name = user["name"]?.jsonPrimitive?.contentOrNull,
             avatarTemplate = user["avatar_template"]?.jsonPrimitive?.contentOrNull,
             animatedAvatar = animated,
-            trustLevel = user["trust_level"]?.jsonPrimitive?.intOrNull,
+            trustLevel = trustLevel,
             seeSignatures = seeSignatures,
             gamificationScore = gamificationScore,
         )
@@ -5282,6 +5603,7 @@ class TopicRepository(
         val fetchFromCard = try {
             val root = objectRequest("/u/${encode(cleanUser)}/card.json", burst = false, present = present, retryAllowed = false)
             val user = root["user"] as? JsonObject ?: root
+            notifyUserTrustLevelFromJson(user, fallbackUsername = cleanUser)
             (user["gamification_score"] as? JsonPrimitive)?.intOrNull
         } catch (error: CancellationException) {
             throw error
@@ -5297,6 +5619,7 @@ class TopicRepository(
             try {
                 val root = objectRequest("/u/${encode(cleanUser)}.json", burst = false, present = present, retryAllowed = false)
                 val user = root["user"] as? JsonObject ?: root
+                notifyUserTrustLevelFromJson(user, fallbackUsername = cleanUser)
                 (user["gamification_score"] as? JsonPrimitive)?.intOrNull
             } catch (error: CancellationException) {
                 throw error
@@ -5309,6 +5632,114 @@ class TopicRepository(
             return score
         }
         return if (fallbackToCache) getCachedGamificationScore(cleanUser) else null
+    }
+
+    /**
+     * 获取主站社区分数排行榜（Discourse Gamification 挂载在 `/leaderboard`，无 `/leaderboard.json` 路由）。
+     * 未知榜单 ID 时请求 `/leaderboard`（配合 `Accept: application/json` + `X-Requested-With: XMLHttpRequest`），
+     * 已知 ID 时请求 `/leaderboard/{id}.json`；严格按需前台调用，走主站现有 DoH / Cookie / 429 冷却保护链路。
+     */
+    suspend fun fetchLeaderboard(
+        period: LeaderboardPeriod? = null,
+        page: Int = 0,
+        leaderboardId: Long? = null,
+        present: Boolean = true,
+    ): LeaderboardPageResult {
+        val safePage = page.coerceAtLeast(0)
+        val queryParts = buildList {
+            if (period != null) add("period=${encode(period.apiValue)}")
+            if (safePage > 0) add("page=$safePage")
+        }
+        val querySuffix = if (queryParts.isEmpty()) "" else "?${queryParts.joinToString("&")}"
+        val root = if (leaderboardId != null && leaderboardId > 0L) {
+            objectRequest(
+                "/leaderboard/$leaderboardId.json$querySuffix",
+                burst = false,
+                present = present,
+                retryAllowed = true,
+            )
+        } else {
+            try {
+                objectRequest(
+                    "/leaderboard$querySuffix",
+                    burst = false,
+                    present = present,
+                    retryAllowed = true,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val shouldFallbackToDefaultId = (error is HttpStatusException && error.status == 404) ||
+                    error is kotlinx.serialization.SerializationException ||
+                    error is IllegalArgumentException
+                if (!shouldFallbackToDefaultId) throw error
+                objectRequest(
+                    "/leaderboard/1.json$querySuffix",
+                    burst = false,
+                    present = present,
+                    retryAllowed = true,
+                )
+            }
+        }
+
+        val boardObj = root["leaderboard"] as? JsonObject ?: root
+        val resolvedId = boardObj.number("id") ?: leaderboardId ?: 1L
+        val resolvedName = boardObj.text("name").trim().ifBlank { "社区分数排行榜" }
+        val periodFilterDisabled = (boardObj["period_filter_disabled"] as? JsonPrimitive)?.booleanOrNull ?: false
+        val updatedAt = boardObj.text("updated_at").trim().takeIf { it.isNotEmpty() }
+        val resolvedPeriod = period ?: LeaderboardPeriod.fromServer(
+            (boardObj["default_period"] as? JsonPrimitive)?.contentOrNull,
+        )
+        val reason = root.text("reason").trim().takeIf { it.isNotEmpty() }
+
+        fun parseUserEntry(obj: JsonObject, fallbackPosition: Int): LeaderboardEntry? {
+            val username = obj.text("username").trim()
+            if (username.isEmpty()) return null
+            val id = (obj["id"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val name = obj.text("name").trim()
+            val avatarTemplate = obj.text("avatar_template").trim().takeIf { it.isNotEmpty() }
+            val avatarUrl = avatarUrlOf(avatarTemplate, 96, username)
+            val totalScore = (obj["total_score"] as? JsonPrimitive)?.intOrNull
+                ?: (obj["gamification_score"] as? JsonPrimitive)?.intOrNull
+                ?: 0
+            val position = (obj["position"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+                ?: fallbackPosition
+            return LeaderboardEntry(
+                id = id,
+                username = username,
+                name = name,
+                avatarUrl = avatarUrl,
+                totalScore = totalScore,
+                position = position,
+            )
+        }
+
+        val personalObj = root["personal"] as? JsonObject
+        val personalUserObj = personalObj?.get("user") as? JsonObject
+        val personalPos = (personalObj?.get("position") as? JsonPrimitive)?.intOrNull
+            ?: (personalUserObj?.get("position") as? JsonPrimitive)?.intOrNull
+            ?: 0
+        val personal = personalUserObj?.let { userObj ->
+            parseUserEntry(userObj, fallbackPosition = personalPos)
+        }
+
+        val pageSize = 100
+        val rawUsers = root.objects("users")
+        val users = rawUsers.mapIndexedNotNull { index, userObj ->
+            parseUserEntry(userObj, fallbackPosition = safePage * pageSize + index + 1)
+        }
+        return LeaderboardPageResult(
+            leaderboardId = resolvedId,
+            leaderboardName = resolvedName,
+            period = resolvedPeriod,
+            periodFilterDisabled = periodFilterDisabled,
+            updatedAt = updatedAt,
+            personal = personal,
+            users = users,
+            page = safePage,
+            hasMore = rawUsers.size >= pageSize,
+            pendingNotice = reason,
+        )
     }
 
     /**
@@ -6365,7 +6796,12 @@ class TopicRepository(
     ): TopicPage {
         val known = if (awaitCategories) categories() else categoryCache.orEmpty()
         val usersById = response.users.associateBy { it.id }
-        response.users.forEach { u -> AvatarCache.record(u.username, u.animatedAvatar) }
+        response.users.forEach { u ->
+            AvatarCache.record(u.username, u.animatedAvatar)
+            if (u.trustLevel != null) {
+                notifyUserTrustLevel(u.username, u.trustLevel, u.id.takeIf { it > 0L })
+            }
+        }
         // 开启同步只合并成功回执；关闭同步才用本地浏览记录覆盖未读状态。
         val filteredTopics = response.topicList.topics.distinctBy { it.id }.filterNot { topic ->
             excludeReadUnread && reading?.isUnreadExcluded(topic.id, topic.postsCount, topic.highestPostNumber) == true
