@@ -6,6 +6,9 @@ import android.content.ContextWrapper
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.compose.ui.res.stringResource
+import org.linuxdo.android.AppLocale
+import org.linuxdo.android.R
 import org.linuxdo.android.net.gecko.CfDiagnosticMode
 import org.linuxdo.android.net.gecko.CfDiagnosticSession
 import org.linuxdo.android.net.gecko.CfDiagnosticStatus
@@ -1012,7 +1015,7 @@ fun ProfileScreen(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "等级积分",
+                                    text = stringResource(R.string.profile_level_points),
                                     style = IosTheme.type.caption.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
                                     color = Color.White,
                                 )
@@ -1053,7 +1056,7 @@ fun ProfileScreen(
                                     color = IosTheme.colors.label,
                                 )
                                 Spacer(Modifier.height(4.dp))
-                                Text("发帖", style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
+                                Text(stringResource(R.string.profile_topics_stat), style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
                             }
                             // 我的回帖
                             Column(
@@ -1070,7 +1073,7 @@ fun ProfileScreen(
                                     color = IosTheme.colors.label,
                                 )
                                 Spacer(Modifier.height(4.dp))
-                                Text("我的回帖", style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
+                                Text(stringResource(R.string.profile_replies_stat), style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
                             }
                             // 阅读时长
                             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1.2f)) {
@@ -1081,7 +1084,7 @@ fun ProfileScreen(
                                     maxLines = 1,
                                 )
                                 Spacer(Modifier.height(4.dp))
-                                Text("阅读时长", style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
+                                Text(stringResource(R.string.profile_reading_time), style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
                             }
                             // 访问天数
                             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
@@ -1091,7 +1094,7 @@ fun ProfileScreen(
                                     color = IosTheme.colors.label,
                                 )
                                 Spacer(Modifier.height(4.dp))
-                                Text("访问天数", style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
+                                Text(stringResource(R.string.profile_days_visited), style = IosTheme.type.caption.copy(fontSize = 11.sp), color = IosTheme.colors.secondaryLabel)
                             }
                         }
                     }
@@ -1105,35 +1108,35 @@ fun ProfileScreen(
                     ) {
                         val colWidth = maxWidth / 5f
                         val columns = listOf(
-                            Triple("我的收藏", "⭐", Color(0xFFFAAD14)) to {
+                            Triple(R.string.profile_bookmarks, "⭐", Color(0xFFFAAD14)) to {
                                 if (!username.isNullOrBlank()) onOpenUserTopics?.invoke(username, "我的收藏", true)
                                 Unit
                             } to (
-                                Triple("LDCstore", "🛍️", Color(0xFFFA8C16)) to onOpenLdcStore
+                                Triple(R.string.profile_ldc_store, "🛍️", Color(0xFFFA8C16)) to onOpenLdcStore
                             ),
-                            Triple("我的点赞", "👍", Color(0xFFFF5722)) to {
+                            Triple(R.string.profile_likes, "👍", Color(0xFFFF5722)) to {
                                 if (!username.isNullOrBlank() && onOpenUserActions != null) {
                                     onOpenUserActions(username, "我的点赞", "1")
                                 } else {
                                     section = ProfileSection.Summary
                                 }
                             } to (
-                                Triple("专属邮箱", "✉️", Color(0xFF13C2C2)) to onOpenLdcMail
+                                Triple(R.string.profile_email, "✉️", Color(0xFF13C2C2)) to onOpenLdcMail
                             ),
-                            Triple("浏览历史", "🕒", Color(0xFF1890FF)) to onOpenHistory to (
-                                Triple("应用广场", "🧩", Color(0xFF722ED1)) to onOpenAppsPlaza
+                            Triple(R.string.profile_history, "🕒", Color(0xFF1890FF)) to onOpenHistory to (
+                                Triple(R.string.profile_apps, "🧩", Color(0xFF722ED1)) to onOpenAppsPlaza
                             ),
-                            Triple("我的关注", "👥", Color(0xFF2F54EB)) to onOpenFollowing to (
-                                Triple("待审内容", "⏳", Color(0xFFEB2F96)) to onOpenPendingPosts
+                            Triple(R.string.profile_following, "👥", Color(0xFF2F54EB)) to onOpenFollowing to (
+                                Triple(R.string.profile_pending, "⏳", Color(0xFFEB2F96)) to onOpenPendingPosts
                             ),
-                            Triple("草稿箱", "✏️", Color(0xFF52C41A)) to {
+                            Triple(R.string.profile_drafts, "✏️", Color(0xFF52C41A)) to {
                                 onOpenDrafts?.invoke()
                                 Unit
                             } to (
-                                Triple("邀请链接", "🔗", Color(0xFF2F54EB)) to onOpenInviteLinks
+                                Triple(R.string.profile_invites, "🔗", Color(0xFF2F54EB)) to onOpenInviteLinks
                             ),
-                            Triple("黑名单", "🚫", Color(0xFFF5222D)) to onOpenBlacklist to (
-                                Triple("快捷登录", "📲", Color(0xFF13A8A8)) to onOpenDeviceLogin
+                            Triple(R.string.profile_blocklist, "🚫", Color(0xFFF5222D)) to onOpenBlacklist to (
+                                Triple(R.string.profile_quick_sign_in, "📲", Color(0xFF13A8A8)) to onOpenDeviceLogin
                             ),
                         )
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1152,14 +1155,14 @@ fun ProfileScreen(
                                         verticalArrangement = Arrangement.spacedBy(14.dp),
                                     ) {
                                         SphereIconButton(
-                                            title = topMeta.first,
+                                            title = stringResource(topMeta.first),
                                             iconGlyph = topMeta.second,
                                             glowColor = topMeta.third,
                                             onClick = topAction,
                                             modifier = Modifier.fillMaxWidth(),
                                         )
                                         SphereIconButton(
-                                            title = bottomMeta.first,
+                                            title = stringResource(bottomMeta.first),
                                             iconGlyph = bottomMeta.second,
                                             glowColor = bottomMeta.third,
                                             onClick = bottomAction,
@@ -1237,7 +1240,7 @@ fun ProfileScreen(
                         }
                         NotificationTabIcon(filter, color)
                         Text(
-                            text = filter.label,
+                            text = stringResource(filter.labelRes),
                             style = IosTheme.type.subheadline,
                             color = color,
                             modifier = Modifier.padding(start = 5.dp),
@@ -2283,6 +2286,7 @@ fun SettingsScreen(
     var showTestPushLabDialog by remember { mutableStateOf(false) }
     var showSignatureSyncDialog by remember { mutableStateOf(false) }
     var showFloorNavigationDialog by remember { mutableStateOf(false) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
 
     val prefs = remember { context.getSharedPreferences("display_preferences", Context.MODE_PRIVATE) }
     var devOptionsUnlocked by remember {
@@ -2473,7 +2477,7 @@ fun SettingsScreen(
     }
 
     IosLargeTitleScaffold(
-        title = page?.title ?: "设置",
+        title = page?.let { stringResource(it.titleRes) } ?: stringResource(R.string.settings_title),
         onBack = onBack,
         showLargeTitle = false,
         backLabel = "",
@@ -2484,35 +2488,40 @@ fun SettingsScreen(
             Spacer(Modifier.height(20.dp))
             IosGroupCard {
                 SettingsEntryRow(
-                    title = SettingsPage.Appearance.title,
+                    title = stringResource(SettingsPage.Appearance.titleRes),
                     badgeColor = Color(0xFFEEEDFC),
-                    value = themeMode.label,
+                    value = stringResource(themeMode.labelRes),
                     onClick = { onOpenPage(SettingsPage.Appearance) },
                 ) { SettingAppearanceIcon(tint = Color(0xFF5856D6)) }
                 IosDivider()
                 SettingsEntryRow(
-                    title = SettingsPage.Reading.title,
+                    title = stringResource(SettingsPage.Reading.titleRes),
                     badgeColor = Color(0xFFFFF4E5),
-                    value = when (feedDisplayMode) {
-                        "small_image" -> "小图模式"
-                        "text_only" -> "无图模式"
-                        else -> "大图模式"
-                    },
+                    value = stringResource(
+                        when (feedDisplayMode) {
+                            "small_image" -> R.string.settings_feed_small_image
+                            "text_only" -> R.string.settings_feed_text_only
+                            else -> R.string.settings_feed_large_image
+                        }
+                    ),
                     onClick = { onOpenPage(SettingsPage.Reading) },
                 ) { SettingBookIcon(tint = Color(0xFFFF9500)) }
                 IosDivider()
                 SettingsEntryRow(
-                    title = SettingsPage.FloatingBall.title,
+                    title = stringResource(SettingsPage.FloatingBall.titleRes),
                     badgeColor = Color(0xFFF3E5F5),
-                    value = if (floatingBallEnabled) "已开启" else "已关闭",
+                    value = stringResource(if (floatingBallEnabled) R.string.settings_on else R.string.settings_off),
                     onClick = { onOpenPage(SettingsPage.FloatingBall) },
                 ) { SettingFloatingBallIcon(tint = Color(0xFFAB47BC)) }
                 IosDivider()
                 SettingsEntryRow(
-                    title = SettingsPage.LauncherShortcuts.title,
+                    title = stringResource(SettingsPage.LauncherShortcuts.titleRes),
                     badgeColor = Color(0xFFE6F0FF),
-                    value = if (launcherShortcutActions.isEmpty()) "已关闭"
-                        else "${launcherShortcutActions.size.coerceAtMost(LauncherShortcutAction.LAUNCHER_VISIBLE_LIMIT)} 项生效",
+                    value = if (launcherShortcutActions.isEmpty()) stringResource(R.string.settings_off)
+                        else stringResource(
+                            R.string.settings_launcher_shortcuts_active,
+                            launcherShortcutActions.size.coerceAtMost(LauncherShortcutAction.LAUNCHER_VISIBLE_LIMIT),
+                        ),
                     onClick = { onOpenPage(SettingsPage.LauncherShortcuts) },
                 ) { SettingLauncherGridIcon(tint = Color(0xFF2F6FED)) }
             }
@@ -2522,18 +2531,31 @@ fun SettingsScreen(
             Spacer(Modifier.height(20.dp))
             IosGroupCard {
                 SettingsEntryRow(
-                    title = SettingsPage.Notifications.title,
+                    title = stringResource(SettingsPage.Notifications.titleRes),
                     badgeColor = Color(0xFFFFF0F5),
-                    value = if (backgroundNotification) "已开启" else "已关闭",
+                    value = stringResource(if (backgroundNotification) R.string.settings_on else R.string.settings_off),
                     onClick = { onOpenPage(SettingsPage.Notifications) },
                 ) { SettingBellIcon(tint = Color(0xFFFF2D55)) }
                 IosDivider()
                 SettingsEntryRow(
-                    title = SettingsPage.Network.title,
+                    title = stringResource(SettingsPage.Network.titleRes),
                     badgeColor = Color(0xFFE3F5E8),
-                    value = if (dohEnabled) "DoH 已开启" else "DoH 已关闭",
+                    value = stringResource(if (dohEnabled) R.string.settings_doh_on else R.string.settings_doh_off),
                     onClick = { onOpenPage(SettingsPage.Network) },
                 ) { SettingDohIcon(tint = Color(0xFF34C759)) }
+                IosDivider()
+                SettingsEntryRow(
+                    title = stringResource(R.string.settings_language),
+                    badgeColor = Color(0xFFE8F1FF),
+                    value = stringResource(
+                        when (AppLocale.storedLanguage(context)) {
+                            AppLocale.ENGLISH -> R.string.settings_language_english
+                            AppLocale.CHINESE -> R.string.settings_language_chinese
+                            else -> R.string.settings_language_system
+                        }
+                    ),
+                    onClick = { showLanguageDialog = true },
+                ) { SettingLanguageIcon(tint = Color(0xFF3478F6)) }
             }
         }
 
@@ -2550,7 +2572,7 @@ fun SettingsScreen(
 
         if (page == SettingsPage.Appearance) item("group-glass") {
             val glassSupported = org.linuxdo.android.ui.design.AppGlass.supported
-            SectionTitle("显示效果")
+            SectionTitle(stringResource(R.string.settings_display_effects))
             IosGroupCard {
                 IosRow(onClick = { onGlassEffectEnabled(!glassEffectEnabled) }) {
                     SettingIconBadge(bgColor = Color(0xFFE8F1FF)) {
@@ -2558,10 +2580,10 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("毛玻璃效果", style = IosTheme.type.body.copy(fontSize = 14.5.sp))
+                        Text(stringResource(R.string.settings_glass_effect), style = IosTheme.type.body.copy(fontSize = 14.5.sp))
                         if (!glassSupported) {
                             Text(
-                                "当前系统不支持实时模糊，已自动使用实色",
+                                stringResource(R.string.settings_glass_unsupported),
                                 style = IosTheme.type.footnote.copy(fontSize = 12.sp),
                                 color = IosTheme.colors.secondaryLabel,
                                 modifier = Modifier.padding(top = 3.dp),
@@ -2575,7 +2597,7 @@ fun SettingsScreen(
 
         // ── 2. 阅读与浏览 ──
         if (page == SettingsPage.Reading) item("font-size") {
-            SectionTitle("字体大小")
+            SectionTitle(stringResource(R.string.settings_font_size))
             IosGroupCard {
                 FontScaleSettingCard(
                     fontScale = fontScale,
@@ -4208,12 +4230,12 @@ fun SettingsScreen(
                     if (devClickCount >= 7) {
                         devOptionsUnlocked = !devOptionsUnlocked
                         prefs.edit().putBoolean("dev_options_enabled", devOptionsUnlocked).apply()
-                        val msg = if (devOptionsUnlocked) "开发者选项已开启" else "开发者选项已隐藏"
+                        val msg = context.getString(if (devOptionsUnlocked) R.string.settings_dev_options_enabled else R.string.settings_dev_options_hidden)
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         devClickCount = 0
                     } else if (devClickCount >= 4) {
                         val remaining = 7 - devClickCount
-                        Toast.makeText(context, "再点击 $remaining 次开启开发者选项", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, context.getString(R.string.settings_dev_options_tap_more, remaining), Toast.LENGTH_SHORT).show()
                     }
                 }) {
                     SettingIconBadge(bgColor = Color(0xFFE8F3FF)) {
@@ -4221,7 +4243,7 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        "版本信息",
+                        stringResource(R.string.settings_version_info),
                         style = IosTheme.type.body.copy(fontSize = 16.sp, fontWeight = FontWeight.Medium),
                         modifier = Modifier.weight(1f),
                     )
@@ -4256,13 +4278,13 @@ fun SettingsScreen(
                             IosActivityIndicator(diameter = 14.dp)
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                "检查中...",
+                                stringResource(R.string.settings_checking_update),
                                 style = IosTheme.type.subheadline.copy(fontSize = 13.5.sp),
                                 color = IosTheme.colors.secondaryLabel,
                             )
                         } else {
                             Text(
-                                if (updateState.updateInfo != null) "可更新" else "已是最新",
+                                stringResource(if (updateState.updateInfo != null) R.string.settings_update_available else R.string.settings_up_to_date),
                                 style = IosTheme.type.subheadline.copy(fontSize = 13.5.sp),
                                 color = if (updateState.updateInfo != null) Color(0xFFFF3B30) else IosTheme.colors.secondaryLabel,
                             )
@@ -4277,7 +4299,7 @@ fun SettingsScreen(
 
                     // 3.3 开发者选项与诊断
                     SettingsEntryRow(
-                        title = "开发者选项与诊断",
+                        title = stringResource(R.string.settings_developer_options),
                         badgeColor = Color(0xFFF0F0F2),
                         onClick = onDiagnostics,
                     ) { SettingTerminalIcon(tint = Color(0xFF3A3A3C)) }
@@ -4290,7 +4312,7 @@ fun SettingsScreen(
             Spacer(Modifier.height(20.dp))
             IosGroupCard {
                 SettingsEntryRow(
-                    title = "导出诊断日志",
+                    title = stringResource(R.string.settings_export_diagnostics),
                     badgeColor = Color(0xFFE8F8F5),
                     onClick = { showDiagnosticsExportDialog = true },
                 ) { SettingExportLogIcon(tint = Color(0xFF00A884)) }
@@ -4318,7 +4340,7 @@ fun SettingsScreen(
                     SettingLogoutIcon(tint = Color(0xFFFF3B30))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "退出当前账号",
+                        text = stringResource(R.string.settings_logout),
                         style = IosTheme.type.body,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFFFF3B30),
@@ -4326,6 +4348,59 @@ fun SettingsScreen(
                 }
             }
             Spacer(Modifier.height(36.dp))
+        }
+    }
+
+    // 语言切换：持久化后重建 Activity，所有字符串资源按新语言重新读取。
+    if (showLanguageDialog) {
+        val currentLanguage = AppLocale.storedLanguage(context)
+        Dialog(onDismissRequest = { showLanguageDialog = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(IosTheme.colors.card, RoundedCornerShape(16.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    stringResource(R.string.settings_language),
+                    style = IosTheme.type.headline,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                listOf(
+                    AppLocale.SYSTEM to R.string.settings_language_system,
+                    AppLocale.ENGLISH to R.string.settings_language_english,
+                    AppLocale.CHINESE to R.string.settings_language_chinese,
+                ).forEach { (language, labelRes) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                showLanguageDialog = false
+                                if (language != currentLanguage) {
+                                    AppLocale.setLanguage(context, language)
+                                    context.findHostActivity()?.recreate()
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = language == currentLanguage,
+                            onClick = null,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(labelRes), style = IosTheme.type.body)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { showLanguageDialog = false }) {
+                        Text(stringResource(R.string.common_cancel), color = IosTheme.colors.secondaryLabel)
+                    }
+                }
+            }
         }
     }
 
@@ -5310,6 +5385,19 @@ private fun SettingExportLogIcon(tint: Color) {
             drawLine(tint, Offset(12f, 11f), Offset(12f, 17.5f), strokeWidth = 1.8f, cap = StrokeCap.Round)
             val arrow = Path().apply { moveTo(9.2f, 14.8f); lineTo(12f, 17.6f); lineTo(14.8f, 14.8f) }
             drawPath(arrow, tint, style = Stroke(1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+    }
+}
+
+@Composable
+private fun SettingLanguageIcon(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+            // 地球仪：外圈 + 经纬线
+            drawCircle(tint, radius = 8.5f, center = Offset(12f, 12f), style = Stroke(2f))
+            drawLine(tint, Offset(3.5f, 12f), Offset(20.5f, 12f), strokeWidth = 1.6f)
+            drawArc(tint, startAngle = -90f, sweepAngle = 180f, useCenter = false, topLeft = Offset(7.5f, 3.5f), size = Size(9f, 17f), style = Stroke(1.6f))
+            drawArc(tint, startAngle = 90f, sweepAngle = 180f, useCenter = false, topLeft = Offset(7.5f, 3.5f), size = Size(9f, 17f), style = Stroke(1.6f))
         }
     }
 }
@@ -6660,7 +6748,7 @@ private fun ThemeStudioContent(
                     ) {
                         Text(icon, fontSize = 14.sp)
                         Text(
-                            text = mode.label,
+                            text = stringResource(mode.labelRes),
                             style = IosTheme.type.subheadline.copy(fontSize = 13.5.sp),
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                             color = if (isSelected) currentSkin.colors.accent else currentSkin.colors.label,
@@ -6672,7 +6760,7 @@ private fun ThemeStudioContent(
 
         // ── 2. 精选主题陈列馆 ──
         Text(
-            text = "主题风格",
+            text = stringResource(R.string.settings_theme_style),
             style = IosTheme.type.footnote,
             color = currentSkin.colors.secondaryLabel,
             modifier = Modifier.padding(start = 4.dp, top = 4.dp),
@@ -6997,8 +7085,9 @@ private fun DraftCard(
             .replace(Regex("\\s+"), " ")
             .trim()
     }
+    val relativeTimeContext = LocalContext.current
     val timeText = remember(draft.createdAt) {
-        RelativeTime.format(draft.createdAt)
+        RelativeTime.format(relativeTimeContext, draft.createdAt)
     }
 
     Box(
@@ -12505,7 +12594,7 @@ private fun SavedTopicCard(
                     Text("读到第 $floor / $total 楼", style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel)
                     Spacer(Modifier.weight(1f))
                     Text(
-                        org.linuxdo.android.ui.format.RelativeTime.format(java.time.Instant.ofEpochMilli(entry.savedAt).toString()) + "暂存",
+                        stringResource(R.string.saved_topic_time, org.linuxdo.android.ui.format.RelativeTime.format(LocalContext.current, java.time.Instant.ofEpochMilli(entry.savedAt).toString())),
                         style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel,
                         maxLines = 1,
                     )
@@ -12651,11 +12740,11 @@ internal fun TopicSearchSheet(
                     Text(if (state.hits.isEmpty()) "搜索结果" else "已找到 ${state.hits.size}${if (state.hasMore) "+" else ""} 条结果",
                         style = IosTheme.type.caption, color = IosTheme.colors.secondaryLabel, modifier = Modifier.weight(1f))
                     Box {
-                        ReaderActionPill(state.order.label + " ▾", onClick = { focus.clearFocus(); keyboard?.hide(); sorting = true })
+                        ReaderActionPill(stringResource(state.order.labelRes) + " ▾", onClick = { focus.clearFocus(); keyboard?.hide(); sorting = true })
                         DropdownMenu(sorting, { sorting = false }, modifier = Modifier.background(IosTheme.colors.card)) {
                             org.linuxdo.android.data.SearchOrder.entries.forEach { order ->
                                 DropdownMenuItem(
-                                    text = { Text(order.label, style = IosTheme.type.body,
+                                    text = { Text(stringResource(order.labelRes), style = IosTheme.type.body,
                                         color = if (order == state.order) IosTheme.colors.accent else IosTheme.colors.label) },
                                     onClick = { sorting = false; onOrder(order) },
                                 )
@@ -12692,7 +12781,7 @@ internal fun TopicSearchSheet(
                                 Text(hit.username, style = IosTheme.type.footnote, fontWeight = FontWeight.SemiBold,
                                     color = IosTheme.colors.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 hit.createdAt?.takeIf { it.isNotBlank() }?.let {
-                                    Text(org.linuxdo.android.ui.format.RelativeTime.format(it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                                    Text(org.linuxdo.android.ui.format.RelativeTime.format(LocalContext.current, it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
                                 }
                             }
                             Text("#${hit.postNumber}", style = IosTheme.type.footnote, color = IosTheme.colors.accent,
@@ -13028,7 +13117,7 @@ fun PendingPostsScreen(
                 )
                 previewItem.createdAt?.let {
                     Spacer(Modifier.width(8.dp))
-                    Text(RelativeTime.format(it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                    Text(RelativeTime.format(LocalContext.current, it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
                 }
             }
             Column(
@@ -13253,7 +13342,7 @@ fun PendingPostsScreen(
                             }
                             Spacer(Modifier.weight(1f))
                             item.createdAt?.let {
-                                Text(RelativeTime.format(it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
+                                Text(RelativeTime.format(LocalContext.current, it), style = IosTheme.type.caption, color = IosTheme.colors.tertiaryLabel)
                             }
                         }
                         if (item.title.isNotBlank()) {

@@ -207,7 +207,11 @@ data class LoginUiState(
     val savedPassword: String = "",
     val rememberPassword: Boolean = false,
 )
-enum class ThemeMode(val label: String) { System("跟随系统"), Light("浅色"), Dark("深色") }
+enum class ThemeMode(@androidx.annotation.StringRes val labelRes: Int) {
+    System(org.linuxdo.android.R.string.theme_system),
+    Light(org.linuxdo.android.R.string.theme_light),
+    Dark(org.linuxdo.android.R.string.theme_dark),
+}
 
 enum class UnreadDotPosition(val id: String, val label: String) {
     Avatar("avatar", "显示在头像上"),
@@ -2337,7 +2341,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (latestState.items.isEmpty() && isTransientTimeoutError(latestState.error) &&
                             !latestState.refreshing && !latestState.initialLoading && !latestState.loadingMore
                         ) {
-                            diagnostics.log("回前台检测到 ${resumeFeed.label} 仍为空且上次连接超时，自动重拉首页")
+                            diagnostics.log("回前台检测到 ${getApplication<Application>().getString(resumeFeed.labelRes)} 仍为空且上次连接超时，自动重拉首页")
                             loadFeed(resumeFeed, page = 0, pullRefresh = false)
                         }
                     }
@@ -6967,7 +6971,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (_notificationFilter.value == target) {
                     _profile.update { it + (ProfileSection.Notifications to fresh) }
                 }
-                diagnostics.log("已预取通知分类: ${target.label}")
+                diagnostics.log("已预取通知分类: ${getApplication<Application>().getString(target.labelRes)}")
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -12464,16 +12468,17 @@ fun openTopicSearch(topicId: Long, title: String) {
             }
         } catch (error: HttpStatusException) {
             if (requestScopeGeneration != accountScopeGeneration) return
+            val appContext = getApplication<Application>()
             val msg = if (error.status == 403 && (_state.value.username == null || (feed == HomeFeedType.Unread || feed == HomeFeedType.Posted))) {
-                "请先登录账号后查看${feed.label}"
+                appContext.getString(org.linuxdo.android.R.string.feed_login_required, appContext.getString(feed.labelRes))
             } else {
-                error.message ?: "加载失败 (HTTP ${error.status})"
+                error.message ?: appContext.getString(org.linuxdo.android.R.string.feed_load_failed, error.status)
             }
-            diagnostics.log("加载 ${feed.label} 失败: $msg")
+            diagnostics.log("加载 ${feed.name} 失败: $msg")
             settleFeedLoading(feed, msg, isLoadMore = page > 0)
         } catch (error: Exception) {
             if (requestScopeGeneration != accountScopeGeneration) return
-            diagnostics.log("加载 ${feed.label} 异常: ${error.message}")
+            diagnostics.log("加载 ${feed.name} 异常: ${error.message}")
             settleFeedLoading(feed, error.message ?: error.javaClass.simpleName, isLoadMore = page > 0)
         } finally {
             loadingFeeds.remove(feed, requestScopeGeneration)

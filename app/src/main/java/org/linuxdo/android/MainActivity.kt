@@ -1,5 +1,6 @@
 package org.linuxdo.android
 
+import android.content.Context
 import android.content.Intent
 import android.content.ClipboardManager
 import android.os.Bundle
@@ -24,6 +25,10 @@ class MainActivity : ComponentActivity() {
     private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var clipboardListenerGeneration = 0
     private var clipboardResumed = false
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocale.wrap(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
