@@ -251,7 +251,9 @@ class AppContainer(context: Context) {
                 pendingForegroundTurnstileReason = "后台出口切换回前台"
             }
             // 当开启/关闭 VPN、系统代理、旁路由 Fake-IP 让行或物理绕过网卡改变时，通知协调器刷新代次并同步重置 Gecko TRR
-            dohCoordinator.refresh()
+            if (!networkMonitor.isNetworkTransitionWindowActive(postSwitchGraceMs = 0L)) {
+                dohCoordinator.refresh()
+            }
             updateWebViewProxyState()
         }
         dohCoordinator.startSmartRouteMonitoring()
@@ -450,6 +452,17 @@ class AppContainer(context: Context) {
         browser.onVerifyFallbackToSystemProxyOrVpn = { reason ->
             fallbackVerificationToActiveProxyOrVpn(reason)
         }
+        browser.onClearanceRotatedResetConnections = {
+            runCatching { dohCoordinator.currentClient.connectionPool.evictAll() }
+        }
+        browser.onPublicSitekeyInvalidatedOrMissing = { reason ->
+            if (containerInitialized) {
+                topicRepository.scheduleIsolatedPublicSitekeyRefreshIfNeeded(
+                    reason = reason,
+                    forceImmediate = reason.startsWith("config_error:"),
+                )
+            }
+        }
         DohTransport.onVpnBypassDenied = { networkMonitor.noteVpnBypassRejected() }
         sessionStore.onDeferredSessionDeletion = { generation, sentTokenHash, source, path ->
             topicRepository.scheduleDeferredSessionVerification(generation, sentTokenHash, source, path)
@@ -469,9 +482,11 @@ class AppContainer(context: Context) {
             diagnostics.log("网络链路: 默认网络已切换，回收连接")
             sessionStore.clearChallengedClearances()
             anycastPool.clearStickyWinner()
+            anycastPool.clearDohAlignedIps()
             dohCoordinator.onDefaultNetworkSwitched("默认网络切换")
             dohCoordinator.refreshAnycastOnNetworkChange()
             updateWebViewProxyState()
+            topicRepository.onNetworkRouteChangedForSitekeyProbe()
             if (sessionStore.isAppInForeground()) {
                 pendingForegroundTurnstileReason = null
                 browser.schedulePostNetworkSwitchTurnstileRefresh("默认网络切换")
@@ -600,9 +615,11 @@ class AppContainer(context: Context) {
                 diagnostics.log("网络链路: 后台 ${idleMs / 1_000L} 秒后回前台（$resumeReason），全链路重建并轻量预签")
                 sessionStore.clearChallengedClearances()
                 anycastPool.clearStickyWinner()
+                anycastPool.clearDohAlignedIps()
                 dohCoordinator.onDefaultNetworkSwitched(resumeReason)
                 dohCoordinator.refreshAnycastOnNetworkChange()
                 updateWebViewProxyState()
+                topicRepository.onNetworkRouteChangedForSitekeyProbe()
                 browser.schedulePostNetworkSwitchTurnstileRefresh(resumeReason)
             }
             idleMs >= STALE_CONNECTION_IDLE_MS -> {
@@ -616,7 +633,7 @@ class AppContainer(context: Context) {
                 dohCoordinator.onForegroundResumedAfterIdle(idleMs)
                 updateWebViewProxyState()
                 if (pendingReason != null || idleMs >= LONG_BACKGROUND_TURNSTILE_REFRESH_MS) {
-                    browser.schedulePostNetworkSwitchTurnstileRefresh(pendingReason ?: "后台久置回前台")
+                    browser.schedulePostNetworkSwitchTurnstileRefresh(pendingReason ?: "后台久置回前台", routeSwitched = pendingReason != null)
                 }
             }
             pendingReason != null -> {
@@ -641,6 +658,34 @@ class AppContainer(context: Context) {
             sessionStore = sessionStore,
             fallbackTransportProvider = { transport(NetworkPath.WEBVIEW) },
             httpClientProvider = { httpClient },
+            preclearanceWaiter = { timeoutMs ->
+                if (timeoutMs <= 0L) {
+                    if (browser.hasActiveNetworkSwitchPreclearance() ||
+                        networkMonitor.isNetworkTransitionWindowActive(postSwitchGraceMs = 0L)
+                    ) {
+                        org.linuxdo.android.net.BrowserSession.PreclearanceWaitOutcome.FAILED_OR_TIMEOUT
+                    } else {
+                        org.linuxdo.android.net.BrowserSession.PreclearanceWaitOutcome.NONE
+                    }
+                } else {
+                    val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
+                    while (!browser.hasActiveNetworkSwitchPreclearance() &&
+                        networkMonitor.isNetworkTransitionWindowActive(postSwitchGraceMs = 0L)
+                    ) {
+                        val remain = deadline - android.os.SystemClock.elapsedRealtime()
+                        if (remain <= 0L) break
+                        kotlinx.coroutines.delay(minOf(200L, remain))
+                    }
+                    val remainBudget = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                    if (remainBudget <= 0L &&
+                        (browser.hasActiveNetworkSwitchPreclearance() || networkMonitor.isNetworkTransitionWindowActive(postSwitchGraceMs = 0L))
+                    ) {
+                        org.linuxdo.android.net.BrowserSession.PreclearanceWaitOutcome.FAILED_OR_TIMEOUT
+                    } else {
+                        browser.awaitActiveNetworkSwitchPreclearance(remainBudget)
+                    }
+                }
+            },
         )
     }
     /**

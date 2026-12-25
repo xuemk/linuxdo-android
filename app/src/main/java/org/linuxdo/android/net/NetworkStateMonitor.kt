@@ -125,8 +125,7 @@ class NetworkStateMonitor(
             }
             if (octets.size == 16) {
                 val o0 = octets[0].toInt() and 0xFF
-                val o1 = octets[1].toInt() and 0xFF
-                return o0 == 0xFC && (o1 and 0xC0) == 0x00
+                return (o0 and 0xFE) == 0xFC
             }
             return false
         }
@@ -283,41 +282,48 @@ class NetworkStateMonitor(
     }
 
     private val defaultNetworkChangedTask = Runnable {
-        networkDebouncePendingUntilElapsed = 0L
-        val cm = connectivity
-        val currentDefaultHandle = lastDefaultNetwork?.networkHandle
-            ?: runCatching { cm?.activeNetwork?.networkHandle }.getOrNull()
-            ?: 0L
-        val forceOverProxy = forceOverProxyProvider()
-        val currentState = detect()
-        val currentBypassPhysHandle = if (currentState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)) {
-            currentState.physicalNetworkHandle
-        } else {
-            0L
-        }
+        try {
+            val cm = connectivity
+            val currentDefaultHandle = lastDefaultNetwork?.networkHandle
+                ?: runCatching { cm?.activeNetwork?.networkHandle }.getOrNull()
+                ?: 0L
+            val forceOverProxy = forceOverProxyProvider()
+            val currentState = detect()
+            val currentBypassPhysHandle = if (currentState.shouldBypassVpnWithPhysicalNetwork(forceOverProxy)) {
+                currentState.physicalNetworkHandle
+            } else {
+                0L
+            }
 
-        if (currentDefaultHandle != 0L &&
-            currentDefaultHandle == settledDefaultNetworkHandle &&
-            currentBypassPhysHandle == settledBypassPhysicalHandle
-        ) {
-            NetDiagnostics.log("网络链路: 默认网络 2s 内已回切原链路(handle=$currentDefaultHandle)，忽略瞬态抖动")
-            return@Runnable
-        }
+            if (currentDefaultHandle != 0L &&
+                currentDefaultHandle == settledDefaultNetworkHandle &&
+                currentBypassPhysHandle == settledBypassPhysicalHandle
+            ) {
+                NetDiagnostics.log("网络链路: 默认网络 2s 内已回切原链路(handle=$currentDefaultHandle)，忽略瞬态抖动")
+                return@Runnable
+            }
 
-        if (currentBypassPhysHandle != 0L && currentBypassPhysHandle == settledBypassPhysicalHandle) {
+            if (currentBypassPhysHandle != 0L && currentBypassPhysHandle == settledBypassPhysicalHandle) {
+                settledDefaultNetworkHandle = currentDefaultHandle
+                syncProcessNetworkBinding(forceOverProxy)
+                NetDiagnostics.log("网络链路: 物理绕过网卡未变(phys=$currentBypassPhysHandle)，忽略虚拟网络波动")
+                return@Runnable
+            }
+
             settledDefaultNetworkHandle = currentDefaultHandle
-            syncProcessNetworkBinding(forceOverProxy)
-            NetDiagnostics.log("网络链路: 物理绕过网卡未变(phys=$currentBypassPhysHandle)，忽略虚拟网络波动")
-            return@Runnable
+            settledBypassPhysicalHandle = currentBypassPhysHandle
+            lastConfirmedSwitchAtElapsed = SystemClock.elapsedRealtime()
+            Log.i(TAG, "默认网络已稳定切换(2s防抖后): handle=$currentDefaultHandle, bypassPhys=$currentBypassPhysHandle")
+            NetDiagnostics.log("网络链路: 默认网络 2s 防抖确认切换(handle=$currentDefaultHandle, bypassPhys=$currentBypassPhysHandle)")
+            synchronized(fakeIpLock) {
+                upstreamFakeIpDetected = false
+                consecutiveFakeIpPublic = 0
+            }
+            probeUpstreamFakeIpAsync(force = true)
+            onDefaultNetworkChanged?.invoke()
+        } finally {
+            networkDebouncePendingUntilElapsed = 0L
         }
-
-        settledDefaultNetworkHandle = currentDefaultHandle
-        settledBypassPhysicalHandle = currentBypassPhysHandle
-        lastConfirmedSwitchAtElapsed = SystemClock.elapsedRealtime()
-        Log.i(TAG, "默认网络已稳定切换(2s防抖后): handle=$currentDefaultHandle, bypassPhys=$currentBypassPhysHandle")
-        NetDiagnostics.log("网络链路: 默认网络 2s 防抖确认切换(handle=$currentDefaultHandle, bypassPhys=$currentBypassPhysHandle)")
-        probeUpstreamFakeIpAsync(force = true)
-        onDefaultNetworkChanged?.invoke()
     }
 
     private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -476,6 +482,10 @@ class NetworkStateMonitor(
         NetDiagnostics.log(
             "网络链路: 回前台核对发现后台期间默认网络已切换($oldHandle -> $currentDefaultHandle, bypassPhys=$currentBypassPhysHandle)",
         )
+        synchronized(fakeIpLock) {
+            upstreamFakeIpDetected = false
+            consecutiveFakeIpPublic = 0
+        }
         probeUpstreamFakeIpAsync(force = true)
         return ForegroundReconcileResult(defaultNetworkChanged = true, routeStateChanged = routeStateChanged)
     }
@@ -835,6 +845,7 @@ class NetworkStateMonitor(
             message = msg,
         )
         scheduleRefresh(immediate = true)
+        probeUpstreamFakeIpAsync(force = true)
     }
 
     @Synchronized

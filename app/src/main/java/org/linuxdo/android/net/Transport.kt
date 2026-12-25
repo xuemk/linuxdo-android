@@ -23,6 +23,10 @@ data class TransportResult(
     val sentSessionTokenHash: String? = null,
     /** 响应抵达时的系统单调时钟（elapsedRealtime）；0 表示未采集。 */
     val receivedAtElapsedMs: Long = 0L,
+    /** 请求发出时所携带 cf_clearance 对应的 SessionStore 代际号；0 表示未携带或隔离探测。 */
+    val sentClearanceGeneration: Long = 0L,
+    /** SharedHttp 拦截器是否已按本次响应调用过一次 noteClearanceChallenged，避免上层重复累加计数。 */
+    val clearanceChallengedNoted: Boolean = false,
 )
 
 interface Transport {
@@ -256,8 +260,14 @@ object ChallengeDetector {
         // 1. 最权威标志: CF 挑战专用响应头
         if (mitigatedHeader?.contains("challenge", ignoreCase = true) == true) return true
         if (status != 403 && status != 503) return false
-        // 排除普通的 BAD CSRF 响应 (Discourse 自身的业务 403，绝非 CF 盾)
+        // 排除普通的 BAD CSRF 与 Discourse 自身 JSON 业务 403 响应（例如无权限访问私有版块/私信，绝非 CF 盾）
         if (body.contains("BAD CSRF", ignoreCase = true)) return false
+        val trimmedHead = body.trimStart().take(4_000)
+        if (trimmedHead.startsWith("{") &&
+            (trimmedHead.contains("\"error_type\"") || trimmedHead.contains("\"errors\""))
+        ) {
+            return false
+        }
         val head = body.take(4_000)
         return head.contains("challenge-platform") ||
             head.contains("Just a moment", ignoreCase = true) ||

@@ -44,11 +44,44 @@
   }
   const port = browser.runtime.connectNative("linuxdoAuth");
   const page = window.wrappedJSObject;
+  let preclearanceLoading = false;
+  let preclearanceWidgetId = null;
+  let lastTurnstileInteractiveEvent = "";
   const callbackNames = [
     "onHcaptchaPass", "onAuthResult", "onAuthAborted", "onDiagnostic",
     "onChallengeOriginReached", "onChallengeNavigating", "onTurnstileProbe",
-    "onPreclearanceEvent"
+    "onPreclearanceEvent", "onTurnstileChallengeSignal"
   ];
+
+  // 在 document_start 最早期抢先监听 Cloudflare Turnstile iframe postMessage，精准区分静默算力等待与真实需点选交互。
+  if (isMainForumOrigin) {
+    window.addEventListener("message", event => {
+      try {
+        if (!event || event.origin !== "https://challenges.cloudflare.com") return;
+        let data = event.data;
+        if (typeof data === "string") {
+          if (!data.startsWith("{") || data.length > 4096) return;
+          data = JSON.parse(data);
+        }
+        if (!data || typeof data !== "object") return;
+        const evName = typeof data.event === "string" ? data.event : "";
+        const source = typeof data.source === "string" ? data.source : "";
+        const widgetId = data.widgetId == null ? "" : String(data.widgetId);
+        if (!evName || (source !== "cloudflare-challenge" && !widgetId)) return;
+        // 排除自身注入的 Preclearance 辅助 widget，它由 before-interactive-callback 独立汇报。
+        if (preclearanceWidgetId !== null && widgetId && String(preclearanceWidgetId) === widgetId) return;
+        if (evName !== "interactiveBegin" && evName !== "interactiveTimeout") return;
+        const sigKey = `${widgetId}:${evName}`;
+        if (sigKey === lastTurnstileInteractiveEvent) return;
+        lastTurnstileInteractiveEvent = sigKey;
+        port.postMessage({
+          type: "callback",
+          name: "onTurnstileChallengeSignal",
+          payload: JSON.stringify({ event: evName, widgetId })
+        });
+      } catch (_) {}
+    }, true);
+  }
 
   function installPageBridge() {
     if (!isMainForumOrigin) return;
@@ -592,13 +625,11 @@
     return publish();
   }
 
-  let preclearanceLoading = false;
-  let preclearanceWidgetId = null;
-
   function stopPreclearanceAssist() {
     const widgetId = preclearanceWidgetId;
     preclearanceWidgetId = null;
     preclearanceLoading = false;
+    lastTurnstileInteractiveEvent = "";
     try {
       if (widgetId !== null && page && page.turnstile && typeof page.turnstile.remove === "function") {
         page.turnstile.remove(widgetId);

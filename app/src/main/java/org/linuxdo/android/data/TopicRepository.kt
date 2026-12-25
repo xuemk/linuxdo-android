@@ -453,6 +453,7 @@ class TopicRepository(
     private val sessionStore: SessionStore? = null,
     private val fallbackTransportProvider: (() -> Transport)? = null,
     private val httpClientProvider: (() -> OkHttpClient)? = null,
+    private val preclearanceWaiter: (suspend (Long) -> org.linuxdo.android.net.BrowserSession.PreclearanceWaitOutcome)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val csrfGate = Mutex()
@@ -462,6 +463,8 @@ class TopicRepository(
     private var nextPollingConfigAttemptAt = 0L
     private val deferredSessionVerifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deferredSessionVerifyInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val sitekeyProbeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var nextSitekeyProbeAllowedAtElapsed = 0L
     @Volatile private var lastDeferredSessionVerifyTokenHash: String? = null
     @Volatile private var lastDeferredSessionVerifyAt = 0L
     // 双轨调度器 (策略二)：getSemaphore, postGate 及滑动窗口限流器全部位于 companion object，全进程单例共享
@@ -469,6 +472,88 @@ class TopicRepository(
     init {
         sessionStore?.let { store ->
             restoreRateLimitCooldown(store, diagnostics)
+        }
+    }
+
+    /** 切网/切换出口后允许处于失败退避期的公开 sitekey 回捞提前重试（保留 5s 防连闪）。 */
+    fun onNetworkRouteChangedForSitekeyProbe() {
+        val earliest = SystemClock.elapsedRealtime() + 5_000L
+        if (nextSitekeyProbeAllowedAtElapsed > earliest) {
+            nextSitekeyProbeAllowedAtElapsed = earliest
+        }
+    }
+
+    /**
+     * 隔离式匿名页（GET /login）公开 Turnstile sitekey 低频回捞：
+     * - 仅剥离 _t / _forum_session / _rt 登录 Cookie，保留当前健康 cf_clearance 降低撞盾率；
+     * - 完全跳过全局 403/429 判废与 CookieJar 回写，绝不反向污染正常登录会话；
+     * - 成功提取后自然进入 24h 软有效周期；失败/撞盾只记 2 小时短退避（切网可提前恢复）。
+     */
+    fun scheduleIsolatedPublicSitekeyRefreshIfNeeded(reason: String, forceImmediate: Boolean = false) {
+        val store = sessionStore ?: return
+        val clientProvider = httpClientProvider ?: return
+        if (!store.needsPublicTurnstileSitekeyRefresh()) return
+        val now = SystemClock.elapsedRealtime()
+        if (!forceImmediate && now < nextSitekeyProbeAllowedAtElapsed) return
+        if (store.sessionChanging || isRateLimitCoolingDown() || store.isClearanceRecoveryInProgress()) return
+        if (!sitekeyProbeInFlight.compareAndSet(false, true)) return
+
+        deferredSessionVerifyScope.launch {
+            try {
+                if (store.sessionChanging || !store.needsPublicTurnstileSitekeyRefresh()) return@launch
+                if (isRateLimitCoolingDown() || store.isClearanceRecoveryInProgress()) return@launch
+                val probeClient = clientProvider().newBuilder()
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .retryOnConnectionFailure(false)
+                    .connectTimeout(8, TimeUnit.SECONDS)
+                    .readTimeout(8, TimeUnit.SECONDS)
+                    .build()
+                val req = Request.Builder()
+                    .url("${Config.BASE_URL}/login")
+                    .tag(
+                        ActiveSessionRequest::class.java,
+                        ActiveSessionRequest(
+                            generation = store.sessionGeneration,
+                            isIsolatedPublicHtmlProbe = true,
+                        ),
+                    )
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                    .header("Cache-Control", "no-cache")
+                    .build()
+                val (code, html) = probeClient.newCall(req).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+                val extracted = if (code in 200..299 && html.isNotBlank() && !html.contains("_cf_chl_opt")) {
+                    runCatching { extractPublicTurnstileSitekey(Jsoup.parse(html, Config.BASE_URL)) }.getOrNull()
+                } else {
+                    null
+                }
+                if (!extracted.isNullOrBlank() && store.savePublicTurnstileSitekey(extracted, "匿名登录页隔离回捞($reason)")) {
+                    nextSitekeyProbeAllowedAtElapsed = 0L
+                    diagnostics.logThrottled(
+                        "sitekey-isolated-ok",
+                        "[Turnstile配置] 匿名页隔离回捞成功更新 sitekey (${extracted.take(10)}…, 来源=$reason)",
+                    )
+                } else {
+                    nextSitekeyProbeAllowedAtElapsed = SystemClock.elapsedRealtime() + 2 * 3_600_000L
+                    diagnostics.logThrottled(
+                        "sitekey-isolated-miss",
+                        "[Turnstile配置] 隔离回捞未获取到 sitekey (HTTP=$code, 来源=$reason)，2小时后或切网重试",
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                nextSitekeyProbeAllowedAtElapsed = SystemClock.elapsedRealtime() + 2 * 3_600_000L
+                diagnostics.logThrottled(
+                    "sitekey-isolated-err",
+                    "[Turnstile配置] 隔离回捞异常 (${error.javaClass.simpleName}, 来源=$reason)，2小时后或切网重试",
+                )
+            } finally {
+                sitekeyProbeInFlight.set(false)
+            }
         }
     }
 
@@ -719,9 +804,21 @@ class TopicRepository(
         }
     }
 
-    private fun noteRequestClearanceChallenged(value: String, path: String) {
+    private fun noteRequestClearanceChallenged(
+        value: String,
+        path: String,
+        usedGeneration: Long = -1L,
+        bypassFreshGrace: Boolean = false,
+    ) {
         val url = Config.BASE_URL.toHttpUrl().resolve(path) ?: return
-        sessionStore?.noteClearanceChallenged(value, host = url.host, source = "request ${url.host}${url.encodedPath}")
+        sessionStore?.noteClearanceChallenged(
+            value,
+            host = url.host,
+            source = "request ${url.host}${url.encodedPath}",
+            usedGeneration = usedGeneration,
+            cfVerified = true,
+            bypassFreshGrace = bypassFreshGrace,
+        )
     }
 
     /** 授权成功后的数据请求若仅被短暂调度冷却拦住，等待一次即可，无需再次授权。 */
@@ -1386,10 +1483,12 @@ class TopicRepository(
      * 绝不抛异常打断用户正常阅读。
      */
     private var timingsCooldownUntil = 0L
+    @Volatile private var timingsPreclearanceDiscardUntil = 0L
 
     fun readTimingsCooldownRemainingMs(): Long = maxOf(
         rateLimitRemainingMs(),
         timingsCooldownUntil - SystemClock.elapsedRealtime(),
+        timingsPreclearanceDiscardUntil - SystemClock.elapsedRealtime(),
         backgroundChallengeQuietRemainingMs(),
         0L,
     )
@@ -1678,6 +1777,18 @@ class TopicRepository(
                 ) return@launch
                 if (SystemClock.elapsedRealtime() < pvCooldownUntilElapsed) return@launch
                 if (isTopicPageviewReported(dedupKey)) return@launch
+                if (preclearanceWaiter?.invoke(15_000L) ==
+                    org.linuxdo.android.net.BrowserSession.PreclearanceWaitOutcome.FAILED_OR_TIMEOUT
+                ) {
+                    diagnostics.logThrottled(
+                        "pv-preclearance-drop",
+                        "[诊断] 话题浏览信标让行切网预签超时，静默丢弃避免撞 403 (话题 $topicId)",
+                    )
+                    return@launch
+                }
+                if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
+                    return@launch
+                }
 
                 val topicUrl = "${Config.BASE_URL}/t/topic/$topicId"
                 val payload = org.json.JSONObject()
@@ -1820,7 +1931,26 @@ class TopicRepository(
             return false
         }
 
+        suspend fun yieldToSwitchPreclearanceIfNeeded(dropMessage: String): Boolean {
+            val waitBudgetMs = if (allowLongZoneWait()) 15_000L else 0L
+            val outcome = preclearanceWaiter?.invoke(waitBudgetMs)
+                ?: org.linuxdo.android.net.BrowserSession.PreclearanceWaitOutcome.NONE
+            ensureReadingActive()
+            if (outcome == org.linuxdo.android.net.BrowserSession.PreclearanceWaitOutcome.FAILED_OR_TIMEOUT) {
+                timingsPreclearanceDiscardUntil = SystemClock.elapsedRealtime() + 10_000L
+                diagnostics.logThrottled("timings-preclearance-drop", dropMessage)
+                return false
+            }
+            return true
+        }
+
         try {
+            if (!yieldToSwitchPreclearanceIfNeeded(
+                    "[诊断] 阅读进度礼让切网预签超时或未换新票，丢弃本次上报免撞 403 (话题 $topicId)",
+                )
+            ) {
+                return false
+            }
             val topicTime = topicTimeMs.coerceAtMost(MAX_TOPIC_TIME_MS)
             // Rails 的嵌套参数写法:timings[楼层号]=停留毫秒数。JSON body 在这个端点上不被认。
             val form = buildString {
@@ -1919,6 +2049,13 @@ class TopicRepository(
                     return false
                 }
                 delay(minOf(zoneWait, 1_000L))
+            }
+
+            if (!yieldToSwitchPreclearanceIfNeeded(
+                    "[诊断] 阅读进度排队期间遇切网预签未完成，丢弃本次上报免撞 403 (话题 $topicId)",
+                )
+            ) {
+                return false
             }
 
             val queuedAt = SystemClock.elapsedRealtime()
@@ -2037,11 +2174,29 @@ class TopicRepository(
                 var revalidated = false
                 while (failureResult.challenged && !revalidated) {
                     // Gecko 补签只更新共享 Cookie，不代表系统 WebView 已具备同源 fetch 环境。
-                    val cleared = if (!staleReplayed && isCarriedClearanceStale(failureResult.sentClearanceFp)) {
+                    val edgeGrace = !staleReplayed &&
+                        sessionStore?.isInFreshClearanceEdgeGrace(
+                            failureResult.sentClearanceFp,
+                            failureResult.sentClearanceGeneration,
+                        ) == true
+                    val cleared = if (!staleReplayed && (edgeGrace || isCarriedClearanceStale(failureResult.sentClearanceFp))) {
                         staleReplayed = true
-                        diagnostics.log("阅读进度携带过期 cf_clearance 撞盾(sent=${failureResult.sentClearanceFp})，直接换新值重试 ${primaryTransport.name}")
+                        if (edgeGrace) {
+                            diagnostics.log("阅读进度新票据同代际保护窗内首次 403 缓冲重放(sent=${failureResult.sentClearanceFp})")
+                            delay(350L)
+                        } else {
+                            diagnostics.log("阅读进度携带过期 cf_clearance 撞盾(sent=${failureResult.sentClearanceFp})，直接换新值重试 ${primaryTransport.name}")
+                        }
                         true
                     } else {
+                        if (staleReplayed) {
+                            noteRequestClearanceChallenged(
+                                failureResult.sentClearanceFp,
+                                "/topics/timings",
+                                failureResult.sentClearanceGeneration,
+                                bypassFreshGrace = true,
+                            )
+                        }
                         if (staleReplayed && isRateLimitCoolingDown()) return false
                         revalidated = true
                         diagnostics.log("阅读进度遭遇 Cloudflare 挑战，静默补签后重试 ${primaryTransport.name}")
@@ -2276,6 +2431,10 @@ class TopicRepository(
         sessionStore?.saveCdnConfig(config.cdnUrl, config.s3CdnUrl, config.s3BaseUrl)
         config.publicTurnstileSitekey?.let { sitekey ->
             sessionStore?.savePublicTurnstileSitekey(sitekey, "首页预加载HTML")
+        } ?: run {
+            if (sessionStore?.needsPublicTurnstileSitekeyRefresh() == true) {
+                scheduleIsolatedPublicSitekeyRefreshIfNeeded("首页未含sitekey")
+            }
         }
         if (!config.currentUsername.isNullOrBlank() && config.gamificationScore != null) {
             saveCachedGamificationScore(config.currentUsername, config.gamificationScore)
@@ -3612,6 +3771,7 @@ class TopicRepository(
         val dataString = JsonObject(dataMap).toString()
 
         suspend fun doSave(seq: Long): Long {
+            preclearanceWaiter?.invoke(6_000L)
             val payload = JsonObject(
                 mapOf(
                     "draft_key" to JsonPrimitive(draftKey),
@@ -3832,7 +3992,9 @@ class TopicRepository(
             }
             if (result.challenged) {
                 clearCachedCsrfToken()
-                noteRequestClearanceChallenged(result.sentClearanceFp, "/uploads.json")
+                if (!result.clearanceChallengedNoted) {
+                    noteRequestClearanceChallenged(result.sentClearanceFp, "/uploads.json", result.sentClearanceGeneration)
+                }
                 // 对齐 v1.3.1：撞盾先静默过盾，连 CSRF 一起重取后重传一次。
                 if (!revalidated && sessionStore?.sessionChanging != true && !isRateLimitCoolingDown() &&
                     transportProvider().revalidate("/uploads.json", result.sentClearanceFp, requestHost = Config.HOST)
@@ -4165,18 +4327,36 @@ class TopicRepository(
             }
             if (result.challenged || (result.status == 403 && ChallengeDetector.isChallenge(result.status, "", result.body))) {
                 if (requestHost(path) != Config.HOST) {
-                    noteRequestClearanceChallenged(result.sentClearanceFp, path)
+                    if (!result.clearanceChallengedNoted) {
+                        noteRequestClearanceChallenged(result.sentClearanceFp, path, result.sentClearanceGeneration)
+                    }
                     throw HttpStatusException(result.status, "子站安全验证未通过，请稍后重试", result.retryAfterSeconds)
                 }
                 clearCachedCsrfToken()
-                // 换值重放只占自己的一次机会，不占静默补签：换上的值同样被挑战时，下一轮仍会走 revalidate。
-                if (!staleReplayed && !revalidated && isCarriedClearanceStale(result.sentClearanceFp)) {
-                    diagnostics.log("写请求携带过期 cf_clearance 撞盾(sent=${result.sentClearanceFp})，直接换新值并重取 CSRF 重放: $path")
+                // 换值重放与同代际 8s 边缘首次 403 缓冲重放只占自己一次机会，不占静默补签。
+                val edgeGrace = !staleReplayed && !revalidated &&
+                    sessionStore?.isInFreshClearanceEdgeGrace(result.sentClearanceFp, result.sentClearanceGeneration) == true
+                if (!staleReplayed && !revalidated && (edgeGrace || isCarriedClearanceStale(result.sentClearanceFp))) {
                     staleReplayed = true
                     csrfRefreshed = true
+                    if (edgeGrace) {
+                        diagnostics.log("写请求新票同代际首次边缘 403 缓冲重放(sent=${result.sentClearanceFp}): $path")
+                        delay(350L)
+                    } else {
+                        diagnostics.log("写请求携带过期 cf_clearance 撞盾(sent=${result.sentClearanceFp})，直接换新值并重取 CSRF 重放: $path")
+                    }
                     continue
                 }
-                noteRequestClearanceChallenged(result.sentClearanceFp, path)
+                if (staleReplayed) {
+                    noteRequestClearanceChallenged(
+                        result.sentClearanceFp,
+                        path,
+                        result.sentClearanceGeneration,
+                        bypassFreshGrace = true,
+                    )
+                } else if (!result.clearanceChallengedNoted) {
+                    noteRequestClearanceChallenged(result.sentClearanceFp, path, result.sentClearanceGeneration)
+                }
                 // 对齐 v1.3.1：先静默过盾再连 CSRF 一起重发一次。CF 挑战在边缘拦截，源站没收到，重放安全。
                 // 不能在这里删 cf_clearance：删了之后所有请求都必然撞盾，静默过盾也失去了可续的凭据。
                 // clearChallenge 最长要等 30 秒，绝不能占着 postGate 等。
@@ -7158,7 +7338,6 @@ class TopicRepository(
                     }
                     if (!isMainSite && result.status == 429) {
                         val challenged = result.challenged || ChallengeDetector.isChallenge429(result.status, result.cfMitigated, result.body)
-                        if (challenged) noteRequestClearanceChallenged(result.sentClearanceFp, path)
                         probeSettled = true
                         throw enterRateLimitCooldown(
                             path = path,
@@ -7170,17 +7349,38 @@ class TopicRepository(
                         )
                     }
                     if (!isMainSite && result.challenged) {
-                        noteRequestClearanceChallenged(result.sentClearanceFp, path)
+                        if (!result.clearanceChallengedNoted) {
+                            noteRequestClearanceChallenged(result.sentClearanceFp, path, result.sentClearanceGeneration)
+                        }
                         throw HttpStatusException(result.status, "子站安全验证未通过，请稍后重试", result.retryAfterSeconds)
                     }
                     when {
                         result.challenged -> {
-                            if (retryAllowed && !staleReplayed && isCarriedClearanceStale(result.sentClearanceFp)) {
+                            val edgeGrace = retryAllowed && !staleReplayed &&
+                                sessionStore?.isInFreshClearanceEdgeGrace(
+                                    result.sentClearanceFp,
+                                    result.sentClearanceGeneration,
+                                ) == true
+                            if (retryAllowed && !staleReplayed && (edgeGrace || isCarriedClearanceStale(result.sentClearanceFp))) {
                                 staleReplayed = true
-                                diagnostics.log("检测到携带过期 cf_clearance 撞盾(sent=${result.sentClearanceFp})，跳过 WebView 直接换新值重放: $path")
+                                if (edgeGrace) {
+                                    diagnostics.log("新票据同代际保护窗内首次 403 边缘缓冲重放(sent=${result.sentClearanceFp}): $path")
+                                    delay(350L)
+                                } else {
+                                    diagnostics.log("检测到携带过期 cf_clearance 撞盾(sent=${result.sentClearanceFp})，跳过 WebView 直接换新值重放: $path")
+                                }
                                 continue
                             }
-                            noteRequestClearanceChallenged(result.sentClearanceFp, path)
+                            if (staleReplayed) {
+                                noteRequestClearanceChallenged(
+                                    result.sentClearanceFp,
+                                    path,
+                                    result.sentClearanceGeneration,
+                                    bypassFreshGrace = true,
+                                )
+                            } else if (!result.clearanceChallengedNoted) {
+                                noteRequestClearanceChallenged(result.sentClearanceFp, path, result.sentClearanceGeneration)
+                            }
                             notify403OrChallenged("request $path challenged")
                             if (ticket.isProbe) probeSettled = true
                             throw NeedsInteractiveVerification(

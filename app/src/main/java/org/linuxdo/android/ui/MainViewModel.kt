@@ -6081,10 +6081,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (more && !previous.content.hasMore) return
         val cursor = if (more) previous.content.nextCursor else 0
+        val requestScopeGeneration = accountScopeGeneration
         pageJobs["profile:$section"] = viewModelScope.launch {
             _profile.update { it + (section to previous.copy(loading = true, error = null)) }
             try {
-                val fresh = fetchProfilePage(username, section, filter, previous, more)
+                val fetched = fetchProfilePage(username, section, filter, previous, more)
+                if (requestScopeGeneration != accountScopeGeneration) return@launch
+                val fresh = if (section == ProfileSection.Notifications && !more) {
+                    val syncedUnread = syncUnreadFromNotificationsPage(
+                        filter = filter,
+                        entries = fetched.content.entries,
+                        settledAt = fetched.loadedAt,
+                    )
+                    fetched.copy(unreadAtLoad = syncedUnread)
+                } else {
+                    fetched
+                }
                 _profile.update { it + (section to fresh) }
                 if (section == ProfileSection.Notifications) notificationCache[filter] = fresh
                 if (section == ProfileSection.Summary && !more) {
@@ -6093,6 +6105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                if (requestScopeGeneration != accountScopeGeneration) return@launch
                 val keepCachedOnRateLimit = error is RateLimitException && previous.loaded &&
                     (previous.content.entries.isNotEmpty() || previous.content.fields.isNotEmpty())
                 if (!keepCachedOnRateLimit) {
@@ -6102,7 +6115,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 handlePageFailure(error) { loadProfile(section, refresh = true) }
             } finally {
-                _profile.update { states -> states[section]?.let { states + (section to it.copy(loading = false)) } ?: states }
+                if (requestScopeGeneration == accountScopeGeneration) {
+                    _profile.update { states -> states[section]?.let { states + (section to it.copy(loading = false)) } ?: states }
+                }
             }
         }
     }
@@ -6951,6 +6966,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cached == null || !isCacheUsable(ProfileSection.Notifications, filter, cached)
             } ?: return
 
+        val requestScopeGeneration = accountScopeGeneration
         pageJobs["prefetch:notifications"] = viewModelScope.launch {
             // 预取的正好是用户当前看的那一类时,把 loading 立起来:
             // 既让界面有反馈,也挡住 loadProfile 再发一次重复请求。
@@ -6962,7 +6978,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             try {
-                val fresh = fetchProfilePage(username, ProfileSection.Notifications, target, ProfileUiState(), more = false, present = false)
+                val fetched = fetchProfilePage(username, ProfileSection.Notifications, target, ProfileUiState(), more = false, present = false)
+                if (requestScopeGeneration != accountScopeGeneration) return@launch
+                val syncedUnread = syncUnreadFromNotificationsPage(
+                    filter = target,
+                    entries = fetched.content.entries,
+                    settledAt = fetched.loadedAt,
+                    triggerCrossFilterRefresh = false,
+                )
+                val fresh = fetched.copy(unreadAtLoad = syncedUnread)
                 notificationCache[target] = fresh
                 if (_notificationFilter.value == target) {
                     _profile.update { it + (ProfileSection.Notifications to fresh) }
@@ -6974,7 +6998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 用户还没点进来,预取失败不该弹错误;真点进去时会正常重试并展示错误。
                 diagnostics.log("预取通知失败: ${error.javaClass.simpleName}")
             } finally {
-                if (showing) {
+                if (showing && requestScopeGeneration == accountScopeGeneration) {
                     _profile.update { states ->
                         states[ProfileSection.Notifications]?.let {
                             states + (ProfileSection.Notifications to it.copy(loading = false))
@@ -6983,6 +7007,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /**
+     * 当通知列表第一页（非翻页）拉取成功时，立即用服务端最新列表反推同步未读数与桌面角标，
+     * 避免后台 `refreshUnread()` 因撞盾退避或配额退让延迟时出现「列表已无未读但红点/角标滞留」。
+     *
+     * @return 该 [filter] 同步后的未读条数，供写入 `ProfileUiState.unreadAtLoad`。
+     */
+    private fun syncUnreadFromNotificationsPage(
+        filter: NotificationFilter,
+        entries: List<ProfileEntry>,
+        settledAt: Long,
+        triggerCrossFilterRefresh: Boolean = true,
+    ): Int {
+        // 与 fetchUnreadSummary(recent=true&limit=50) 保持一致的近期窗口大小
+        val window = entries.distinctBy { it.id }.take(50)
+        val scope = store.getNotificationScope()
+        if (filter == NotificationFilter.All) {
+            val count = window.count { it.unread && scope.includes(it.notificationType) }
+            val unreadByType = mutableMapOf<Int, Int>()
+            window.filter { it.unread }.forEach {
+                unreadByType[it.notificationType] = (unreadByType[it.notificationType] ?: 0) + 1
+            }
+            val byFilter = NotificationFilter.entries.associateWith { itemFilter ->
+                unreadByType.entries.filter { itemFilter.includes(it.key) }.sumOf { it.value }
+            }
+            val unreadFilters = byFilter.filterValues { it > 0 }.keys
+            lastUnreadSuccessAt = settledAt
+            unreadFailures = 0
+            nextUnreadRefreshAt = 0L
+            _state.update {
+                it.copy(
+                    unreadCount = count,
+                    unreadFilters = unreadFilters,
+                    unreadByFilter = byFilter,
+                )
+            }
+            if (!store.isBadgeTestHolding()) {
+                store.setLastBadgeCount(count)
+                NotificationHelper.updateBadgeCount(getApplication(), count, source = "通知列表刷新")
+            }
+            return byFilter[NotificationFilter.All] ?: 0
+        }
+
+        // 子分类（回复 / 点赞 / 私信）两两互斥：就地按差值同步本分类、全量与主角标，不误清其他分类未读
+        val filterUnread = window.count { it.unread && filter.includes(it.notificationType) }
+        val filterCountsInScope = filter != NotificationFilter.Likes || scope == NotificationScope.ALL
+        var delta = 0
+        var updatedAllUnread = 0
+        var updatedUnreadCount = _state.value.unreadCount
+        var unreadMapWasEmpty = false
+        _state.update { state ->
+            unreadMapWasEmpty = state.unreadByFilter.isEmpty()
+            val prevFilterUnread = state.unreadByFilter[filter] ?: 0
+            delta = filterUnread - prevFilterUnread
+            if (delta == 0) {
+                updatedAllUnread = state.unreadByFilter[NotificationFilter.All] ?: 0
+                updatedUnreadCount = state.unreadCount
+                return@update state
+            }
+            val updatedByFilter = state.unreadByFilter.toMutableMap().apply {
+                put(filter, filterUnread)
+                val nextAll = ((get(NotificationFilter.All) ?: 0) + delta).coerceAtLeast(filterUnread)
+                put(NotificationFilter.All, nextAll)
+                updatedAllUnread = nextAll
+            }
+            val hasFilterBaseline = filter in state.unreadByFilter
+            val nextCount = when {
+                !filterCountsInScope -> state.unreadCount
+                !hasFilterBaseline && state.unreadCount > 0 -> maxOf(state.unreadCount, filterUnread)
+                else -> (state.unreadCount + delta).coerceAtLeast(filterUnread)
+            }
+            updatedUnreadCount = nextCount
+            state.copy(
+                unreadCount = nextCount,
+                unreadFilters = updatedByFilter.filterValues { it > 0 }.keys,
+                unreadByFilter = updatedByFilter,
+            )
+        }
+        if (delta != 0) {
+            if (filterCountsInScope && !store.isBadgeTestHolding()) {
+                store.setLastBadgeCount(updatedUnreadCount)
+                NotificationHelper.updateBadgeCount(getApplication(), updatedUnreadCount, source = "通知列表刷新")
+            }
+            // 若全量缓存仍保留旧的未读标记，按本分类最新状态就地纠正，避免切回「全部」时闪回旧红点
+            notificationCache[NotificationFilter.All]?.let { allCached ->
+                val freshReadById = window.associate { it.id to it.unread }
+                val patchedEntries = allCached.content.entries.map { entry ->
+                    val exactUnread = freshReadById[entry.id]
+                    when {
+                        exactUnread != null -> if (entry.unread != exactUnread) entry.copy(unread = exactUnread) else entry
+                        filterUnread == 0 && filter.includes(entry.notificationType) && entry.unread -> entry.copy(unread = false)
+                        else -> entry
+                    }
+                }
+                notificationCache[NotificationFilter.All] = allCached.copy(
+                    content = allCached.content.copy(entries = patchedEntries),
+                    unreadAtLoad = updatedAllUnread,
+                )
+            }
+        }
+        if (triggerCrossFilterRefresh && (delta != 0 || (filterUnread == 0 && unreadMapWasEmpty && updatedUnreadCount > 0))) {
+            refreshUnread(force = true, reloadNotifications = false)
+        }
+        return filterUnread
     }
 
     fun markAllNotificationsRead() {

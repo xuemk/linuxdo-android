@@ -215,6 +215,14 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     private val challengedClearances = LinkedHashSet<String>()
     private val challengedClearanceFps = LinkedHashSet<String>()
     private var challengedClearancePauseUntil = 0L
+    private val clearanceGenerationCounter = java.util.concurrent.atomic.AtomicLong(1L)
+    private val clearanceGenByFp = LinkedHashMap<String, Long>()
+    @Volatile private var activeClearanceValue: String? = null
+    @Volatile private var activeClearanceFp: String = "-"
+    @Volatile private var freshClearanceGraceUntilElapsed = 0L
+    @Volatile private var sameGenHard403Hits = 0
+    @Volatile private var firstSameGenHard403AtElapsed = 0L
+    @Volatile private var cachedPublicTurnstileSitekey: String? = null
     /** 永久作废凭据的 SHA-256（按加入顺序），首次访问时从磁盘懒加载；只受 [challengedClearanceLock] 保护。 */
     private var revokedClearanceHashes: MutableList<String>? = null
     private val clearanceRecoveryLock = Any()
@@ -236,22 +244,178 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         verificationRequired || clearanceRecoveryIds.isNotEmpty()
     }
 
+    private fun rememberClearanceGenLocked(fp: String, gen: Long) {
+        if (fp == "-") return
+        clearanceGenByFp.remove(fp)
+        clearanceGenByFp[fp] = gen
+        while (clearanceGenByFp.size > MAX_REVOKED_CLEARANCES) {
+            val eldest = clearanceGenByFp.entries.firstOrNull()?.key ?: break
+            clearanceGenByFp.remove(eldest)
+        }
+    }
+
+    /** 当前在位主站 cf_clearance 代际号，随每次真正换票单调递增。 */
+    fun currentClearanceGeneration(): Long = clearanceGenerationCounter.get()
+
+    /** 为即将发出的请求绑定所携带 cf_clearance 的代际号，用于屏蔽旧代际在途 403 残影误杀新票。 */
+    fun bindOutgoingClearanceGeneration(sentClearance: String?): Long {
+        val clean = sentClearance?.trim().orEmpty()
+        if (clean.isEmpty()) return 0L
+        val fp = org.linuxdo.android.net.NetDiagnostics.fingerprint(clean)
+        return synchronized(challengedClearanceLock) {
+            if (clean == activeClearanceValue || (fp != "-" && fp == activeClearanceFp)) {
+                return@synchronized clearanceGenerationCounter.get()
+            }
+            if (fp != "-") {
+                clearanceGenByFp[fp]?.let { return@synchronized it }
+            }
+            if (activeClearanceValue == null && !isClearanceChallengedLocked(clean, fp)) {
+                activeClearanceValue = clean
+                activeClearanceFp = fp
+                val gen = clearanceGenerationCounter.get()
+                rememberClearanceGenLocked(fp, gen)
+                return@synchronized gen
+            }
+            0L
+        }
+    }
+
+    /** 新凭据落盘/同步完成后晋升代际，清空旧软状态并开启 8 秒同代际边缘同步短缓冲窗（切网即清）。 */
+    fun onClearanceRotated(newClearance: String?, source: String): Long {
+        val clean = newClearance?.trim().orEmpty()
+        if (clean.isEmpty()) return clearanceGenerationCounter.get()
+        val fp = org.linuxdo.android.net.NetDiagnostics.fingerprint(clean)
+        var rotated = false
+        val resultGen = synchronized(challengedClearanceLock) {
+            if (clean != activeClearanceValue) {
+                rotated = true
+                activeClearanceValue = clean
+                activeClearanceFp = fp
+                val nextGen = clearanceGenerationCounter.incrementAndGet()
+                rememberClearanceGenLocked(fp, nextGen)
+                challengedClearances.remove(clean)
+                if (fp != "-") challengedClearanceFps.remove(fp)
+                challengedClearancePauseUntil = 0L
+                sameGenHard403Hits = 0
+                firstSameGenHard403AtElapsed = 0L
+                freshClearanceGraceUntilElapsed = SystemClock.elapsedRealtime() + FRESH_CLEARANCE_EDGE_GRACE_MS
+                nextGen
+            } else {
+                clearanceGenerationCounter.get()
+            }
+        }
+        if (rotated) {
+            touchPublicTurnstileSitekey("凭据换新:$source")
+        }
+        return resultGen
+    }
+
+    /** 当前请求命中的是否仍处于同代际新票 8s 边缘同步短缓冲窗内（且连续撞击未超过 1 次）。 */
+    fun isInFreshClearanceEdgeGrace(sentFp: String, usedGeneration: Long = -1L): Boolean =
+        synchronized(challengedClearanceLock) {
+            val now = SystemClock.elapsedRealtime()
+            if (now >= freshClearanceGraceUntilElapsed || sameGenHard403Hits > 1) return@synchronized false
+            if (sentFp.isNotBlank() && sentFp != "-" && isClearanceChallengedLocked(sentFp, sentFp)) return@synchronized false
+            val currentGen = clearanceGenerationCounter.get()
+            (usedGeneration > 0L && usedGeneration == currentGen) ||
+                (sentFp != "-" && sentFp == activeClearanceFp)
+        }
+
+    /** 收到当前代际 2xx 健康响应后重置同代际连续硬 403 计数，避免早先偶发边缘波动累及后续。 */
+    fun noteHealthyClearanceResponse(usedGeneration: Long) {
+        if (usedGeneration <= 0L) return
+        synchronized(challengedClearanceLock) {
+            if (usedGeneration == clearanceGenerationCounter.get() &&
+                (sameGenHard403Hits > 0 || firstSameGenHard403AtElapsed > 0L)
+            ) {
+                sameGenHard403Hits = 0
+                firstSameGenHard403AtElapsed = 0L
+            }
+        }
+    }
+
+    private fun isClearanceChallengedLocked(trimmed: String, fp: String): Boolean {
+        val hash = authTokenHash(trimmed)
+        return trimmed in challengedClearances ||
+            (fp != "-" && fp in challengedClearanceFps) ||
+            revokedClearanceHashesLocked().any { revoked -> revoked == hash || (fp != "-" && revoked.startsWith(fp)) }
+    }
+
     /**
-     * 登记本会话内已被 Cloudflare 挑战（403/429 challenge）判废的 cf_clearance 值或指纹。
-     * 有界保留最近 [MAX_CHALLENGED_CLEARANCES] 枚，供多变体选优与换值重放时排除已知死值。
+     * 登记本会话内已被 Cloudflare 硬挑战（403/503 challenge）判废的 cf_clearance 值或指纹。
+     * 结合票据代际比对与切网即清的 8s 同代际缓冲窗，绝不让过期请求残影误杀新签出的在位凭据。
      */
     fun noteClearanceChallenged(
         valueOrFp: String?,
         host: String = Config.HOST,
         source: String = "主站请求",
+        usedGeneration: Long = -1L,
+        cfVerified: Boolean = true,
+        bypassFreshGrace: Boolean = false,
     ) {
-        if (!host.equals(Config.HOST, ignoreCase = true)) return
+        if (!host.equals(Config.HOST, ignoreCase = true) || !cfVerified) return
         val trimmed = valueOrFp?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed == "-") return
         val isFingerprint = trimmed.length == 6 && trimmed.all { it in '0'..'9' || it in 'a'..'f' }
         val fp = if (isFingerprint) trimmed else org.linuxdo.android.net.NetDiagnostics.fingerprint(trimmed)
         val hash = if (isFingerprint) null else authTokenHash(trimmed)
+        val safeSource = source.substringBefore('?').substringBefore('#')
+            .replace('\r', ' ').replace('\n', ' ').take(160)
+        var staleGuardLog: String? = null
+        var freshGraceLog: String? = null
         val firstChallenge = synchronized(challengedClearanceLock) {
+            val currentGen = clearanceGenerationCounter.get()
+            val currentFp = activeClearanceFp
+            val resolvedGen = if (usedGeneration > 0L) {
+                usedGeneration
+            } else if (fp != "-") {
+                clearanceGenByFp[fp] ?: -1L
+            } else {
+                -1L
+            }
+            val isStaleGeneration = (resolvedGen in 1L until currentGen) ||
+                (!bypassFreshGrace && currentFp != "-" && fp != "-" && fp != currentFp)
+            if (isStaleGeneration) {
+                if (fp != "-" && fp != currentFp) {
+                    if (!isFingerprint && !challengedClearances.contains(trimmed)) {
+                        if (challengedClearances.size >= MAX_CHALLENGED_CLEARANCES) {
+                            val it = challengedClearances.iterator()
+                            if (it.hasNext()) { it.next(); it.remove() }
+                        }
+                        challengedClearances.add(trimmed)
+                    }
+                    if (!challengedClearanceFps.contains(fp)) {
+                        if (challengedClearanceFps.size >= MAX_CHALLENGED_CLEARANCES) {
+                            val it = challengedClearanceFps.iterator()
+                            if (it.hasNext()) { it.next(); it.remove() }
+                        }
+                        challengedClearanceFps.add(fp)
+                    }
+                }
+                staleGuardLog = "[票据护栏] 忽略旧代际 403 残影，保护在位凭据: sentFp=$fp usedGen=$resolvedGen currentFp=$currentFp currentGen=$currentGen source=$safeSource"
+                return@synchronized false
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            if (bypassFreshGrace && (fp == currentFp || currentFp == "-")) {
+                sameGenHard403Hits = 2
+                freshClearanceGraceUntilElapsed = 0L
+            } else if (!bypassFreshGrace && now < freshClearanceGraceUntilElapsed) {
+                if (sameGenHard403Hits == 0) {
+                    sameGenHard403Hits = 1
+                    firstSameGenHard403AtElapsed = now
+                    freshGraceLog = "[票据护栏] 新票同代际 8s 保护窗内首次硬 403 缓冲(不立即作废): fp=$fp gen=$currentGen source=$safeSource"
+                    return@synchronized false
+                }
+                val sinceFirstHitMs = (now - firstSameGenHard403AtElapsed).coerceAtLeast(0L)
+                if (sameGenHard403Hits == 1 && sinceFirstHitMs < SAME_GEN_CONCURRENT_BURST_WINDOW_MS) {
+                    freshGraceLog = "[票据护栏] 新票同代际 ${SAME_GEN_CONCURRENT_BURST_WINDOW_MS}ms 并发齐射 403 合并缓冲(sinceFirst=${sinceFirstHitMs}ms): fp=$fp gen=$currentGen source=$safeSource"
+                    return@synchronized false
+                }
+                sameGenHard403Hits = 2
+                freshClearanceGraceUntilElapsed = 0L
+            }
+
             val alreadyRevoked = revokedClearanceHashesLocked().any { revoked ->
                 if (hash != null) revoked == hash else (fp != "-" && revoked.startsWith(fp))
             }
@@ -283,9 +447,13 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             }
             first
         }
+        staleGuardLog?.let {
+            org.linuxdo.android.net.NetDiagnostics.logThrottled("cf-stale-gen-$fp", message = it)
+        }
+        freshGraceLog?.let {
+            org.linuxdo.android.net.NetDiagnostics.log(it)
+        }
         if (firstChallenge) {
-            val safeSource = source.substringBefore('?').substringBefore('#')
-                .replace('\r', ' ').replace('\n', ' ').take(160)
             org.linuxdo.android.net.NetDiagnostics.log(
                 "主站 cf_clearance 首次判废: fp=$fp host=${Config.HOST} source=$safeSource",
             )
@@ -313,7 +481,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     fun revokeClearancePermanently(value: String?, source: String) {
         val trimmed = value?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed == "-") return
-        noteClearanceChallenged(trimmed, source = source)
+        noteClearanceChallenged(trimmed, source = source, bypassFreshGrace = true)
         val hash = authTokenHash(trimmed)
         val added = synchronized(challengedClearanceLock) {
             val hashes = revokedClearanceHashesLocked()
@@ -348,7 +516,8 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         val clean = sitekey?.trim().orEmpty()
         if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return false
         val changed = synchronized(publicTurnstileLock) {
-            val prev = plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)
+            val prev = cachedPublicTurnstileSitekey ?: plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)
+            cachedPublicTurnstileSitekey = clean
             plainPrefs.edit()
                 .putString(KEY_PUBLIC_TURNSTILE_SITEKEY, clean)
                 .putLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, System.currentTimeMillis())
@@ -363,15 +532,60 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         return true
     }
 
-    /** 读取仍在 24 小时有效期内的站点公开 Turnstile sitekey，无效或过期返回 null。 */
+    /** 预签获发 token 或成功换票后静默续期 sitekey 时间戳，避免刚证实有效的 sitekey 被满 24h 误废。 */
+    fun touchPublicTurnstileSitekey(source: String) {
+        synchronized(publicTurnstileLock) {
+            val clean = (cachedPublicTurnstileSitekey ?: plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null))
+                ?.trim().orEmpty()
+            if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return
+            cachedPublicTurnstileSitekey = clean
+            plainPrefs.edit()
+                .putString(KEY_PUBLIC_TURNSTILE_SITEKEY, clean)
+                .putLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, System.currentTimeMillis())
+                .apply()
+        }
+    }
+
+    /** 读取站点公开 Turnstile sitekey：进程内常驻不中途截断，磁盘兜底上限 14 天，仅明确配置错清空。 */
     fun getPublicTurnstileSitekey(nowMs: Long = System.currentTimeMillis()): String? =
         synchronized(publicTurnstileLock) {
+            val mem = cachedPublicTurnstileSitekey?.trim().orEmpty()
+            if (PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(mem)) return@synchronized mem
             val clean = plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)?.trim().orEmpty()
             val savedAt = plainPrefs.getLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, 0L)
             if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return@synchronized null
-            if (nowMs - savedAt !in 0L until PUBLIC_TURNSTILE_SITEKEY_TTL_MS) return@synchronized null
+            if (nowMs - savedAt !in 0L until PUBLIC_TURNSTILE_SITEKEY_MAX_TTL_MS) return@synchronized null
+            cachedPublicTurnstileSitekey = clean
             clean
         }
+
+    /** 是否已超过 24 小时软有效期或缺失（供低频后台隔离回捞判定）。 */
+    fun needsPublicTurnstileSitekeyRefresh(nowMs: Long = System.currentTimeMillis()): Boolean =
+        synchronized(publicTurnstileLock) {
+            val clean = (cachedPublicTurnstileSitekey ?: plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null))
+                ?.trim().orEmpty()
+            if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return@synchronized true
+            val savedAt = plainPrefs.getLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, 0L)
+            nowMs - savedAt !in 0L until PUBLIC_TURNSTILE_SITEKEY_TTL_MS
+        }
+
+    /** 仅在明确 sitekey/域名配置错误码时清空缓存，严禁因弱网/超时类错误（300010/600010等）洗白有效 sitekey。 */
+    fun invalidatePublicTurnstileSitekeyIfConfigError(rawError: String?, source: String): Boolean {
+        val cleanErr = rawError?.trim().orEmpty()
+        if (cleanErr.isEmpty()) return false
+        val matched = TURNSTILE_FATAL_CONFIG_ERROR_REGEX.find(cleanErr)?.value ?: return false
+        synchronized(publicTurnstileLock) {
+            cachedPublicTurnstileSitekey = null
+            plainPrefs.edit()
+                .remove(KEY_PUBLIC_TURNSTILE_SITEKEY)
+                .remove(KEY_PUBLIC_TURNSTILE_SITEKEY_AT)
+                .apply()
+        }
+        org.linuxdo.android.net.NetDiagnostics.log(
+            "[Turnstile配置] 命中明确配置错误($matched, 来源=$source)，已清空缓存 sitekey 待重采",
+        )
+        return true
+    }
 
     /** 验证前在主线程记录全部旧值，包含重复 Cookie 与已判废值，不能使用已过滤的有效值作为基线。 */
     fun cfClearancesForVerification(): Set<String> {
@@ -388,12 +602,15 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         return values
     }
 
-    /** 只清本会话/当前网络的判废记录；[revokeClearancePermanently] 的永久作废名单不受影响。 */
+    /** 只清本会话/当前网络的判废记录及切网前短保护窗；[revokeClearancePermanently] 的永久作废名单不受影响。 */
     fun clearChallengedClearances() {
         synchronized(challengedClearanceLock) {
             challengedClearances.clear()
             challengedClearanceFps.clear()
             challengedClearancePauseUntil = 0L
+            freshClearanceGraceUntilElapsed = 0L
+            sameGenHard403Hits = 0
+            firstSameGenHard403AtElapsed = 0L
         }
     }
 
@@ -572,6 +789,93 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         if (merged != stored) save(merged)
         // 返回主站完整 Cookie（包含 CF Cookie），绝不携带子站 Cookie
         return (stored + web).filterKeys { !isSubsiteOnlyCookie(it) }
+    }
+
+    /**
+     * 子站 / 公开静态 / 隔离探测请求统一 Cookie 清洗与唯一权威 cf_clearance 优选：
+     * 1) 剔除非当前子站专属会话 Cookie（并按需剥离登录态 _t / _forum_session / _rt）与所有原始 cf_clearance 项；
+     * 2) 优先通过 CookieManagerCompat.getCookieInfo（必要时回退 BASE_URL）选出唯一健康未判废的 cf_clearance，
+     *    无结构化信息时从 rawHeader 回退优选 activeClearanceValue 或最后一枚健康值，避免僵尸多副本残影回流。
+     */
+    fun sanitizeNonMainSiteCookies(
+        targetUrl: String,
+        host: String,
+        rawHeader: String,
+        stripAuthCookies: Boolean = false,
+    ): String {
+        val clearanceName = Config.CF_CLEARANCE_COOKIE
+        val sanitized = parseCookieHeader(rawHeader).filterKeys { name ->
+            if (name.equals(clearanceName, ignoreCase = true)) return@filterKeys false
+            val ownerHost = SUBSITE_AUTH_COOKIE_HOSTS.entries
+                .firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+            if (ownerHost != null && !ownerHost.equals(host, ignoreCase = true)) return@filterKeys false
+            if (stripAuthCookies && (
+                    name.equals(Config.SESSION_COOKIE, ignoreCase = true) ||
+                        name.equals(FORUM_SESSION_COOKIE, ignoreCase = true) ||
+                        name.equals("_rt", ignoreCase = true)
+                    )
+            ) {
+                return@filterKeys false
+            }
+            true
+        }.toMutableMap()
+
+        val now = System.currentTimeMillis()
+        val structuredClearances = runCatching {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) {
+                return@runCatching emptyList()
+            }
+            val manager = CookieManager.getInstance()
+            val targetHttpUrl = runCatching { targetUrl.toHttpUrl() }.getOrNull() ?: Config.BASE_URL.toHttpUrl()
+            val targetInfos = CookieManagerCompat.getCookieInfo(manager, targetUrl)
+                .mapNotNull { Cookie.parse(targetHttpUrl, it) }
+                .filter { it.name.equals(clearanceName, ignoreCase = true) && it.value.isNotBlank() }
+            if (targetInfos.isNotEmpty()) {
+                targetInfos
+            } else if (!targetUrl.equals(Config.BASE_URL, ignoreCase = true)) {
+                val baseHttpUrl = Config.BASE_URL.toHttpUrl()
+                CookieManagerCompat.getCookieInfo(manager, Config.BASE_URL)
+                    .mapNotNull { Cookie.parse(baseHttpUrl, it) }
+                    .filter {
+                        it.name.equals(clearanceName, ignoreCase = true) &&
+                            it.value.isNotBlank() &&
+                            (!it.hostOnly || host.equals(Config.HOST, ignoreCase = true))
+                    }
+            } else {
+                emptyList()
+            }
+        }.getOrDefault(emptyList())
+
+        val selectedClearance = if (structuredClearances.isNotEmpty()) {
+            structuredClearances
+                .filter { it.expiresAt > now && !isClearanceChallenged(it.value) }
+                .sortedWith(
+                    compareByDescending<Cookie> { (it.expiresAt - now) <= MAX_REASONABLE_CF_CLEARANCE_TTL_MS }
+                        .thenByDescending { it.expiresAt }
+                        .thenByDescending { it.hostOnly }
+                        .thenByDescending { it.path.length }
+                )
+                .firstOrNull()
+                ?.value
+        } else {
+            val rawClearances = rawHeader.split(';')
+                .map { it.trim() }
+                .filter { it.substringBefore('=').trim().equals(clearanceName, ignoreCase = true) }
+                .map { it.substringAfter('=').trim() }
+                .filter { it.isNotBlank() && !isClearanceChallenged(it) }
+                .distinct()
+            val active = activeClearanceValue?.takeIf { it.isNotBlank() && !isClearanceChallenged(it) }
+            if (active != null && active in rawClearances) {
+                active
+            } else {
+                rawClearances.lastOrNull()
+            }
+        }
+
+        if (!selectedClearance.isNullOrBlank()) {
+            sanitized[clearanceName] = selectedClearance
+        }
+        return toCookieHeader(sanitized)
     }
 
     /**
@@ -2137,6 +2441,12 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         private const val KEY_PUBLIC_TURNSTILE_SITEKEY = "public_turnstile_sitekey_v1"
         private const val KEY_PUBLIC_TURNSTILE_SITEKEY_AT = "public_turnstile_sitekey_at_v1"
         private const val PUBLIC_TURNSTILE_SITEKEY_TTL_MS = 24 * 3_600_000L
+        private const val PUBLIC_TURNSTILE_SITEKEY_MAX_TTL_MS = 14 * 86_400_000L
+        private const val FRESH_CLEARANCE_EDGE_GRACE_MS = 8_000L
+        /** 覆盖高水位 1,400ms 错峰并发请求首次 403，全部合并缓冲；重放仍 403 由调用方 bypassFreshGrace 立即关闭窗口。 */
+        private const val SAME_GEN_CONCURRENT_BURST_WINDOW_MS = 3_200L
+        private val TURNSTILE_FATAL_CONFIG_ERROR_REGEX =
+            Regex("(?<![0-9A-Za-z_])(110100|110110|110200|110420|400020|invalid_sitekey)(?![0-9A-Za-z_])", RegexOption.IGNORE_CASE)
         private val PUBLIC_TURNSTILE_SITEKEY_REGEX = Regex("^0x4[0-9A-Za-z_-]{12,72}$")
         private val publicTurnstileLock = Any()
         private const val CHALLENGED_CLEARANCE_PAUSE_MS = 60_000L

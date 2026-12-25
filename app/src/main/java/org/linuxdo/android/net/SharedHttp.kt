@@ -340,47 +340,25 @@ private class SessionHeaderInterceptor(
         val encodedPath = original.url.encodedPath
         val isCdnAsset = isCdnHost(host)
         val isPublicStaticIcon = !isCdnAsset && isPublicStaticIconUrl(original.url)
+        val isIsolatedPublicProbe = original.tag(ActiveSessionRequest::class.java)?.isIsolatedPublicHtmlProbe == true
         val isCookielessAsset = !sendCookies || isCdnAsset
         var rawWebCookieHeader = ""
         var cookieHeader = if (isCookielessAsset) {
             ""
-        } else if (isPublicStaticIcon) {
-            // 对齐 fluxdo：公开静态头像/表情仅只读携带 cf_clearance 等过盾与匿名 Cookie，
-            // 剥离 _t / _forum_session 登录凭据，既避免消耗源站容器的登录用户限流配额，
-            // 又避免并发加载图标时阻塞主线程或触发持久化写入。
+        } else if (isPublicStaticIcon || isIsolatedPublicProbe) {
+            // 对齐 fluxdo：公开静态头像/表情及匿名 Turnstile 配置回捞仅只读携带 cf_clearance 等过盾 Cookie，
+            // 严禁携带 _t / _forum_session / _rt 登录凭据，且不触发持久化写入或全局状态污染。
             checkSession()
-            val manager = runCatching { CookieManager.getInstance() }.getOrNull()
-            rawWebCookieHeader = manager?.getCookie(original.url.toString()).orEmpty()
-            val webCookies = SessionStore.parseCookieHeader(rawWebCookieHeader).toMutableMap()
-            val clearanceName = Config.CF_CLEARANCE_COOKIE
-            val rawClearances = rawWebCookieHeader.split(';')
-                .map { it.trim() }
-                .filter { it.substringBefore('=').trim().equals(clearanceName, ignoreCase = true) }
-                .map { it.substringAfter('=').trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
-            if (host == Config.HOST && rawClearances.size > 1) {
-                val bestRaw = rawClearances.lastOrNull { !store.isClearanceChallenged(it) }
-                if (bestRaw != null) {
-                    webCookies[clearanceName] = bestRaw
-                } else {
-                    webCookies.remove(clearanceName)
-                }
-            } else if (host == Config.HOST && rawClearances.size == 1 && store.isClearanceChallenged(rawClearances.single())) {
-                webCookies.remove(clearanceName)
-            }
-            val publicCookies = webCookies.filterKeys { key ->
-                !key.equals(Config.SESSION_COOKIE, ignoreCase = true) &&
-                    !key.equals("_forum_session", ignoreCase = true)
-            }
-            SessionStore.toCookieHeader(publicCookies)
+            val urlStr = original.url.toString()
+            rawWebCookieHeader = runCatching { CookieManager.getInstance().getCookie(urlStr) }.getOrNull().orEmpty()
+            store.sanitizeNonMainSiteCookies(urlStr, host, rawWebCookieHeader, stripAuthCookies = true)
         } else {
             runBlocking(Dispatchers.Main) {
                 checkSession()
                 requestUserAgent = store.userAgentOrNull() ?: userAgent
                 rawWebCookieHeader = CookieManager.getInstance().getCookie(original.url.toString()).orEmpty()
                 if (host == Config.HOST) SessionStore.toCookieHeader(store.syncFromWebView())
-                else SessionStore.filterSubsiteCookies(host, rawWebCookieHeader)
+                else store.sanitizeNonMainSiteCookies(original.url.toString(), host, rawWebCookieHeader, stripAuthCookies = false)
             }
         }
         val currentUserAgent = store.userAgentOrNull() ?: userAgent
@@ -393,11 +371,18 @@ private class SessionHeaderInterceptor(
         }
         builder.header("User-Agent", requestUserAgent)
         val sentClearance = SessionStore.parseCookieHeader(cookieHeader)[Config.CF_CLEARANCE_COOKIE]
-        original.tag(ActiveSessionRequest::class.java)?.sentClearanceFp = NetDiagnostics.fingerprint(sentClearance)
-        original.tag(ActiveSessionRequest::class.java)?.sentSessionTokenHash =
+        val sentClearanceGen = if (!isIsolatedPublicProbe) {
+            store.bindOutgoingClearanceGeneration(sentClearance)
+        } else {
+            0L
+        }
+        val activeTag = original.tag(ActiveSessionRequest::class.java)
+        activeTag?.sentClearanceFp = NetDiagnostics.fingerprint(sentClearance)
+        activeTag?.sentClearanceGeneration = sentClearanceGen
+        activeTag?.sentSessionTokenHash =
             SessionStore.authTokenHash(SessionStore.parseCookieHeader(cookieHeader)[Config.SESSION_COOKIE])
         builder.removeHeader("Cookie")
-        if (isPublicStaticIcon || isCookielessAsset) {
+        if (isPublicStaticIcon || isCookielessAsset || isIsolatedPublicProbe) {
             builder.removeHeader("X-CSRF-Token")
         }
         if (cookieHeader.isNotBlank()) {
@@ -418,8 +403,8 @@ private class SessionHeaderInterceptor(
         val response = chain.proceed(outgoing)
         val isDisposableBeacon = encodedPath == Transport.BEACON_PV_PATH ||
             outgoing.tag(ActiveSessionRequest::class.java)?.isDisposableBeacon == true
-        // 主站任何 429 / CF 挑战都记录为风险信号（网络拦截器能看到子站授权重定向经过主站的每一跳），但可丢弃信标例外。
-        if (!isDisposableBeacon && host == Config.HOST && (response.code == 429 || (response.code in setOf(403, 503) &&
+        // 主站任何 429 / CF 挑战都记录为风险信号（网络拦截器能看到子站授权重定向经过主站的每一跳），但可丢弃信标与隔离配置探测例外。
+        if (!isDisposableBeacon && !isIsolatedPublicProbe && host == Config.HOST && (response.code == 429 || (response.code in setOf(403, 503) &&
                 response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true))) {
             org.linuxdo.android.data.TopicRepository.noteMainSiteChallengeSignal()
             if (ZoneRequestLedger.shouldLogSnapshot()) {
@@ -438,14 +423,23 @@ private class SessionHeaderInterceptor(
             requestUserAgent == (store.userAgentOrNull() ?: userAgent)
         }.getOrDefault(false)
         if (
+            !isIsolatedPublicProbe &&
             responseMatchesUserAgent &&
             !sentClearance.isNullOrBlank() &&
             shouldInvalidateClearance(outgoing, response.code, response.header("cf-mitigated"))
         ) {
+            if (sentClearanceGen > 0L) {
+                activeTag?.clearanceChallengedNoted = true
+            }
             store.noteClearanceChallenged(
-                sentClearance, host = host,
+                sentClearance,
+                host = host,
                 source = "${original.method} ${original.url.encodedPath} -> ${response.code}",
+                usedGeneration = sentClearanceGen,
+                cfVerified = true,
             )
+        } else if (!isIsolatedPublicProbe && host == Config.HOST && response.code in 200..299 && sentClearanceGen > 0L) {
+            store.noteHealthyClearanceResponse(sentClearanceGen)
         }
         if (shouldTraceCfFlow(encodedPath, response.code)) {
             val webClearance = SessionStore.parseCookieHeader(rawWebCookieHeader)[Config.CF_CLEARANCE_COOKIE]
@@ -468,7 +462,7 @@ private class SessionHeaderInterceptor(
             )
         }
         runCatching { NetDiagnostics.traceOkHttp(chain, outgoing, response, cookieHeader, rawWebCookieHeader, transportLabelProvider()) }
-        if (isPublicStaticIcon || isCookielessAsset) {
+        if (isPublicStaticIcon || isCookielessAsset || isIsolatedPublicProbe) {
             return response
         }
         try {
@@ -589,6 +583,9 @@ data class ActiveSessionRequest(
     val isClearanceProbe: Boolean = false,
     val isDisposableBeacon: Boolean = false,
     val isSessionDeletionProbe: Boolean = false,
+    @Volatile var sentClearanceGeneration: Long = 0L,
+    val isIsolatedPublicHtmlProbe: Boolean = false,
+    @Volatile var clearanceChallengedNoted: Boolean = false,
 )
 
 internal fun isCdnHost(host: String): Boolean {
@@ -633,9 +630,11 @@ internal fun shouldInvalidateClearance(request: okhttp3.Request, status: Int, cf
         request.url.encodedPath != Transport.BEACON_PV_PATH &&
         request.tag(ActiveSessionRequest::class.java)?.isClearanceProbe != true &&
         request.tag(ActiveSessionRequest::class.java)?.isDisposableBeacon != true &&
+        request.tag(ActiveSessionRequest::class.java)?.isIsolatedPublicHtmlProbe != true &&
         status in setOf(403, 503) && cfMitigated?.contains("challenge", ignoreCase = true) == true
 
 private fun clearanceRequestPurpose(request: okhttp3.Request): String = when {
+    request.tag(ActiveSessionRequest::class.java)?.isIsolatedPublicHtmlProbe == true -> "公开配置回捞"
     request.tag(ActiveSessionRequest::class.java)?.isClearanceProbe == true -> "验证探针"
     request.url.encodedPath == Transport.BEACON_PV_PATH ||
         request.tag(ActiveSessionRequest::class.java)?.isDisposableBeacon == true -> "浏览信标"
@@ -676,32 +675,15 @@ internal suspend fun resolveSiteImageCookieHeader(
     val isLinuxDoHost = host == Config.HOST || host.endsWith(".${Config.HOST}")
     if (!isLinuxDoHost) return ""
     if (isPublicStaticIcon) {
-        val manager = runCatching { CookieManager.getInstance() }.getOrNull()
-        val rawWebCookieHeader = manager?.getCookie(url.toString()).orEmpty()
-        val webCookies = SessionStore.parseCookieHeader(rawWebCookieHeader).toMutableMap()
-        val clearanceName = Config.CF_CLEARANCE_COOKIE
-        val rawClearances = rawWebCookieHeader.split(';')
-            .map { it.trim() }
-            .filter { it.substringBefore('=').trim().equals(clearanceName, ignoreCase = true) }
-            .map { it.substringAfter('=').trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
-        if (host == Config.HOST && rawClearances.size > 1) {
-            val bestRaw = rawClearances.lastOrNull { !store.isClearanceChallenged(it) }
-            if (bestRaw != null) webCookies[clearanceName] = bestRaw else webCookies.remove(clearanceName)
-        } else if (host == Config.HOST && rawClearances.size == 1 && store.isClearanceChallenged(rawClearances.single())) {
-            webCookies.remove(clearanceName)
-        }
-        val publicCookies = webCookies.filterKeys { key ->
-            !key.equals(Config.SESSION_COOKIE, ignoreCase = true) &&
-                !key.equals("_forum_session", ignoreCase = true)
-        }
-        return SessionStore.toCookieHeader(publicCookies)
+        val urlStr = url.toString()
+        val rawWebCookieHeader = runCatching { CookieManager.getInstance().getCookie(urlStr) }.getOrNull().orEmpty()
+        return store.sanitizeNonMainSiteCookies(urlStr, host, rawWebCookieHeader, stripAuthCookies = isPublicStaticIcon)
     }
     return withContext(Dispatchers.Main) {
-        val rawWebCookieHeader = runCatching { CookieManager.getInstance().getCookie(url.toString()).orEmpty() }.getOrDefault("")
+        val urlStr = url.toString()
+        val rawWebCookieHeader = runCatching { CookieManager.getInstance().getCookie(urlStr).orEmpty() }.getOrDefault("")
         if (host == Config.HOST) SessionStore.toCookieHeader(store.syncFromWebView())
-        else SessionStore.filterSubsiteCookies(host, rawWebCookieHeader)
+        else store.sanitizeNonMainSiteCookies(urlStr, host, rawWebCookieHeader, stripAuthCookies = isPublicStaticIcon)
     }
 }
 

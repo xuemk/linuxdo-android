@@ -260,6 +260,8 @@ class OkHttpTransport(
                                 cfMitigated = mitigated,
                                 sentSessionTokenHash = activeTag.sentSessionTokenHash,
                                 receivedAtElapsedMs = receivedAtElapsed,
+                                sentClearanceGeneration = activeTag.sentClearanceGeneration,
+                                clearanceChallengedNoted = activeTag.clearanceChallengedNoted,
                             )
                             if (continuation.isActive) {
                                 continuation.resume(transportResult)
