@@ -54,6 +54,10 @@ class App : Application(), ImageLoaderFactory {
         }
     }
 
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(AppLocale.wrap(base))
+    }
+
     override fun onCreate() {
         super.onCreate()
         val currentProcess = getProcessNameCompat()
