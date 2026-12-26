@@ -162,11 +162,15 @@ class GeckoAuthBridge private constructor(
     suspend fun prepareInAppSessionCookies(
         cookies: Map<String, String>,
         challengedClearances: Set<String>,
+        cfClearanceExpiresAtMs: Long = 0L,
     ) {
         val payload = JSONObject()
             .put("cookies", JSONObject(cookies))
             .put("challengedClearances", JSONArray(challengedClearances.toList()))
             .put("generation", sessionGeneration?.toString() ?: JSONObject.NULL)
+        if (cfClearanceExpiresAtMs > 0L) {
+            payload.put("cfClearanceExpiresAtMs", cfClearanceExpiresAtMs)
+        }
         val contextId = session.settings.contextId
         if (contextId?.startsWith(LINKED_H5_CONTEXT_PREFIX) == true) {
             request("prepareIsolatedInAppSession", payload.put("contextId", contextId))
@@ -175,15 +179,23 @@ class GeckoAuthBridge private constructor(
         }
     }
 
-    suspend fun readCfClearances(): List<String> {
+    suspend fun readCfClearanceExpiries(): Map<String, Long> {
         val array = readCookies()
-        val result = mutableListOf<String>()
+        val nowMs = System.currentTimeMillis()
+        val result = linkedMapOf<String, Long>()
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i) ?: continue
-            if (item.optString("name").equals("cf_clearance", ignoreCase = true)) {
-                val value = item.optString("value").trim()
-                if (value.isNotEmpty()) result.add(value)
+            if (!item.optString("name").equals("cf_clearance", ignoreCase = true)) continue
+            val value = item.optString("value").trim()
+            if (value.isEmpty()) continue
+            val expMs = if (item.has("expirationDate")) {
+                (item.optDouble("expirationDate", 0.0) * 1_000.0).toLong()
+            } else {
+                0L
             }
+            if (expMs in 1L..nowMs) continue
+            val normalizedExp = expMs.coerceAtLeast(0L)
+            result[value] = maxOf(result[value] ?: 0L, normalizedExp)
         }
         return result
     }
@@ -262,6 +274,7 @@ class GeckoAuthBridge private constructor(
 
     data class MainSiteChallengeSnapshot(
         val clearances: List<String> = emptyList(),
+        val clearanceExpiriesMs: Map<String, Long> = emptyMap(),
         val challengeCompletedAtMs: Long = 0L,
         val headerClearanceAtMs: Long = 0L,
     )
@@ -284,6 +297,21 @@ class GeckoAuthBridge private constructor(
 
         internal fun bindSessionStore(store: SessionStore) {
             boundSessionStore = store
+        }
+
+        private fun handleObservedTurnstileSitekey(payload: JSONObject) {
+            val store = boundSessionStore ?: return
+            val sitekey = payload.optString("sitekey").trim()
+            if (sitekey.isEmpty()) return
+            val rawPath = payload.optString("hostPath", "/").trim().ifBlank { "/" }
+            val safePath = rawPath.substringBefore('?').substringBefore('#').take(64).ifBlank { "/" }
+            val pageStatus = payload.optInt("pageStatus", 200)
+            val saved = store.savePublicTurnstileSitekey(sitekey, "Gecko网络观测($safePath)")
+            NetDiagnostics.logThrottled(
+                key = "turnstile-net-observe-$sitekey-$safePath",
+                windowMs = 30_000L,
+                message = "[Turnstile探测] 网络观测命中 path=$safePath status=$pageStatus key=${sitekey.take(10)}… accepted=$saved",
+            )
         }
 
         private fun isAuthCookieIdentityChange(url: HttpUrl, method: String): Boolean {
@@ -488,6 +516,10 @@ class GeckoAuthBridge private constructor(
                                 }
                                 return
                             }
+                            if (response.optString("type") == "turnstileSitekeyObserved") {
+                                handleObservedTurnstileSitekey(response)
+                                return
+                            }
                             cookieRequests.remove(response.optString("id"))?.complete(response)
                         }
 
@@ -577,14 +609,29 @@ class GeckoAuthBridge private constructor(
                 JSONObject().put("command", "readCfClearances"),
                 timeoutMs = 2_500L,
             ) ?: return MainSiteChallengeSnapshot()
+            val nowMs = System.currentTimeMillis()
             val array = response.optJSONArray("clearances")
             val values = if (array == null) emptyList() else buildList {
                 for (index in 0 until array.length()) {
                     array.optString(index).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
             }
+            val expiriesObj = response.optJSONObject("clearanceExpiriesMs")
+            val expiries = linkedMapOf<String, Long>()
+            if (expiriesObj != null) {
+                val keys = expiriesObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next().trim()
+                    if (key.isEmpty()) continue
+                    val expMs = expiriesObj.optLong(key, 0L)
+                    if (expMs > nowMs) {
+                        expiries[key] = expMs
+                    }
+                }
+            }
             return MainSiteChallengeSnapshot(
                 clearances = values,
+                clearanceExpiriesMs = expiries,
                 challengeCompletedAtMs = response.optLong("challengeCompletedAt", 0L),
                 headerClearanceAtMs = response.optLong("headerClearanceAt", 0L),
             )

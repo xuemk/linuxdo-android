@@ -1978,6 +1978,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDohEnabled(enabled: Boolean) {
         store.setDohEnabled(enabled)
         _dohEnabled.value = enabled
+        TopicRepository.clearGetRevalidateCooldown("切换DoH开关", networkChanged = true)
+        browser.clearInteractiveChallengeSkip()
         container.rebuildHttpClient()
         org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(getApplication())
     }
@@ -1987,6 +1989,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.setDohServerUrl(server.url)
         store.setDohServerPinned(pinned)
         _selectedDohServerUrl.value = server.url
+        TopicRepository.clearGetRevalidateCooldown("切换DoH节点", networkChanged = true)
+        browser.clearInteractiveChallengeSkip()
         container.dohCoordinator.manualSelect(server)
         org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(getApplication())
     }
@@ -2012,6 +2016,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDohForceOverProxy(enabled: Boolean) {
         store.setDohForceOverProxyEnabled(enabled)
         _dohForceOverProxy.value = enabled
+        TopicRepository.clearGetRevalidateCooldown("切换代理环境DoH策略", networkChanged = true)
+        browser.clearInteractiveChallengeSkip()
         container.networkMonitor.clearTemporaryProxyOrVpnYield(notifyStateCallback = false)
         container.syncRouteSignature()
         container.dohCoordinator.refresh()
@@ -2078,6 +2084,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // 0. 保 _t 洗 Cookie：清除由子站 Turnstile 或会话失步引入的临时/冲突凭证
                 val preserved = store.purgeTransientCookiesPreservingLogin()
+                TopicRepository.clearGetRevalidateCooldown("网络自愈")
+                browser.clearInteractiveChallengeSkip()
                 diagnostics.log("自愈执行会话清洗(保_t): 保留登录凭证=$preserved，已全面清除临时防护与会话Cookie")
 
                 // 1. 清理 WebView 资源缓存与临时渲染数据
@@ -2109,8 +2117,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // 5. 挑战通过后，重置 TopicRepository 的阅读进度冷却，确保心跳立即恢复
+                // 5. 挑战通过后，重置 TopicRepository 的阅读进度与静默补签冷却，确保立即恢复
                 repository.resetTimingsCooldown()
+                TopicRepository.clearGetRevalidateCooldown("网络自愈完成")
+                browser.clearInteractiveChallengeSkip()
 
                 // 6. 重新校准并刷新 CSRF Token
                 val newCsrf = runCatching { repository.refreshCsrf() }.getOrNull()
@@ -10404,6 +10414,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             readSyncVerificationProbePath = null
         }
         browser.onSilentChallengeCleared = {
+            TopicRepository.clearGetRevalidateCooldown("后台静默过盾自动恢复")
             clearStaleListTimeoutErrors()
             if (_readSyncVerifyBanner.value) {
                 diagnostics.log("后台静默过盾已自动恢复，收起手工验证提示")
@@ -11105,6 +11116,7 @@ fun openTopicSearch(topicId: Long, title: String) {
             appendLine("最近请求: ${stats.lastPath} -> ${stats.lastStatus ?: "-"}，静默重验 ${stats.silentRevalidations} 次，需交互验证 ${stats.interactiveRequired} 次")
             appendLine("限流冷却剩余: ${repository.rateLimitRemainingMs() / 1000L}s")
             appendLine("Cookie 键名: ${ui.cookieNames.joinToString(", ").ifEmpty { "无" }}")
+            appendLine("Turnstile sitekey: ${store.publicTurnstileSitekeySummary()}")
             appendLine("User-Agent: ${ui.userAgent.ifBlank { "-" }}")
         }
     }
@@ -12393,16 +12405,20 @@ fun openTopicSearch(topicId: Long, title: String) {
         resumeAfterVerification = null
         val targetScreen = if (verificationReturnScreen == Screen.Boot) Screen.Login else verificationReturnScreen
         _state.update { it.copy(screen = targetScreen) }
-        if (targetScreen == Screen.List) {
-            startGlobalMessageBusIfEligible()
-            activeTopicIds.toList().forEach { tid ->
-                beginReadTracking(tid)
-                startTopicLiveUpdates(tid)
-            }
-        }
         verificationCleanupJob = viewModelScope.launch {
-            browser.stopSessionRequests()
-            browser.restoreClearanceIfVerificationAbandoned()
+            try {
+                browser.stopSessionRequests(completeVerification = false)
+                browser.restoreClearanceIfVerificationAbandoned()
+            } finally {
+                store.completeVerification()
+            }
+            if (targetScreen == Screen.List && verificationDismissed && _state.value.screen == Screen.List) {
+                startGlobalMessageBusIfEligible()
+                activeTopicIds.toList().forEach { tid ->
+                    beginReadTracking(tid)
+                    startTopicLiveUpdates(tid)
+                }
+            }
         }
     }
 
@@ -12647,6 +12663,13 @@ fun openTopicSearch(topicId: Long, title: String) {
         _state.update {
             it.copy(cookieNames = cookies.keys.sorted(), cookieSavedAt = store.savedAtMillis())
         }
+    }
+
+    val turnstileSitekeySummary: StateFlow<String>
+        get() = store.publicTurnstileSitekeySummaryFlow
+
+    fun refreshTurnstileSitekeySummary() {
+        store.publicTurnstileSitekeySummary()
     }
 
     // ── 1.7.0 新增：俺也一样 / 待审核内容 / 邀请链接 / Markdown 与长图导出 ──

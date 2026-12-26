@@ -16,6 +16,7 @@ internal object NativeTunnelCore {
     fun getFallbackSeeds(): List<String> = nativeGetFallbackSeeds().toList()
     fun getBorrowHosts(): List<String> = nativeGetBorrowHosts().toList()
     fun getProbeSni(): String = nativeGetProbeSni()
+    fun getPreclearanceKey(): String = nativeGetPreclearanceKey()
 
     fun startProxy(targetSuffix: String): Int = nativeStartProxy(targetSuffix)
     fun stopProxy() = nativeStopProxy()
@@ -27,6 +28,7 @@ internal object NativeTunnelCore {
     @JvmStatic private external fun nativeGetFallbackSeeds(): Array<String>
     @JvmStatic private external fun nativeGetBorrowHosts(): Array<String>
     @JvmStatic private external fun nativeGetProbeSni(): String
+    @JvmStatic private external fun nativeGetPreclearanceKey(): String
 
     @JvmStatic private external fun nativeStartProxy(targetSuffix: String): Int
     @JvmStatic private external fun nativeStopProxy()

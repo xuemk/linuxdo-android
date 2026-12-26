@@ -254,7 +254,12 @@ class OkHttpTransport(
                             val transportResult = TransportResult(
                                 status = resp.code,
                                 body = text,
-                                challenged = ChallengeDetector.isChallenge(resp.code, mitigated, text),
+                                challenged = ChallengeDetector.isChallenge(
+                                    resp.code,
+                                    mitigated,
+                                    text,
+                                    resp.header("Content-Type"),
+                                ),
                                 retryAfterSeconds = retryAfter,
                                 sentClearanceFp = activeTag.sentClearanceFp,
                                 cfMitigated = mitigated,
@@ -262,6 +267,7 @@ class OkHttpTransport(
                                 receivedAtElapsedMs = receivedAtElapsed,
                                 sentClearanceGeneration = activeTag.sentClearanceGeneration,
                                 clearanceChallengedNoted = activeTag.clearanceChallengedNoted,
+                                contentType = resp.header("Content-Type"),
                             )
                             if (continuation.isActive) {
                                 continuation.resume(transportResult)

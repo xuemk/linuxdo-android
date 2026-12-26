@@ -8,7 +8,78 @@ const authOnlyTabs = new Set();
 const authRequestSessions = new Map();
 let latestHeaderCfClearance = "";
 let lastHeaderClearanceAt = 0;
+let latestHeaderCfExpiresAtMs = 0;
 let lastChallengePlatformCompletedAt = 0;
+const tabTurnstileStates = new Map();
+let pendingObservedTurnstile = null;
+let lastReportedObservedSitekey = "";
+let lastReportedObservedHostPath = "";
+let lastReportedObservedAt = 0;
+
+function isExcludedTurnstileHostPath(rawUrl) {
+  try {
+    const path = new URL(rawUrl).pathname.toLowerCase();
+    return path === "/robots.txt" || path.startsWith("/cdn-cgi/");
+  } catch (error) {
+    return true;
+  }
+}
+
+function extractTurnstileSitekeyFromUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.origin !== "https://challenges.cloudflare.com") return "";
+    const idx = url.pathname.indexOf("/turnstile/");
+    if (idx < 0) return "";
+    const after = url.pathname.slice(idx + "/turnstile/".length);
+    const matches = after.split("/").filter(seg => /^0x4[0-9A-Za-z_-]{12,72}$/.test(seg));
+    return matches.length === 1 ? matches[0] : "";
+  } catch (error) {
+    return "";
+  }
+}
+
+function flushObservedTurnstile() {
+  if (!cookieControlPort || !pendingObservedTurnstile) return;
+  const payload = pendingObservedTurnstile;
+  pendingObservedTurnstile = null;
+  try {
+    cookieControlPort.postMessage({ type: "turnstileSitekeyObserved", ...payload });
+  } catch (error) {
+    pendingObservedTurnstile = payload;
+  }
+}
+
+function reportObservedTurnstileSitekey(sitekey, hostPath, pageStatus) {
+  const now = Date.now();
+  if (
+    sitekey === lastReportedObservedSitekey &&
+    hostPath === lastReportedObservedHostPath &&
+    now - lastReportedObservedAt < 60_000
+  ) {
+    return;
+  }
+  lastReportedObservedSitekey = sitekey;
+  lastReportedObservedHostPath = hostPath;
+  lastReportedObservedAt = now;
+  pendingObservedTurnstile = { sitekey, hostPath, pageStatus };
+  flushObservedTurnstile();
+  connectCookieControl();
+}
+
+function parseSetCookieExpiresAtMs(line) {
+  const maxAgeMatch = String(line || "").match(/;\s*max-age\s*=\s*(-?\d+)/i);
+  if (maxAgeMatch) {
+    const sec = Number(maxAgeMatch[1]);
+    if (Number.isFinite(sec)) return sec <= 0 ? -1 : Date.now() + sec * 1000;
+  }
+  const expiresMatch = String(line || "").match(/;\s*expires\s*=\s*([^;]+)/i);
+  if (expiresMatch) {
+    const parsed = Date.parse(expiresMatch[1].trim());
+    if (Number.isFinite(parsed)) return parsed > 0 ? parsed : -1;
+  }
+  return 0;
+}
 
 function isForumUrl(value) {
   try {
@@ -115,6 +186,8 @@ browser.webRequest.onBeforeSendHeaders.addListener(async details => {
   for (const [name, value] of incoming) {
     if (name === "_t") continue;
     if (name === "cf_clearance") {
+      const expiresAtMs = authorization.cfClearanceExpiresAtMs;
+      if (expiresAtMs > 0 && expiresAtMs <= Date.now()) continue;
       if (authorization.challenged.has(value) || cookies.some(([key]) => key === name)) continue;
     } else if (/^(cf_|__?cf)/i.test(name)) {
       continue;
@@ -135,6 +208,29 @@ browser.webRequest.onBeforeSendHeaders.addListener(async details => {
 
 // 隔离 H5 保持单向授权；普通容器仅回传日常请求的主站 _t 轮换。
 browser.webRequest.onHeadersReceived.addListener(async details => {
+  if (details.type === "main_frame" && details.tabId >= 0 && isForumUrl(details.url)) {
+    const status = Number(details.statusCode) || 0;
+    if (status >= 300 && status < 400) {
+      tabTurnstileStates.delete(details.tabId);
+    } else {
+      const headers = details.responseHeaders || [];
+      const hasChallengeHeader = headers.some(header =>
+        header.name && header.name.toLowerCase() === "cf-mitigated" && /challenge/i.test(header.value || "")
+      );
+      const isChallenge = hasChallengeHeader || status === 403 || status === 503;
+      const confirmedNormal = !isChallenge &&
+        !isolatedAuthTabs.has(details.tabId) &&
+        !isExcludedTurnstileHostPath(details.url) &&
+        ((status >= 200 && status < 300) || status === 404);
+      tabTurnstileStates.set(details.tabId, {
+        url: details.url,
+        statusCode: status,
+        isChallenge,
+        confirmedNormal,
+        preclearanceInjected: false
+      });
+    }
+  }
   const authHeaders = [];
   if (isForumUrl(details.url)) {
     for (const header of details.responseHeaders || []) {
@@ -146,8 +242,19 @@ browser.webRequest.onHeadersReceived.addListener(async details => {
         const name = pair.slice(0, separator).trim();
         const value = pair.slice(separator + 1).trim();
         if (name.toLowerCase() === "cf_clearance" && value) {
-          latestHeaderCfClearance = value;
-          lastHeaderClearanceAt = Date.now();
+          const expiresAtMs = parseSetCookieExpiresAtMs(line);
+          const isolated = isolatedAuthTabs.get(details.tabId);
+          if (expiresAtMs === 0 || expiresAtMs > Date.now()) {
+            if (isolated) {
+              isolated.cookies.set("cf_clearance", value);
+              isolated.cfClearanceExpiresAtMs = expiresAtMs;
+              isolated.challenged.delete(value);
+            } else {
+              latestHeaderCfClearance = value;
+              lastHeaderClearanceAt = Date.now();
+              latestHeaderCfExpiresAtMs = expiresAtMs;
+            }
+          }
         }
         if (name === "_t") authHeaders.push(line);
       }
@@ -194,11 +301,28 @@ browser.webRequest.onCompleted.addListener(details => {
   }
 }, { urls: [FORUM_ORIGIN + "/*"] });
 browser.webRequest.onErrorOccurred.addListener(forgetAuthRequest, { urls: [FORUM_ORIGIN + "/*"] });
+browser.webRequest.onBeforeRequest.addListener(details => {
+  if (details.tabId >= 0) tabTurnstileStates.delete(details.tabId);
+}, { urls: ["<all_urls>"], types: ["main_frame"] });
+browser.webRequest.onBeforeRequest.addListener(details => {
+  if (details.tabId < 0 || isolatedAuthTabs.has(details.tabId)) return;
+  const sitekey = extractTurnstileSitekeyFromUrl(details.url);
+  if (!sitekey) return;
+  const tabState = tabTurnstileStates.get(details.tabId);
+  if (!tabState || !tabState.confirmedNormal || tabState.isChallenge || tabState.preclearanceInjected) return;
+  const parentUrl = details.documentUrl || details.originUrl || "";
+  if (!isForumUrl(parentUrl) || isExcludedTurnstileHostPath(parentUrl)) return;
+  if (!isForumUrl(tabState.url) || isExcludedTurnstileHostPath(tabState.url)) return;
+  let hostPath = "/";
+  try { hostPath = new URL(tabState.url).pathname || "/"; } catch (error) { return; }
+  reportObservedTurnstileSitekey(sitekey, hostPath, tabState.statusCode || 200);
+}, { urls: ["https://challenges.cloudflare.com/*"], types: ["sub_frame"] });
 browser.tabs.onRemoved.addListener(tabId => {
   isolatedAuthTabs.delete(tabId);
   sharedAuthTabs.delete(tabId);
   responseSyncTabs.delete(tabId);
   authOnlyTabs.delete(tabId);
+  tabTurnstileStates.delete(tabId);
 });
 
 async function cookiesInStore(store) {
@@ -354,6 +478,7 @@ function connectCookieControl() {
         if (request.command === "clearSiteCookies") {
           latestHeaderCfClearance = "";
           lastHeaderClearanceAt = 0;
+          latestHeaderCfExpiresAtMs = 0;
           lastChallengePlatformCompletedAt = 0;
           const cookies = await cookiesInStore("firefox-default");
           for (const cookie of cookies) await removeCookie(cookie, "firefox-default");
@@ -361,6 +486,7 @@ function connectCookieControl() {
         } else if (request.command === "clearCfClearance") {
           latestHeaderCfClearance = "";
           lastHeaderClearanceAt = 0;
+          latestHeaderCfExpiresAtMs = 0;
           lastChallengePlatformCompletedAt = 0;
           const store = "firefox-default";
           const cookies = await cookiesInStore(store);
@@ -380,6 +506,7 @@ function connectCookieControl() {
         } else if (request.command === "prepareTargetChallenge") {
           latestHeaderCfClearance = "";
           lastHeaderClearanceAt = 0;
+          latestHeaderCfExpiresAtMs = 0;
           lastChallengePlatformCompletedAt = 0;
           const store = "firefox-default";
           const scope = { storeId: store };
@@ -404,17 +531,36 @@ function connectCookieControl() {
           }
           port.postMessage({ id: request.id, value: true });
         } else if (request.command === "readCfClearances") {
+          const nowMs = Date.now();
           const cookies = await cookiesInStore("firefox-default");
-          const values = cookies
-            .filter(cookie => cookie.name && cookie.name.toLowerCase() === "cf_clearance" && cookie.value)
-            .map(cookie => cookie.value);
-          if (latestHeaderCfClearance && !values.includes(latestHeaderCfClearance)) {
-            values.push(latestHeaderCfClearance);
+          const values = [];
+          const clearanceExpiriesMs = {};
+          for (const cookie of cookies) {
+            if (!cookie.name || cookie.name.toLowerCase() !== "cf_clearance" || !cookie.value) continue;
+            let expMs = 0;
+            if (typeof cookie.expirationDate === "number" && Number.isFinite(cookie.expirationDate)) {
+              expMs = Math.round(cookie.expirationDate * 1000);
+              if (expMs > 0 && expMs <= nowMs) continue;
+            }
+            if (!values.includes(cookie.value)) values.push(cookie.value);
+            if (expMs > nowMs) {
+              clearanceExpiriesMs[cookie.value] = Math.max(clearanceExpiriesMs[cookie.value] || 0, expMs);
+            }
+          }
+          if (latestHeaderCfClearance && (latestHeaderCfExpiresAtMs === 0 || latestHeaderCfExpiresAtMs > nowMs)) {
+            if (!values.includes(latestHeaderCfClearance)) values.push(latestHeaderCfClearance);
+            if (latestHeaderCfExpiresAtMs > nowMs) {
+              clearanceExpiriesMs[latestHeaderCfClearance] = Math.max(
+                clearanceExpiriesMs[latestHeaderCfClearance] || 0,
+                latestHeaderCfExpiresAtMs
+              );
+            }
           }
           port.postMessage({
             id: request.id,
             value: true,
             clearances: values,
+            clearanceExpiriesMs,
             challengeCompletedAt: lastChallengePlatformCompletedAt,
             headerClearanceAt: lastHeaderClearanceAt
           });
@@ -436,6 +582,7 @@ function connectCookieControl() {
       if (!retiredByHost) retry();
     });
     flushNativeAuthRequests();
+    flushObservedTurnstile();
   } catch (error) { retry(); }
 }
 connectCookieControl();
@@ -445,6 +592,39 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
     throw new Error("Unsupported authentication origin");
   }
   const tabId = sender.tab && sender.tab.id;
+  if (request.command === "markPreclearanceMounted") {
+    if (Number.isInteger(tabId) && tabId >= 0) {
+      const prev = tabTurnstileStates.get(tabId) || { url: sender.url, statusCode: 200, isChallenge: false };
+      tabTurnstileStates.set(tabId, {
+        ...prev,
+        confirmedNormal: false,
+        preclearanceInjected: true
+      });
+    }
+    return true;
+  }
+  if (request.command === "reportTurnstileTabState") {
+    if (Number.isInteger(tabId) && tabId >= 0 && !isolatedAuthTabs.has(tabId)) {
+      const existingState = tabTurnstileStates.get(tabId);
+      if (request.managedChallenge === true) {
+        const prev = existingState || { url: sender.url, statusCode: 0, preclearanceInjected: false };
+        tabTurnstileStates.set(tabId, {
+          ...prev,
+          isChallenge: true,
+          confirmedNormal: false
+        });
+      } else if (!existingState && !isExcludedTurnstileHostPath(sender.url)) {
+        tabTurnstileStates.set(tabId, {
+          url: sender.url,
+          statusCode: 200,
+          isChallenge: false,
+          confirmedNormal: true,
+          preclearanceInjected: false
+        });
+      }
+    }
+    return true;
+  }
   if (request.command === "prepareIsolatedInAppSession") {
     if (!Number.isInteger(tabId) || tabId < 0 || typeof request.contextId !== "string" ||
         !/^linuxdo-h5-[a-z0-9-]+-[0-9]+$/.test(request.contextId)) {
@@ -453,11 +633,13 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
     isolatedAuthTabs.set(tabId, {
       cookies: new Map(validCookieEntries(request.cookies)),
       generation: request.generation || null,
+      cfClearanceExpiresAtMs: Number(request.cfClearanceExpiresAtMs) || 0,
       challenged: new Set(Array.isArray(request.challengedClearances) ? request.challengedClearances : [])
     });
     sharedAuthTabs.delete(tabId);
     responseSyncTabs.delete(tabId);
     authOnlyTabs.delete(tabId);
+    tabTurnstileStates.delete(tabId);
     return true;
   }
   if (isolatedAuthTabs.has(tabId)) throw new Error("Isolated H5 cannot read or clear main-site cookies");
@@ -472,6 +654,7 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
     case "clearCf":
       latestHeaderCfClearance = "";
       lastHeaderClearanceAt = 0;
+      latestHeaderCfExpiresAtMs = 0;
       lastChallengePlatformCompletedAt = 0;
       for (const cookie of cookies.filter(cookie => cookie.name === "cf_clearance")) await remove(cookie);
       return true;
@@ -494,22 +677,34 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
       if (Number.isInteger(tabId) && tabId >= 0) responseSyncTabs.add(tabId);
       authOnlyTabs.delete(tabId);
       const challenged = new Set(Array.isArray(request.challengedClearances) ? request.challengedClearances : []);
+      const incomingEntries = validCookieEntries(request.cookies);
+      const incomingCfEntry = incomingEntries.find(([name, value]) => name === "cf_clearance" && !challenged.has(value));
+      const incomingCf = incomingCfEntry ? incomingCfEntry[1] : "";
+      const nowSec = Date.now() / 1000;
       let hasValidCf = false;
       for (const cookie of cookies) {
         if (cookie.name === "cf_clearance") {
-          if (challenged.has(cookie.value)) {
+          const expired = typeof cookie.expirationDate === "number" && cookie.expirationDate > 0 && cookie.expirationDate <= nowSec;
+          if (challenged.has(cookie.value) || expired || (incomingCf && cookie.value !== incomingCf)) {
             try { await remove(cookie); } catch (error) {}
-          } else if (cookie.value) hasValidCf = true;
+          } else if (cookie.value) {
+            hasValidCf = true;
+          }
         }
       }
-      for (const [name, value] of validCookieEntries(request.cookies)) {
+      for (const [name, value] of incomingEntries) {
         if (name === "cf_clearance") {
           if (!hasValidCf && !challenged.has(value)) {
             try {
-              await browser.cookies.set({
+              const setOptions = {
                 url: FORUM_ORIGIN + "/", domain: ".linux.do", name, value,
                 path: "/", secure: true, httpOnly: true, ...scope
-              });
+              };
+              const reqExpMs = Number(request.cfClearanceExpiresAtMs);
+              if (Number.isFinite(reqExpMs) && reqExpMs > Date.now()) {
+                setOptions.expirationDate = Math.max(Math.floor(Date.now() / 1000) + 1, Math.floor(reqExpMs / 1000));
+              }
+              await browser.cookies.set(setOptions);
               hasValidCf = true;
             } catch (error) {}
           }

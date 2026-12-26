@@ -6059,6 +6059,10 @@ fun DiagnosticsScreen(state: UiState, viewModel: MainViewModel, onBack: () -> Un
     val context = LocalContext.current
     val stats by viewModel.diagnostics.stats.collectAsStateWithLifecycle()
     val lines by viewModel.diagnostics.lines.collectAsStateWithLifecycle()
+    val turnstileSitekey by viewModel.turnstileSitekeySummary.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) {
+        viewModel.refreshTurnstileSitekeySummary()
+    }
     val savedAt = if (state.cookieSavedAt == 0L) {
         "-"
     } else {
@@ -6306,6 +6310,8 @@ fun DiagnosticsScreen(state: UiState, viewModel: MainViewModel, onBack: () -> Un
                 InfoRow("需交互验证次数", stats.interactiveRequired.toString())
                 IosDivider()
                 InfoRow("Cookie", state.cookieNames.joinToString(", ").ifEmpty { "无" })
+                IosDivider()
+                InfoRow("Turnstile sitekey", turnstileSitekey)
                 IosDivider()
                 InfoRow("Cookie 更新于", savedAt)
                 IosDivider()

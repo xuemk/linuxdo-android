@@ -16,6 +16,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import androidx.webkit.CookieManagerCompat
 import androidx.webkit.WebViewFeature
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -219,6 +222,10 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     private val clearanceGenByFp = LinkedHashMap<String, Long>()
     @Volatile private var activeClearanceValue: String? = null
     @Volatile private var activeClearanceFp: String = "-"
+    @Volatile private var activeClearanceExpiresAtMs: Long = 0L
+    /** 在位票是否已在当前网络下得到证实（主站 2xx 或刚过盾换入）；切网/切代理/换 DoH 后失效。 */
+    private var activeClearanceVerifiedInCurrentNetwork = false
+    private var clearanceNetworkEpoch = 0L
     @Volatile private var freshClearanceGraceUntilElapsed = 0L
     @Volatile private var sameGenHard403Hits = 0
     @Volatile private var firstSameGenHard403AtElapsed = 0L
@@ -281,16 +288,23 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     }
 
     /** 新凭据落盘/同步完成后晋升代际，清空旧软状态并开启 8 秒同代际边缘同步短缓冲窗（切网即清）。 */
-    fun onClearanceRotated(newClearance: String?, source: String): Long {
+    fun onClearanceRotated(
+        newClearance: String?,
+        source: String,
+        expiresAtMs: Long = 0L,
+    ): Long {
         val clean = newClearance?.trim().orEmpty()
         if (clean.isEmpty()) return clearanceGenerationCounter.get()
         val fp = org.linuxdo.android.net.NetDiagnostics.fingerprint(clean)
+        val sanitizedExpiry = expiresAtMs.coerceAtLeast(0L)
         var rotated = false
         val resultGen = synchronized(challengedClearanceLock) {
+            activeClearanceVerifiedInCurrentNetwork = true
             if (clean != activeClearanceValue) {
                 rotated = true
                 activeClearanceValue = clean
                 activeClearanceFp = fp
+                activeClearanceExpiresAtMs = sanitizedExpiry
                 val nextGen = clearanceGenerationCounter.incrementAndGet()
                 rememberClearanceGenLocked(fp, nextGen)
                 challengedClearances.remove(clean)
@@ -301,11 +315,16 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 freshClearanceGraceUntilElapsed = SystemClock.elapsedRealtime() + FRESH_CLEARANCE_EDGE_GRACE_MS
                 nextGen
             } else {
+                if (sanitizedExpiry > activeClearanceExpiresAtMs) {
+                    activeClearanceExpiresAtMs = sanitizedExpiry
+                }
                 clearanceGenerationCounter.get()
             }
         }
         if (rotated) {
+            recordClearanceIssued(clean)
             touchPublicTurnstileSitekey("凭据换新:$source")
+            TopicRepository.clearGetRevalidateCooldown("凭据换新:$source")
         }
         return resultGen
     }
@@ -322,16 +341,52 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         }
 
     /** 收到当前代际 2xx 健康响应后重置同代际连续硬 403 计数，避免早先偶发边缘波动累及后续。 */
-    fun noteHealthyClearanceResponse(usedGeneration: Long) {
+    fun noteHealthyClearanceResponse(usedGeneration: Long, sentNetworkEpoch: Long) {
         if (usedGeneration <= 0L) return
         synchronized(challengedClearanceLock) {
-            if (usedGeneration == clearanceGenerationCounter.get() &&
-                (sameGenHard403Hits > 0 || firstSameGenHard403AtElapsed > 0L)
-            ) {
-                sameGenHard403Hits = 0
-                firstSameGenHard403AtElapsed = 0L
-            }
+            if (usedGeneration != clearanceGenerationCounter.get()) return
+            val active = activeClearanceValue
+            if (active.isNullOrBlank() || isClearanceChallengedLocked(active, activeClearanceFp)) return
+            // 切网前发出、切网后才返回的 2xx 不能证明该票在新网络下有效
+            if (sentNetworkEpoch == clearanceNetworkEpoch) activeClearanceVerifiedInCurrentNetwork = true
+            sameGenHard403Hits = 0
+            firstSameGenHard403AtElapsed = 0L
         }
+    }
+
+    /** 冷启动后重新采纳同一张票时保留原签发时间。 */
+    private fun recordClearanceIssued(clearance: String) {
+        val hash = authTokenHash(clearance)
+        if (plainPrefs.getString(KEY_CLEARANCE_ISSUED_HASH, null) == hash) return
+        plainPrefs.edit()
+            .putString(KEY_CLEARANCE_ISSUED_HASH, hash)
+            .putLong(KEY_CLEARANCE_ISSUED_AT, System.currentTimeMillis())
+            .apply()
+    }
+
+    /** 在位 cf_clearance 的票龄；无票返回 null，签发时间未知返回 Long.MAX_VALUE。 */
+    fun activeClearanceAgeMs(): Long? {
+        val clearance = syncFromWebView()[Config.CF_CLEARANCE_COOKIE]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (plainPrefs.getString(KEY_CLEARANCE_ISSUED_HASH, null) != authTokenHash(clearance)) return Long.MAX_VALUE
+        val age = System.currentTimeMillis() - plainPrefs.getLong(KEY_CLEARANCE_ISSUED_AT, 0L)
+        return if (age >= 0L) age else Long.MAX_VALUE
+    }
+
+    fun currentClearanceNetworkEpoch(): Long = synchronized(challengedClearanceLock) { clearanceNetworkEpoch }
+
+    /** 出口或解析链路已变化：解除在位票粘性，等待当前网络重新证实；不影响票据本身与作废记录。 */
+    fun markClearanceNetworkChanged() {
+        synchronized(challengedClearanceLock) {
+            clearanceNetworkEpoch++
+            activeClearanceVerifiedInCurrentNetwork = false
+        }
+    }
+
+    private fun resetActiveClearanceLocked() {
+        activeClearanceValue = null
+        activeClearanceFp = "-"
+        activeClearanceExpiresAtMs = 0L
+        activeClearanceVerifiedInCurrentNetwork = false
     }
 
     private fun isClearanceChallengedLocked(trimmed: String, fp: String): Boolean {
@@ -508,6 +563,12 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             .toMutableList()
             .also { revokedClearanceHashes = it }
 
+    private val _publicTurnstileSitekeySummary by lazy {
+        MutableStateFlow(computePublicTurnstileSitekeySummary())
+    }
+    val publicTurnstileSitekeySummaryFlow: StateFlow<String>
+        get() = _publicTurnstileSitekeySummary.asStateFlow()
+
     /**
      * 缓存站点公开嵌入的 Turnstile sitekey（仅接受非挑战源站页面提取到的唯一合规 key），
      * 供离屏/前台挑战页在加载时发起 `interaction-only` Preclearance 预签，降低切网后手动点选频率。
@@ -515,15 +576,22 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
     fun savePublicTurnstileSitekey(sitekey: String?, source: String): Boolean {
         val clean = sitekey?.trim().orEmpty()
         if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return false
+        val nowMs = System.currentTimeMillis()
         val changed = synchronized(publicTurnstileLock) {
+            val rejectedAt = rejectedTurnstileSitekeys[clean]
+            if (rejectedAt != null && nowMs - rejectedAt in 0L until REJECTED_TURNSTILE_SITEKEY_COOLDOWN_MS) {
+                return false
+            }
+            rejectedTurnstileSitekeys.remove(clean)
             val prev = cachedPublicTurnstileSitekey ?: plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)
             cachedPublicTurnstileSitekey = clean
             plainPrefs.edit()
                 .putString(KEY_PUBLIC_TURNSTILE_SITEKEY, clean)
-                .putLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, System.currentTimeMillis())
+                .putLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, nowMs)
                 .apply()
             prev != clean
         }
+        publicTurnstileSitekeySummary()
         if (changed) {
             org.linuxdo.android.net.NetDiagnostics.log(
                 "[Turnstile配置] 已缓存公开 sitekey (${clean.take(10)}…, 来源=$source)",
@@ -544,6 +612,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 .putLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, System.currentTimeMillis())
                 .apply()
         }
+        publicTurnstileSitekeySummary()
     }
 
     /** 读取站点公开 Turnstile sitekey：进程内常驻不中途截断，磁盘兜底上限 14 天，仅明确配置错清空。 */
@@ -553,11 +622,56 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             if (PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(mem)) return@synchronized mem
             val clean = plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)?.trim().orEmpty()
             val savedAt = plainPrefs.getLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, 0L)
-            if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean)) return@synchronized null
-            if (nowMs - savedAt !in 0L until PUBLIC_TURNSTILE_SITEKEY_MAX_TTL_MS) return@synchronized null
+            if (!PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(clean) ||
+                nowMs - savedAt !in 0L until PUBLIC_TURNSTILE_SITEKEY_MAX_TTL_MS
+            ) {
+                return@synchronized builtinTurnstileSitekeyOrNull()
+            }
             cachedPublicTurnstileSitekey = clean
             clean
         }
+
+    private fun builtinTurnstileSitekeyOrNull(): String? = builtinTurnstileSitekey?.takeIf {
+        plainPrefs.getString(KEY_REJECTED_BUILTIN_SITEKEY, null) != it
+    }
+
+    private fun computePublicTurnstileSitekeySummary(nowMs: Long = System.currentTimeMillis()): String {
+        val (clean, savedAt) = synchronized(publicTurnstileLock) {
+            val mem = cachedPublicTurnstileSitekey?.trim().orEmpty()
+            val diskSavedAt = plainPrefs.getLong(KEY_PUBLIC_TURNSTILE_SITEKEY_AT, 0L)
+            if (PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(mem)) {
+                mem to diskSavedAt
+            } else {
+                val disk = plainPrefs.getString(KEY_PUBLIC_TURNSTILE_SITEKEY, null)?.trim().orEmpty()
+                if (PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(disk) &&
+                    nowMs - diskSavedAt in 0L until PUBLIC_TURNSTILE_SITEKEY_MAX_TTL_MS
+                ) {
+                    cachedPublicTurnstileSitekey = disk
+                    disk to diskSavedAt
+                } else {
+                    "" to 0L
+                }
+            }
+        }
+        if (clean.isEmpty()) {
+            return builtinTurnstileSitekeyOrNull()?.let { "内置 (${it.take(10)}…)" } ?: "未获取"
+        }
+        val prefix = "${clean.take(10)}…"
+        return if (savedAt > 0L) {
+            val timeText = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+                .format(java.util.Date(savedAt))
+            "已缓存 ($prefix, 更新于 $timeText)"
+        } else {
+            "已缓存 ($prefix)"
+        }
+    }
+
+    /** 返回当前公开 Turnstile sitekey 的脱敏状态摘要，并同步更新可观察状态流。 */
+    fun publicTurnstileSitekeySummary(nowMs: Long = System.currentTimeMillis()): String {
+        val summary = computePublicTurnstileSitekeySummary(nowMs)
+        _publicTurnstileSitekeySummary.value = summary
+        return summary
+    }
 
     /** 是否已超过 24 小时软有效期或缺失（供低频后台隔离回捞判定）。 */
     fun needsPublicTurnstileSitekeyRefresh(nowMs: Long = System.currentTimeMillis()): Boolean =
@@ -575,12 +689,23 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         if (cleanErr.isEmpty()) return false
         val matched = TURNSTILE_FATAL_CONFIG_ERROR_REGEX.find(cleanErr)?.value ?: return false
         synchronized(publicTurnstileLock) {
+            val rejected = getPublicTurnstileSitekey()
+            val builtin = builtinTurnstileSitekey
+            if (!rejected.isNullOrEmpty()) {
+                rejectedTurnstileSitekeys[rejected] = System.currentTimeMillis()
+            }
             cachedPublicTurnstileSitekey = null
             plainPrefs.edit()
+                .apply {
+                    if (!builtin.isNullOrEmpty() && rejected == builtin) {
+                        putString(KEY_REJECTED_BUILTIN_SITEKEY, rejected)
+                    }
+                }
                 .remove(KEY_PUBLIC_TURNSTILE_SITEKEY)
                 .remove(KEY_PUBLIC_TURNSTILE_SITEKEY_AT)
                 .apply()
         }
+        publicTurnstileSitekeySummary()
         org.linuxdo.android.net.NetDiagnostics.log(
             "[Turnstile配置] 命中明确配置错误($matched, 来源=$source)，已清空缓存 sitekey 待重采",
         )
@@ -611,6 +736,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             freshClearanceGraceUntilElapsed = 0L
             sameGenHard403Hits = 0
             firstSameGenHard403AtElapsed = 0L
+            markClearanceNetworkChanged()
         }
     }
 
@@ -754,12 +880,16 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             .map { it.substringAfter('=').trim() }
             .filter { it.isNotBlank() }
             .distinct()
+        val active = synchronized(challengedClearanceLock) { activeClearanceValue }
+            ?.takeIf { it.isNotBlank() && !isClearanceChallenged(it) }
         if (structuredClearances.isNotEmpty()) {
             val bestClearance = structuredClearances
                 .filter { it.expiresAt > now && !isClearanceChallenged(it.value) }
                 .sortedWith(
-                    // 优先选择正常有效期内（<=7天）的新凭据，防止历史超长效僵尸副本（如 2027 年过期）在重启后压过正常凭据
-                    compareByDescending<Cookie> { (it.expiresAt - now) <= MAX_REASONABLE_CF_CLEARANCE_TTL_MS }
+                    // 在位健康值优先于其他历史变体，防止换入短效 Turnstile 票据后被残留长效旧票压过；
+                    // 其次选正常有效期内（<=7天）的新凭据，防止超长效僵尸副本在重启后压过正常凭据
+                    compareByDescending<Cookie> { active != null && it.value == active }
+                        .thenByDescending { (it.expiresAt - now) <= MAX_REASONABLE_CF_CLEARANCE_TTL_MS }
                         .thenByDescending { it.expiresAt }
                         .thenByDescending { it.hostOnly }
                         .thenByDescending { it.path.length }
@@ -767,11 +897,28 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 .firstOrNull()
             if (bestClearance != null) {
                 web[clearanceName] = bestClearance.value
+                if ((bestClearance.expiresAt - now) in 1L..MAX_REASONABLE_CF_CLEARANCE_TTL_MS) {
+                    synchronized(challengedClearanceLock) {
+                        if (activeClearanceValue == null || activeClearanceValue == bestClearance.value) {
+                            if (activeClearanceValue == null) {
+                                activeClearanceValue = bestClearance.value
+                                activeClearanceFp = org.linuxdo.android.net.NetDiagnostics.fingerprint(bestClearance.value)
+                            }
+                            if (activeClearanceExpiresAtMs <= 0L || activeClearanceValue == bestClearance.value) {
+                                activeClearanceExpiresAtMs = maxOf(activeClearanceExpiresAtMs, bestClearance.expiresAt)
+                            }
+                        }
+                    }
+                }
             } else {
                 web.remove(clearanceName)
             }
         } else if (rawClearances.isNotEmpty()) {
-            val bestRaw = rawClearances.lastOrNull { !isClearanceChallenged(it) }
+            val bestRaw = if (active != null && active in rawClearances) {
+                active
+            } else {
+                rawClearances.lastOrNull { !isClearanceChallenged(it) }
+            }
             if (bestRaw != null) {
                 web[clearanceName] = bestRaw
             } else {
@@ -846,11 +993,14 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             }
         }.getOrDefault(emptyList())
 
+        val active = synchronized(challengedClearanceLock) { activeClearanceValue }
+            ?.takeIf { it.isNotBlank() && !isClearanceChallenged(it) }
         val selectedClearance = if (structuredClearances.isNotEmpty()) {
             structuredClearances
                 .filter { it.expiresAt > now && !isClearanceChallenged(it.value) }
                 .sortedWith(
-                    compareByDescending<Cookie> { (it.expiresAt - now) <= MAX_REASONABLE_CF_CLEARANCE_TTL_MS }
+                    compareByDescending<Cookie> { active != null && it.value == active }
+                        .thenByDescending { (it.expiresAt - now) <= MAX_REASONABLE_CF_CLEARANCE_TTL_MS }
                         .thenByDescending { it.expiresAt }
                         .thenByDescending { it.hostOnly }
                         .thenByDescending { it.path.length }
@@ -864,7 +1014,6 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
                 .map { it.substringAfter('=').trim() }
                 .filter { it.isNotBlank() && !isClearanceChallenged(it) }
                 .distinct()
-            val active = activeClearanceValue?.takeIf { it.isNotBlank() && !isClearanceChallenged(it) }
             if (active != null && active in rawClearances) {
                 active
             } else {
@@ -876,6 +1025,67 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             sanitized[clearanceName] = selectedClearance
         }
         return toCookieHeader(sanitized)
+    }
+
+    /** 获取当前权威主站 cf_clearance 的合理过期时间（毫秒时间戳）；无法确认或已过期返回 0L。 */
+    fun currentCfClearanceExpiryMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val current = syncFromWebView()[Config.CF_CLEARANCE_COOKIE]?.takeIf { it.isNotBlank() } ?: return 0L
+        if (isClearanceChallenged(current)) return 0L
+        val structuredExpiry = runCatching {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) return@runCatching 0L
+            val manager = CookieManager.getInstance()
+            val baseHttpUrl = Config.BASE_URL.toHttpUrl()
+            CookieManagerCompat.getCookieInfo(manager, Config.BASE_URL)
+                .mapNotNull { Cookie.parse(baseHttpUrl, it) }
+                .filter {
+                    it.name.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true) &&
+                        it.value == current &&
+                        it.persistent &&
+                        (it.expiresAt - nowMs) in 1L..MAX_REASONABLE_CF_CLEARANCE_TTL_MS
+                }
+                .maxOfOrNull { it.expiresAt }
+                ?: 0L
+        }.getOrDefault(0L)
+        if (structuredExpiry > nowMs) return structuredExpiry
+        return synchronized(challengedClearanceLock) {
+            if (activeClearanceValue == current &&
+                activeClearanceExpiresAtMs > nowMs &&
+                (activeClearanceExpiresAtMs - nowMs) <= MAX_REASONABLE_CF_CLEARANCE_TTL_MS
+            ) {
+                activeClearanceExpiresAtMs
+            } else {
+                0L
+            }
+        }
+    }
+
+    /** 在位主站 cf_clearance 健康且距离自然过期尚余 5 分钟以上时锁定粘性，禁止非验证来源异值反向覆盖。 */
+    fun isActiveClearanceSticky(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val current = syncFromWebView()[Config.CF_CLEARANCE_COOKIE]?.takeIf { it.isNotBlank() } ?: return false
+        if (isClearanceChallenged(current)) return false
+        val verifiedInCurrentNetwork = synchronized(challengedClearanceLock) {
+            activeClearanceVerifiedInCurrentNetwork && activeClearanceValue == current
+        }
+        if (!verifiedInCurrentNetwork) return false
+        val expiryMs = currentCfClearanceExpiryMs(nowMs)
+        if (expiryMs <= 0L) return isSessionOnlyClearance(current)
+        return expiryMs > nowMs + STICKY_CLEARANCE_ROTATION_WINDOW_MS &&
+            (expiryMs - nowMs) <= MAX_REASONABLE_CF_CLEARANCE_TTL_MS
+    }
+
+    /** 票据仅以会话 Cookie 存在且从未得知过期时间；区别于超长效持久化 Cookie 和已知过期的票。 */
+    private fun isSessionOnlyClearance(value: String): Boolean {
+        val expiryKnown = synchronized(challengedClearanceLock) {
+            activeClearanceValue == value && activeClearanceExpiresAtMs > 0L
+        }
+        if (expiryKnown || !WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) return false
+        val baseHttpUrl = Config.BASE_URL.toHttpUrl()
+        val matches = runCatching {
+            CookieManagerCompat.getCookieInfo(CookieManager.getInstance(), Config.BASE_URL)
+                .mapNotNull { Cookie.parse(baseHttpUrl, it) }
+                .filter { it.name.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true) && it.value == value }
+        }.getOrDefault(emptyList())
+        return matches.isNotEmpty() && matches.none { it.persistent }
     }
 
     /**
@@ -1127,6 +1337,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         // 2. 彻底清空所有子站和根域 (.linux.do) 残留的全部污染 Cookie
         manager.removeAllCookies(null)
         manager.flush()
+        synchronized(challengedClearanceLock) { resetActiveClearanceLocked() }
 
         // 3. 仅把核心凭证 _t 纯净重新种回主站 Host
         manager.setCookie(Config.BASE_URL, "${Config.SESSION_COOKIE}=$token; Path=/; Secure; HttpOnly; SameSite=Lax")
@@ -1286,6 +1497,9 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
      */
     fun clearCookie(name: String): Boolean {
         save(storedCookies() - name)
+        if (name.equals(Config.CF_CLEARANCE_COOKIE, ignoreCase = true)) {
+            synchronized(challengedClearanceLock) { resetActiveClearanceLocked() }
+        }
         val manager = CookieManager.getInstance()
         val expiry = "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
         // 1. 结构化逐条删除：按 WebView 里每个同名副本的真实 Domain/Path/Secure/HttpOnly/SameSite/Partitioned 精确覆盖，
@@ -1528,6 +1742,7 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         val uid = currentUserId()
         saveCsrfToken(uid, null)
         advanceSessionGeneration()
+        synchronized(challengedClearanceLock) { resetActiveClearanceLocked() }
         clearTopicNotificationLevels()
         clearCurrentUserId()
         plainPrefs.edit().remove(KEY_LAST_SEEN_NOTIFICATION_ID).apply()
@@ -2440,6 +2655,10 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
         private const val KEY_REVOKED_CLEARANCES = "revoked_cf_clearance_hashes_v1"
         private const val KEY_PUBLIC_TURNSTILE_SITEKEY = "public_turnstile_sitekey_v1"
         private const val KEY_PUBLIC_TURNSTILE_SITEKEY_AT = "public_turnstile_sitekey_at_v1"
+        private const val KEY_REJECTED_BUILTIN_SITEKEY = "rejected_builtin_turnstile_sitekey_v1"
+        private const val REJECTED_TURNSTILE_SITEKEY_COOLDOWN_MS = 6 * 3_600_000L
+        private const val KEY_CLEARANCE_ISSUED_HASH = "cf_clearance_issued_hash_v1"
+        private const val KEY_CLEARANCE_ISSUED_AT = "cf_clearance_issued_at_v1"
         private const val PUBLIC_TURNSTILE_SITEKEY_TTL_MS = 24 * 3_600_000L
         private const val PUBLIC_TURNSTILE_SITEKEY_MAX_TTL_MS = 14 * 86_400_000L
         private const val FRESH_CLEARANCE_EDGE_GRACE_MS = 8_000L
@@ -2449,8 +2668,15 @@ class SessionStore(context: Context) : org.linuxdo.android.net.DohConfigProvider
             Regex("(?<![0-9A-Za-z_])(110100|110110|110200|110420|400020|invalid_sitekey)(?![0-9A-Za-z_])", RegexOption.IGNORE_CASE)
         private val PUBLIC_TURNSTILE_SITEKEY_REGEX = Regex("^0x4[0-9A-Za-z_-]{12,72}$")
         private val publicTurnstileLock = Any()
+        private val rejectedTurnstileSitekeys = mutableMapOf<String, Long>()
+        private val builtinTurnstileSitekey: String? by lazy {
+            runCatching { org.linuxdo.android.net.NativeTunnelCore.getPreclearanceKey().trim() }
+                .getOrNull()
+                ?.takeIf { PUBLIC_TURNSTILE_SITEKEY_REGEX.matches(it) }
+        }
         private const val CHALLENGED_CLEARANCE_PAUSE_MS = 60_000L
         private const val MAX_REASONABLE_CF_CLEARANCE_TTL_MS = 7 * 86_400_000L
+        private const val STICKY_CLEARANCE_ROTATION_WINDOW_MS = 5 * 60_000L
 
         // ── DoH 相关偏好 ──────────────────────────────────────────────────────────
         const val KEY_DOH_ENABLED = "doh_enabled"

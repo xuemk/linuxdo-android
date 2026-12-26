@@ -349,7 +349,7 @@ class UserApiKeyAuthService(
      */
     private suspend fun fetchCsrf(generation: Long): String {
         try {
-            return requestCsrf(generation)
+            return requestCsrf(generation, allowChallenge429 = true)
         } catch (_: NeedsInteractiveVerification) {
             diagnostics.log("网页授权 CSRF 遇到挑战，尝试一次静默验证")
         }
@@ -361,7 +361,7 @@ class UserApiKeyAuthService(
             throw NeedsInteractiveVerification("网页授权需要完成安全验证", readProbePath = "/session/csrf")
         }
         diagnostics.log("CSRF 静默重验证已完成，重放请求")
-        return requestCsrf(generation)
+        return requestCsrf(generation, allowChallenge429 = false)
     }
 
     /**
@@ -371,7 +371,7 @@ class UserApiKeyAuthService(
      * 更容易被 301/404 或挑战页顶掉，取不到 JSON 体。Headers 与网页端完全一致，
      * 让服务端按 AJAX 请求处理。
      */
-    private suspend fun requestCsrf(generation: Long): String {
+    private suspend fun requestCsrf(generation: Long, allowChallenge429: Boolean = false): String {
         // OkHttp 侧读的是加密存储里的 Cookie 快照，必须先与 WebView 现场对齐，
         // 否则刚在静默重验证里拿到的 cf_clearance 根本带不上。
         withContext(Dispatchers.Main) {
@@ -387,7 +387,13 @@ class UserApiKeyAuthService(
             .header("Cache-Control", "no-cache")
             .build()
 
-        val response = executeAuthRequest(httpClient, request, "/session/csrf", generation)
+        val response = executeAuthRequest(
+            httpClient,
+            request,
+            "/session/csrf",
+            generation,
+            allowUnauthenticatedChallenge429 = allowChallenge429,
+        )
         if (response.challenged) throw NeedsInteractiveVerification("网页授权 CSRF 需要安全验证", readProbePath = "/session/csrf")
         if (response.status !in 200..299) {
             throw HttpStatusException(response.status, "获取网页登录凭据失败，请稍后重试")
@@ -414,6 +420,7 @@ class UserApiKeyAuthService(
         request: Request,
         label: String,
         generation: Long,
+        allowUnauthenticatedChallenge429: Boolean = false,
         onHeaders: ((okhttp3.Headers) -> Unit)? = null,
     ): TransportResult {
         val execute: suspend (Long) -> TransportResult = { requestRound ->
@@ -443,15 +450,35 @@ class UserApiKeyAuthService(
                                     HttpHeaderUtils.parseRetryAfter(response.header("Retry-After"))
                                 }
                                 val mitigated = response.header("cf-mitigated")
+                                val contentType = response.header("Content-Type")
                                 onHeaders?.invoke(response.headers)
                                 diagnostics.log("网页授权 $label: HTTP ${response.code}, cf-mitigated=${mitigated ?: "-"}")
                                 if (response.code == 429) {
+                                    val isCf429 = ChallengeDetector.isChallenge429(response.code, mitigated, body) ||
+                                        TopicRepository.isCfChallengeBody(body, contentType)
+                                    val sentFp = request.tag(ActiveSessionRequest::class.java)?.sentClearanceFp ?: "-"
+                                    val hasServerWait = (retryAfter ?: 0L) > 0L
+                                    if (allowUnauthenticatedChallenge429 &&
+                                        isCf429 &&
+                                        !hasServerWait &&
+                                        (sentFp == "-" || store.isClearanceChallenged(sentFp))
+                                    ) {
+                                        return@use TransportResult(
+                                            status = response.code,
+                                            body = body,
+                                            challenged = true,
+                                            retryAfterSeconds = retryAfter,
+                                            sentClearanceFp = sentFp,
+                                            cfMitigated = mitigated,
+                                            receivedAtElapsedMs = receivedAt,
+                                            contentType = contentType,
+                                        )
+                                    }
                                     val remaining = TopicRepository.enterRateLimitCooldown(
                                         path = label,
                                         retryAfterSeconds = retryAfter,
                                         sessionStore = store,
-                                        cfChallenge = mitigated?.contains("challenge", ignoreCase = true) == true ||
-                                            TopicRepository.isCfChallengeBody(body),
+                                        cfChallenge = isCf429,
                                         requestRound = requestRound,
                                         requestGeneration = generation,
                                         receivedAtElapsedMs = receivedAt,
@@ -461,9 +488,10 @@ class UserApiKeyAuthService(
                                 TransportResult(
                                     status = response.code,
                                     body = body,
-                                    challenged = ChallengeDetector.isChallenge(response.code, mitigated, body),
+                                    challenged = ChallengeDetector.isChallenge(response.code, mitigated, body, contentType),
                                     retryAfterSeconds = retryAfter,
                                     receivedAtElapsedMs = receivedAt,
+                                    contentType = contentType,
                                 )
                             }
                             if (continuation.isActive) continuation.resume(result)

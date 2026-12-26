@@ -371,6 +371,7 @@ private class SessionHeaderInterceptor(
         }
         builder.header("User-Agent", requestUserAgent)
         val sentClearance = SessionStore.parseCookieHeader(cookieHeader)[Config.CF_CLEARANCE_COOKIE]
+        val sentClearanceNetworkEpoch = store.currentClearanceNetworkEpoch()
         val sentClearanceGen = if (!isIsolatedPublicProbe) {
             store.bindOutgoingClearanceGeneration(sentClearance)
         } else {
@@ -439,7 +440,7 @@ private class SessionHeaderInterceptor(
                 cfVerified = true,
             )
         } else if (!isIsolatedPublicProbe && host == Config.HOST && response.code in 200..299 && sentClearanceGen > 0L) {
-            store.noteHealthyClearanceResponse(sentClearanceGen)
+            store.noteHealthyClearanceResponse(sentClearanceGen, sentClearanceNetworkEpoch)
         }
         if (shouldTraceCfFlow(encodedPath, response.code)) {
             val webClearance = SessionStore.parseCookieHeader(rawWebCookieHeader)[Config.CF_CLEARANCE_COOKIE]

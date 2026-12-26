@@ -1624,11 +1624,16 @@ object MiniAppSessionPool {
             // 子站及隔离容器的授权链只单向接收主站登录态，bootstrap 和子站回跳均不回传 Cookie。
             if (oneWayAuth || !isCurrentHolder() || !isMainForumSyncUrl(pageUrl)) return
             poolScope.launch {
-                val clearances = runCatching { holder.bridge?.readCfClearances() }.getOrNull()
+                val clearanceExpiries = runCatching { holder.bridge?.readCfClearanceExpiries() }.getOrNull()
                     ?.takeIf { it.isNotEmpty() }
-                    ?: withContext(Dispatchers.IO) { GeckoManager.cfClearancesFromDb(appContext).toList() }
+                    ?: withContext(Dispatchers.IO) { GeckoManager.cfClearanceExpiriesFromDb(appContext) }
                 if (isCurrentHolder()) {
-                    browserSession?.syncFreshClearanceFromInAppGecko(clearances, "小程序容器", holder.session)
+                    browserSession?.syncFreshClearanceFromInAppGecko(
+                        clearanceExpiries.keys,
+                        "小程序容器",
+                        holder.session,
+                        clearanceExpiries,
+                    )
                     val pageHost = runCatching { android.net.Uri.parse(pageUrl).host }.getOrNull().orEmpty()
                     org.linuxdo.android.net.NetDiagnostics.log(
                         "小程序容器页面完成(Gecko) host=$pageHost title=${holder.title.take(30)} Cookie清单: " +
@@ -1647,8 +1652,9 @@ object MiniAppSessionPool {
                     val cookies = sessionStore?.syncFromWebView().orEmpty()
                     val challenged = sessionStore?.cfClearancesForVerification()
                         ?.filterTo(mutableSetOf()) { sessionStore.isClearanceChallenged(it) }.orEmpty()
+                    val cfExpiresAtMs = sessionStore?.currentCfClearanceExpiryMs() ?: 0L
                     if (isCurrentHolder() && holder.loadEpoch == epoch) {
-                        holder.bridge?.prepareInAppSessionCookies(cookies, challenged)
+                        holder.bridge?.prepareInAppSessionCookies(cookies, challenged, cfExpiresAtMs)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled

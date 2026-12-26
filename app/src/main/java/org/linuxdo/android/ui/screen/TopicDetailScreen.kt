@@ -7333,13 +7333,18 @@ private fun SandboxedGeckoPreview(
         fun syncClearanceBack(pageUrl: String) {
             if (disposed || !isMainForumSyncUrl(pageUrl)) return
             scope.launch {
-                val clearances = runCatching { bridgeRef?.readCfClearances() }.getOrNull()
+                val clearanceExpiries = runCatching { bridgeRef?.readCfClearanceExpiries() }.getOrNull()
                     ?.takeIf { it.isNotEmpty() }
                     ?: withContext(Dispatchers.IO) {
-                        org.linuxdo.android.net.gecko.GeckoManager.cfClearancesFromDb(context).toList()
+                        org.linuxdo.android.net.gecko.GeckoManager.cfClearanceExpiriesFromDb(context)
                     }
                 if (!disposed) {
-                    browserSession?.syncFreshClearanceFromInAppGecko(clearances, "帖内预览", sessionRef)
+                    browserSession?.syncFreshClearanceFromInAppGecko(
+                        clearanceExpiries.keys,
+                        "帖内预览",
+                        sessionRef,
+                        clearanceExpiries,
+                    )
                 }
             }
         }
@@ -7395,7 +7400,8 @@ private fun SandboxedGeckoPreview(
                                     val challenged = sessionStore?.cfClearancesForVerification()
                                         ?.filterTo(mutableSetOf()) { sessionStore.isClearanceChallenged(it) }
                                         .orEmpty()
-                                    bridgeRef?.prepareInAppSessionCookies(cookies, challenged)
+                                    val cfExpiresAtMs = sessionStore?.currentCfClearanceExpiryMs() ?: 0L
+                                    bridgeRef?.prepareInAppSessionCookies(cookies, challenged, cfExpiresAtMs)
                                 }
                                 if (!disposed) {
                                     bootstrapping = false

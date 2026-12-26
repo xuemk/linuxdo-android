@@ -244,6 +244,8 @@ class AppContainer(context: Context) {
             lastNetworkRouteSignature = nextSig
             if (prevSig != null && prevSig.bypassPhysicalHandle != nextSig.bypassPhysicalHandle) {
                 sessionStore.clearChallengedClearances()
+                org.linuxdo.android.data.TopicRepository.clearGetRevalidateCooldown("物理出口切换", networkChanged = true)
+                browser.clearInteractiveChallengeSkip()
                 anycastPool.clearStickyWinner()
                 dohCoordinator.refreshAnycastOnNetworkChange()
             }
@@ -469,11 +471,23 @@ class AppContainer(context: Context) {
         }
         anycastPool.boundNetworkProvider = { networkMonitor.activePhysicalNetwork(sessionStore.isDohForceOverProxyEnabled()) }
         anycastPool.onBypassDenied = { networkMonitor.noteVpnBypassRejected() }
+        val epochRouteOf = { epoch: org.linuxdo.android.net.TransportEpoch ->
+            Triple(epoch.server.url, epoch.routeMode, epoch.transport != null)
+        }
+        var lastEpochRoute = epochRouteOf(dohCoordinator.currentEpoch.get())
         dohCoordinator.onEpochChanged = { epoch ->
             val label = epochLabel(epoch)
+            // 同节点回收连接也会推进代次，只有解析链路真正变化才解除在位票粘性
+            val epochRoute = epochRouteOf(epoch)
+            if (epochRoute != lastEpochRoute) {
+                lastEpochRoute = epochRoute
+                sessionStore.markClearanceNetworkChanged()
+            }
             okHttpTransport.updateClient(epoch.client, label)
             userApiKeyAuthService.updateClient(epoch.client)
             org.linuxdo.android.net.gecko.GeckoManager.refreshNetworkSettings(context, forceResetTrr = true)
+            org.linuxdo.android.data.TopicRepository.clearGetRevalidateCooldown("DoH链路切换")
+            browser.clearInteractiveChallengeSkip()
             diagnostics.log("网络链路: 切换到 $label")
         }
         networkMonitor.onDefaultNetworkChanged = {
@@ -481,6 +495,8 @@ class AppContainer(context: Context) {
             lastNetworkRouteSignature = routeSignatureOf(networkMonitor.detect())
             diagnostics.log("网络链路: 默认网络已切换，回收连接")
             sessionStore.clearChallengedClearances()
+            org.linuxdo.android.data.TopicRepository.clearGetRevalidateCooldown("默认网络切换", networkChanged = true)
+            browser.clearInteractiveChallengeSkip()
             anycastPool.clearStickyWinner()
             anycastPool.clearDohAlignedIps()
             dohCoordinator.onDefaultNetworkSwitched("默认网络切换")
@@ -518,7 +534,9 @@ class AppContainer(context: Context) {
         if (!networkMonitor.activateTemporaryProxyOrVpnYield(reason, notifyStateCallback = false)) return null
         lastNetworkRouteSignature = routeSignatureOf(networkMonitor.detect())
         sessionStore.clearChallengedClearances()
-        updateWebViewProxyState()
+        org.linuxdo.android.data.TopicRepository.clearGetRevalidateCooldown("验证回退代理/VPN")
+        browser.clearInteractiveChallengeSkip()
+        updateWebViewProxyState(externalChange = false)
         val newGen = dohCoordinator.refreshAwait("验证受阻临时切换代理/VPN")
         return "系统代理/VPN通道" to newGen
     }
@@ -527,8 +545,10 @@ class AppContainer(context: Context) {
      * 根据当前网络环境自动更新 WebView 代理挂载状态（Task 3.1 / 3.5）。
      * 开启 VPN 且启用「代理环境保持 DoH」时挂载物理网卡绕过代理；让渡系统代理时释放本地代理；
      * 纯直连时挂载本地分片代理。并在代理与直连策略切换时仅清理旧网络出口的判废标记，避免误删原凭据。
+     *
+     * [externalChange] 为 false 表示由过盾流程自身回退代理触发，此时不推进补签冷却代次，保证补签失败仍能写入冷却。
      */
-    fun updateWebViewProxyState() {
+    fun updateWebViewProxyState(externalChange: Boolean = true) {
         syncProcessNetworkBinding()
         val netState = networkMonitor.detect()
         val forceOverProxy = sessionStore.isDohForceOverProxyEnabled()
@@ -538,6 +558,8 @@ class AppContainer(context: Context) {
         if (previousPause != null && previousPause != shouldPause) {
             val oldFp = sessionStore.currentCfClearanceFp()
             sessionStore.clearChallengedClearances()
+            org.linuxdo.android.data.TopicRepository.clearGetRevalidateCooldown("代理策略切换", networkChanged = externalChange)
+            browser.clearInteractiveChallengeSkip()
             if (oldFp != "-") {
                 diagnostics.log("网络链路: 出口策略切换(shouldPause: $previousPause -> $shouldPause)，清理旧网络判废记录并保留原凭据(fp=$oldFp)")
             }
@@ -614,6 +636,8 @@ class AppContainer(context: Context) {
                 }
                 diagnostics.log("网络链路: 后台 ${idleMs / 1_000L} 秒后回前台（$resumeReason），全链路重建并轻量预签")
                 sessionStore.clearChallengedClearances()
+                org.linuxdo.android.data.TopicRepository.clearGetRevalidateCooldown(resumeReason, networkChanged = true)
+                browser.clearInteractiveChallengeSkip()
                 anycastPool.clearStickyWinner()
                 anycastPool.clearDohAlignedIps()
                 dohCoordinator.onDefaultNetworkSwitched(resumeReason)
@@ -638,6 +662,8 @@ class AppContainer(context: Context) {
             }
             pendingReason != null -> {
                 diagnostics.log("网络链路: 后台短暂切换回前台（$pendingReason），补跑轻量预签")
+                org.linuxdo.android.data.TopicRepository.clearGetRevalidateCooldown(pendingReason, networkChanged = true)
+                browser.clearInteractiveChallengeSkip()
                 networkMonitor.markTransitionGrace(2_000L)
                 updateWebViewProxyState()
                 browser.schedulePostNetworkSwitchTurnstileRefresh(pendingReason)

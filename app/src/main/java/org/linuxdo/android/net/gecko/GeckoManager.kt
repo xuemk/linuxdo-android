@@ -364,6 +364,7 @@ object GeckoManager {
         onContentPainted: (url: String) -> Unit = {},
         onExternalResponse: ((org.mozilla.geckoview.WebResponse) -> Unit)? = null,
         onContentProcessGone: (isCrash: Boolean) -> Unit = {},
+        onPageStoppedUnsuccessfully: (url: String) -> Unit = {},
     ): GeckoSession {
         val rt = getOrCreateRuntime(context)
         val sessionSettings = GeckoSessionSettings.Builder()
@@ -426,13 +427,18 @@ object GeckoManager {
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             private var progressBucket = -1
+            private var pageStartedInCurrentLoad = false
 
             override fun onPageStart(session: GeckoSession, url: String) {
                 currentUrl = url
                 contentPaintLogged = false
                 progressBucket = -1
-                if (!url.startsWith("https://") && !url.startsWith("http://")) return
+                if (!url.startsWith("https://") && !url.startsWith("http://")) {
+                    pageStartedInCurrentLoad = false
+                    return
+                }
                 pageLoadFailed = false
+                pageStartedInCurrentLoad = true
                 Log.d(TAG, "Gecko onPageStart: ${diagnosticUrl(url)}")
                 onPageStarted(url)
                 onDiagnostic("开始加载 ${diagnosticUrl(url)}")
@@ -449,10 +455,16 @@ object GeckoManager {
             }
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
+                val wasActiveHttpLoad = pageStartedInCurrentLoad
+                pageStartedInCurrentLoad = false
                 Log.d(TAG, "Gecko onPageStop, success=$success")
                 onDiagnostic("加载结束 success=$success 失败标记=$pageLoadFailed ${diagnosticUrl(currentUrl)}")
-                if (success && !pageLoadFailed && (currentUrl.startsWith("https://") || currentUrl.startsWith("http://"))) {
-                    onPageFinished(currentUrl)
+                if (currentUrl.startsWith("https://") || currentUrl.startsWith("http://")) {
+                    if (success && !pageLoadFailed) {
+                        onPageFinished(currentUrl)
+                    } else if (wasActiveHttpLoad && !success && !pageLoadFailed) {
+                        onPageStoppedUnsuccessfully(currentUrl)
+                    }
                 }
             }
         }
@@ -583,14 +595,22 @@ object GeckoManager {
         return result
     }
 
+    /** 清理异步落盘时可能读回任一旧行，验证基线必须保留所有同名 Cookie，并过滤已过期条目。 */
+    fun cfClearanceExpiriesFromDb(context: Context): Map<String, Long> {
+        val result = linkedMapOf<String, Long>()
+        for (entry in readCookieEntriesFromDb(context)) {
+            if (!entry.name.equals("cf_clearance", ignoreCase = true)) continue
+            result[entry.value] = maxOf(result[entry.value] ?: 0L, entry.expiresAtMs)
+        }
+        return result
+    }
+
     /** 清理异步落盘时可能读回任一旧行，验证基线必须保留所有同名 Cookie，而非最后一行。 */
-    fun cfClearancesFromDb(context: Context): Set<String> = readCookiesFromDb(context)
-        .filter { (name, _) -> name.equals("cf_clearance", ignoreCase = true) }
-        .map { (_, value) -> value }
-        .toSet()
+    fun cfClearancesFromDb(context: Context): Set<String> = cfClearanceExpiriesFromDb(context).keys
 
     data class LiveChallengeSnapshot(
         val clearances: Set<String>,
+        val clearanceExpiriesMs: Map<String, Long> = emptyMap(),
         val challengeCompletedAtMs: Long = 0L,
         val headerClearanceAtMs: Long = 0L,
     )
@@ -599,9 +619,19 @@ object GeckoManager {
     suspend fun liveChallengeSnapshot(context: Context): LiveChallengeSnapshot {
         val snapshot = runCatching { GeckoAuthBridge.readMainSiteChallengeSnapshot(context) }
             .getOrDefault(GeckoAuthBridge.MainSiteChallengeSnapshot())
-        val fromDb = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { cfClearancesFromDb(context) }
+        val dbExpiries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            cfClearanceExpiriesFromDb(context)
+        }
+        val mergedExpiries = linkedMapOf<String, Long>()
+        snapshot.clearanceExpiriesMs.forEach { (value, exp) ->
+            if (value.isNotBlank()) mergedExpiries[value] = maxOf(mergedExpiries[value] ?: 0L, exp)
+        }
+        dbExpiries.forEach { (value, exp) ->
+            if (value.isNotBlank()) mergedExpiries[value] = maxOf(mergedExpiries[value] ?: 0L, exp)
+        }
         return LiveChallengeSnapshot(
-            clearances = (snapshot.clearances + fromDb).filter { it.isNotBlank() }.toSet(),
+            clearances = (snapshot.clearances + dbExpiries.keys).filter { it.isNotBlank() }.toSet(),
+            clearanceExpiriesMs = mergedExpiries,
             challengeCompletedAtMs = snapshot.challengeCompletedAtMs,
             headerClearanceAtMs = snapshot.headerClearanceAtMs,
         )
@@ -611,36 +641,53 @@ object GeckoManager {
     suspend fun liveCfClearances(context: Context): Set<String> =
         liveChallengeSnapshot(context).clearances
 
-    private fun readCookiesFromDb(context: Context): List<Pair<String, String>> {
-        val result = mutableListOf<Pair<String, String>>()
+    private data class DbCookieEntry(
+        val name: String,
+        val value: String,
+        val expiresAtMs: Long,
+    )
+
+    private fun readCookiesFromDb(context: Context): List<Pair<String, String>> =
+        readCookieEntriesFromDb(context).map { it.name to it.value }
+
+    private fun readCookieEntriesFromDb(context: Context): List<DbCookieEntry> {
+        val result = mutableListOf<DbCookieEntry>()
         val dbFile = findCookiesDbFile(context) ?: return result
 
         try {
+            val nowMs = System.currentTimeMillis()
             val flags = SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
             val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, flags)
             db.use {
                 val cursor = try {
                     it.rawQuery(
-                        "SELECT name, value FROM moz_cookies WHERE (host = ? OR host = ?) AND " +
+                        "SELECT name, value, expiry FROM moz_cookies WHERE (host = ? OR host = ?) AND " +
                             MAIN_COOKIE_CONTEXT_FILTER + " ORDER BY lastAccessed ASC, expiry ASC",
                         arrayOf(Config.HOST, ".${Config.HOST}")
                     )
                 } catch (_: Throwable) {
                     it.rawQuery(
-                        "SELECT name, value FROM moz_cookies WHERE (host = ? OR host = ?) AND " + MAIN_COOKIE_CONTEXT_FILTER,
+                        "SELECT name, value, expiry FROM moz_cookies WHERE (host = ? OR host = ?) AND " + MAIN_COOKIE_CONTEXT_FILTER,
                         arrayOf(Config.HOST, ".${Config.HOST}")
                     )
                 }
                 cursor.use { c ->
                     val nameIdx = c.getColumnIndex("name")
                     val valIdx = c.getColumnIndex("value")
+                    val expIdx = c.getColumnIndex("expiry")
                     while (c.moveToNext()) {
                         if (nameIdx >= 0 && valIdx >= 0) {
                             val name = c.getString(nameIdx)
                             val value = c.getString(valIdx)
-                            if (!name.isNullOrBlank() && !value.isNullOrBlank()) {
-                                result.add(name to value)
+                            if (name.isNullOrBlank() || value.isNullOrBlank()) continue
+                            val rawExpiry = if (expIdx >= 0 && !c.isNull(expIdx)) c.getLong(expIdx) else 0L
+                            val expiresAtMs = when {
+                                rawExpiry <= 0L -> 0L
+                                rawExpiry > 100_000_000_000L -> rawExpiry
+                                else -> rawExpiry * 1_000L
                             }
+                            if (expiresAtMs in 1L..nowMs) continue
+                            result.add(DbCookieEntry(name, value, expiresAtMs))
                         }
                     }
                 }

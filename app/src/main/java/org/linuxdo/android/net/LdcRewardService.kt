@@ -108,7 +108,7 @@ class LdcRewardService(
             .build()
 
         return try {
-            val (status, responseBody, mitigated) = execute(request)
+            val (status, responseBody, mitigated, contentType) = execute(request)
             val parsed = runCatching { json.parseToJsonElement(responseBody) as? JsonObject }.getOrNull()
             val serverMessage = extractServerMessage(parsed, responseBody)
             val data = parsed?.get("data") as? JsonObject
@@ -119,7 +119,7 @@ class LdcRewardService(
                     diagnostics.log("LDC 打赏成功: @${target.username} $amount LDC trade=$tradeNo")
                     LdcRewardResult.Success(stringOf(data["trade_no"]))
                 }
-                ChallengeDetector.isChallenge(status, mitigated, responseBody) -> {
+                ChallengeDetector.isChallenge(status, mitigated, responseBody, contentType) -> {
                     logFailure(status, tradeNo, credentials, "cloudflare challenge")
                     LdcRewardResult.Failure("credit.linux.do 触发了安全验证，请稍后重试或切换网络")
                 }
@@ -148,7 +148,14 @@ class LdcRewardService(
         }
     }
 
-    private suspend fun execute(request: Request): Triple<Int, String, String?> = suspendCancellableCoroutine { continuation ->
+    private data class RawResponse(
+        val status: Int,
+        val body: String,
+        val mitigated: String?,
+        val contentType: String?,
+    )
+
+    private suspend fun execute(request: Request): RawResponse = suspendCancellableCoroutine { continuation ->
         val call = callFactory().newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
@@ -158,7 +165,14 @@ class LdcRewardService(
 
             override fun onResponse(call: Call, response: Response) {
                 val result = runCatching {
-                    response.use { Triple(it.code, it.body?.string().orEmpty(), it.header("cf-mitigated")) }
+                    response.use {
+                        RawResponse(
+                            it.code,
+                            it.body?.string().orEmpty(),
+                            it.header("cf-mitigated"),
+                            it.header("Content-Type"),
+                        )
+                    }
                 }
                 if (!continuation.isActive) return
                 result.fold(

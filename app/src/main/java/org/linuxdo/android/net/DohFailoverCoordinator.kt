@@ -108,6 +108,8 @@ class DohFailoverCoordinator(
         private const val VERIFY_LOOP_PENALTY_MS = 6 * 60 * 60 * 1000L
         /** 验证页/离屏静默遇连接重置等网络错误时，对当前 DoH 施加 10 分钟短惩罚 */
         private const val VERIFY_LOAD_ERROR_PENALTY_MS = 10 * 60 * 1000L
+        /** 验证页/离屏 Turnstile 卡死或加载异常换线后，30 分钟内跨切网与定时优选均不再自动切回该节点 */
+        private const val VERIFY_STALL_CROSS_NET_PENALTY_MS = 30 * 60 * 1000L
         /** DoH 边缘节点全员回源失败或高延迟劣化时，对该节点施加 5 分钟短惩罚并自动切换 */
         private const val DEGRADED_EDGE_PENALTY_MS = 5 * 60 * 1000L
         private const val FOREGROUND_PROBE_DELAY_MS = 30_000L
@@ -182,6 +184,11 @@ class DohFailoverCoordinator(
 
     /** 验证循环惩罚表：serverId -> 截止时间戳 */
     private val verifyLoopPenalties = ConcurrentHashMap<String, Long>()
+    /** 验证卡死/加载异常跨切网惩罚表：serverId -> 截止时间戳（不受切网 penalties.clear() 清空） */
+    private val verifyStallPenalties = ConcurrentHashMap<String, Long>()
+
+    private fun crossNetPenaltyUntil(serverId: String): Long =
+        maxOf(verifyLoopPenalties[serverId] ?: 0L, verifyStallPenalties[serverId] ?: 0L)
     private var autoOptimizeJob: Job? = null
     private val isAutoOptimizing = AtomicBoolean(false)
     /** 定时优选或验证循环自动换节点后回调新节点 URL，供设置页同步选中状态 */
@@ -354,6 +361,7 @@ class DohFailoverCoordinator(
             failoverMutex.withLock {
                 penalties.remove(server.id)
                 verifyLoopPenalties.remove(server.id)
+                verifyStallPenalties.remove(server.id)
                 synchronized(jitterLock) {
                     jitterCount = 0
                     jitterWindowStart = 0L
@@ -392,7 +400,7 @@ class DohFailoverCoordinator(
                 val now = System.currentTimeMillis()
                 val preferred = resolveInitialServer()
                 val current = effectiveServer.get()
-                val target = if (preferred.id != current.id && (verifyLoopPenalties[preferred.id] ?: 0L) <= now) {
+                val target = if (preferred.id != current.id && crossNetPenaltyUntil(preferred.id) <= now) {
                     effectiveServer.set(preferred)
                     NetDiagnostics.log("DoH 节点随网络切换恢复首选: ${preferred.name} (原运行时节点 ${current.name})")
                     preferred
@@ -430,7 +438,7 @@ class DohFailoverCoordinator(
                 val current = effectiveServer.get()
                 val target = if (idleMs >= 10 * 60_000L) {
                     val preferred = resolveInitialServer()
-                    if (preferred.id != current.id && (verifyLoopPenalties[preferred.id] ?: 0L) <= now) {
+                    if (preferred.id != current.id && crossNetPenaltyUntil(preferred.id) <= now) {
                         effectiveServer.set(preferred)
                         NetDiagnostics.log("DoH 节点随后台久置回前台恢复首选: ${preferred.name} (原运行时节点 ${current.name})")
                         preferred
@@ -530,6 +538,7 @@ class DohFailoverCoordinator(
     fun clearAllPenalties() {
         penalties.clear()
         verifyLoopPenalties.clear()
+        verifyStallPenalties.clear()
         synchronized(jitterLock) {
             jitterCount = 0
             jitterWindowStart = 0L
@@ -578,7 +587,7 @@ class DohFailoverCoordinator(
             val ordered = prioritizedServers()
             val targets = if (pinnedId != null) ordered.filter { it.id == pinnedId } else ordered
             val ahead = targets.takeWhile { it.id != current.id }
-                .filter { (penalties[it.id] ?: 0L) <= now && (verifyLoopPenalties[it.id] ?: 0L) <= now }
+                .filter { (penalties[it.id] ?: 0L) <= now && crossNetPenaltyUntil(it.id) <= now }
             if (ahead.isEmpty()) return false
             val bypassHandle = activeBypassNetwork()?.networkHandle ?: 0L
             for (server in ahead) {
@@ -628,8 +637,8 @@ class DohFailoverCoordinator(
     }
 
     /**
-     * 验证页或离屏静默遇连接重置、DNS 等网络错误时切换下一个可用 DoH 节点，
-     * 对原节点施加 10 分钟短惩罚，但不覆盖用户持久化的手动首选配置。
+     * 验证页或离屏静默遇连接重置、DNS、卡死超时等异常时切换下一个可用 DoH 节点，
+     * 对原节点施加 30 分钟跨切网冷却（不受切网瞬态惩罚清空影响），且不覆盖用户持久化的手动首选配置。
      */
     suspend fun switchAfterVerificationLoadError(reason: String): Pair<DohServer, Long>? {
         if (!canGeckoUseDohForSwitch()) return null
@@ -638,6 +647,7 @@ class DohFailoverCoordinator(
         if (next.id == current.id) return null
         val now = System.currentTimeMillis()
         penalties[current.id] = maxOf(penalties[current.id] ?: 0L, now + VERIFY_LOAD_ERROR_PENALTY_MS)
+        verifyStallPenalties[current.id] = maxOf(verifyStallPenalties[current.id] ?: 0L, now + VERIFY_STALL_CROSS_NET_PENALTY_MS)
         val newGen = switchServerAutomatically(next, "$reason，原节点 ${current.name}", persist = false)
             ?: return null
         return next to newGen
@@ -663,7 +673,9 @@ class DohFailoverCoordinator(
             gen
         } ?: return null
         NetDiagnostics.log("DoH 自动切换节点: ${server.name}，$reason")
-        onServerAutoSwitched?.invoke(server.url)
+        if (persist) {
+            onServerAutoSwitched?.invoke(server.url)
+        }
         return newGen
     }
 
@@ -697,7 +709,7 @@ class DohFailoverCoordinator(
 
         // 按优先级在未受惩罚的节点中选择下一个
         val healthyCandidates = allServers.filter {
-            it.id != current.id && (penalties[it.id] ?: 0L) <= now && (verifyLoopPenalties[it.id] ?: 0L) <= now
+            it.id != current.id && (penalties[it.id] ?: 0L) <= now && crossNetPenaltyUntil(it.id) <= now
         }
         if (healthyCandidates.isNotEmpty()) {
             return healthyCandidates.first()
@@ -705,7 +717,7 @@ class DohFailoverCoordinator(
 
         // 若全部节点都处于惩罚期，选熔断最快到期的节点
         val soonest = allServers.filter { it.id != current.id }
-            .minByOrNull { maxOf(penalties[it.id] ?: 0L, verifyLoopPenalties[it.id] ?: 0L) }
+            .minByOrNull { maxOf(penalties[it.id] ?: 0L, crossNetPenaltyUntil(it.id)) }
         return soonest ?: current
     }
 
@@ -916,7 +928,7 @@ class DohFailoverCoordinator(
         if (targetGen != currentEpoch.get().generation || effectiveServer.get().id != server.id) return false
         val now = System.currentTimeMillis()
         val next = prioritizedServers().firstOrNull {
-            it.id != server.id && (penalties[it.id] ?: 0L) <= now && (verifyLoopPenalties[it.id] ?: 0L) <= now
+            it.id != server.id && (penalties[it.id] ?: 0L) <= now && crossNetPenaltyUntil(it.id) <= now
         } ?: return false
         penalties[server.id] = maxOf(penalties[server.id] ?: 0L, now + DEGRADED_EDGE_PENALTY_MS)
         // 从独立的 scope 协程发起切换，避免 switchServerAutomatically 内的 edgeIpSyncJob?.cancel() 误取消当前逻辑。

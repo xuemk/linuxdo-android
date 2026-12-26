@@ -645,6 +645,7 @@
     const sitekey = String(rawSitekey || "").trim();
     if (!/^0x4[0-9A-Za-z_-]{12,72}$/.test(sitekey)) return "invalid_sitekey";
     if (document.getElementById("__linuxdo_preclearance") || preclearanceLoading) return "already";
+    try { browser.runtime.sendMessage({ command: "markPreclearanceMounted" }).catch(() => {}); } catch (_) {}
 
     const report = (event, extra) => {
       try {
@@ -838,6 +839,7 @@
   });
 
   let lastTurnstileProbeEncoded = "";
+  let lastTurnstileTabStateKey = "";
 
   function probePublicTurnstileSitekey() {
     if (!isMainForumOrigin || !document.documentElement) return;
@@ -857,6 +859,17 @@
           lower.indexOf("404-body") !== -1
         );
       const pageType = isManagedChallenge ? "managed_challenge" : (isOrigin404 ? "origin_404" : "normal_origin");
+      const tabStateKey = pageType + "|" + (isManagedChallenge ? "1" : "0") + "|" + (location.pathname || "/");
+      if (tabStateKey !== lastTurnstileTabStateKey) {
+        lastTurnstileTabStateKey = tabStateKey;
+        try {
+          browser.runtime.sendMessage({
+            command: "reportTurnstileTabState",
+            pageType,
+            managedChallenge: isManagedChallenge
+          }).catch(() => {});
+        } catch (_) {}
+      }
       const hasTurnstileScript = !!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]');
       const keys = [];
       const addKey = raw => {

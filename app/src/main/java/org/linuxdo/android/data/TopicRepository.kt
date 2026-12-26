@@ -631,7 +631,12 @@ class TopicRepository(
                         if (store.sessionChanging || store.sessionGeneration != expectedGeneration) return@withPermit null
                         probeClient.newCall(probeReq).execute().use { resp ->
                             val body = resp.body?.string().orEmpty()
-                            val challenged = ChallengeDetector.isChallenge(resp.code, resp.header("cf-mitigated"), body) ||
+                            val challenged = ChallengeDetector.isChallenge(
+                                resp.code,
+                                resp.header("cf-mitigated"),
+                                body,
+                                resp.header("Content-Type"),
+                            ) ||
                                 ChallengeDetector.isChallenge429(resp.code, resp.header("cf-mitigated"), body)
                             Triple(resp.code, challenged, body)
                         }
@@ -1535,7 +1540,10 @@ class TopicRepository(
         notifyUserTrustLevel(uname, level, uid)
     }
 
+    private fun isTimingsGateBusy(): Boolean = Companion.isTimingsGateBusy(sessionStore)
+
     private fun timingsGateBusyReason(): String = when {
+        isClearanceRecovering(sessionStore) -> "发送前正在恢复安全凭据"
         rateLimitRemainingMs() > 0L -> "发送前进入 429 冷却"
         backgroundChallengeQuietRemainingMs() > 0L -> "发送前处于挑战后台静默期"
         else -> "发送前主站通道忙碌"
@@ -1554,7 +1562,7 @@ class TopicRepository(
     private fun fuseTimingsOn429(result: TransportResult, stage: String) {
         val cfChallenge = result.challenged ||
             ChallengeDetector.isChallenge429(result.status, result.cfMitigated, result.body) ||
-            isCfChallengeBody(result.body)
+            isCfChallengeBody(result.body, result.contentType)
         val retryAfterMs = result.retryAfterSeconds?.takeIf { it > 0L }?.coerceAtMost(86_400L)?.times(1_000L) ?: 0L
         val fuseMs = maxOf(retryAfterMs, if (cfChallenge) TIMINGS_CHALLENGE_429_FUSE_MS else TIMINGS_RATE_LIMIT_FUSE_MS)
         timingsCooldownUntil = maxOf(timingsCooldownUntil, SystemClock.elapsedRealtime() + fuseMs)
@@ -1570,7 +1578,7 @@ class TopicRepository(
     fun armPostVerificationRunway(runwayMs: Long) {
         timingsCooldownUntil = SystemClock.elapsedRealtime() + runwayMs
         clearCachedCsrfToken()
-        getRevalidateBlockedUntil = 0L
+        clearGetRevalidateCooldown()
     }
 
     enum class VerificationProbeOutcome {
@@ -1682,7 +1690,7 @@ class TopicRepository(
         val challenge429 = result.status == 429 && (
             result.challenged ||
                 ChallengeDetector.isChallenge429(result.status, result.cfMitigated, result.body) ||
-                isCfChallengeBody(result.body)
+                isCfChallengeBody(result.body, result.contentType)
             )
         if (result.status == 429) {
             // 速率型挑战只由验证页自身递增退避，不写主站全局冷却；真实业务限流仍需全局退让。
@@ -1771,7 +1779,7 @@ class TopicRepository(
                 if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
                     return@launch
                 }
-                if (isRateLimitCoolingDown() || isMainSiteGateBusy() ||
+                if (isRateLimitCoolingDown() || isMainSiteGateBusy() || isClearanceRecovering(store) ||
                     !hasAvailableCsrfToken() ||
                     org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(31_200L) >= 4
                 ) return@launch
@@ -1805,7 +1813,7 @@ class TopicRepository(
                     if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
                         return@withLock null
                     }
-                    if (isRateLimitCoolingDown() || isMainSiteGateBusy() ||
+                    if (isRateLimitCoolingDown() || isMainSiteGateBusy() || isClearanceRecovering(store) ||
                         !hasAvailableCsrfToken() ||
                         org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(31_200L) >= 4
                     ) return@withLock null
@@ -1814,7 +1822,7 @@ class TopicRepository(
                     if (store.sessionChanging || store.sessionGeneration != generation || store.currentUserId() != userId) {
                         return@withLock null
                     }
-                    if (isRateLimitCoolingDown() || isMainSiteGateBusy() ||
+                    if (isRateLimitCoolingDown() || isMainSiteGateBusy() || isClearanceRecovering(store) ||
                         !hasAvailableCsrfToken() ||
                         org.linuxdo.android.net.ZoneRequestLedger.recentApiCount(31_200L) >= 4
                     ) return@withLock null
@@ -2651,6 +2659,7 @@ class TopicRepository(
                 isMainSite = pollIsMainSite,
                 present = false,
                 allowClaimProbe = false,
+                sessionStore = store,
             ) { generation }
             // 长轮询会挂起 70 秒，不能占住恢复期的单并发名额；它只服从放行间隔。
             releaseInFlight(slotTicket)
@@ -2702,10 +2711,16 @@ class TopicRepository(
                             val result = TransportResult(
                                 status = incoming.code,
                                 body = body,
-                                challenged = ChallengeDetector.isChallenge(incoming.code, incoming.header("cf-mitigated"), body),
+                                challenged = ChallengeDetector.isChallenge(
+                                    incoming.code,
+                                    incoming.header("cf-mitigated"),
+                                    body,
+                                    incoming.header("Content-Type"),
+                                ),
                                 retryAfterSeconds = HttpHeaderUtils.extractRetryAfterSeconds(
                                     incoming.header("Retry-After"), incoming.header("x-ratelimit-reset"), body),
                                 receivedAtElapsedMs = SystemClock.elapsedRealtime(),
+                                contentType = incoming.header("Content-Type"),
                             )
                             if (continuation.isActive) continuation.resumeWith(Result.success(result))
                         }
@@ -3950,7 +3965,7 @@ class TopicRepository(
                 throttlePost(burst = true)
                 checkWriteSession(expectedUserId, expectedGeneration)
                 // 上传同样每次发送前（含重试）重新经过冷却/探针/恢复期闸门。
-                val ticket = acquireWriteTicket { sessionStore?.sessionGeneration ?: -1L }
+                val ticket = acquireWriteTicket(sessionStore = sessionStore) { sessionStore?.sessionGeneration ?: -1L }
                 var status = -1
                 try {
                     checkWriteSession(expectedUserId, expectedGeneration)
@@ -3970,7 +3985,7 @@ class TopicRepository(
                 checkWriteSession(expectedUserId, expectedGeneration)
                 diagnostics.recordStatus(transportProvider().name, result.status, "/uploads")
                 if (result.status == 429) {
-                    val cfChallenge = isCfChallengeBody(result.body)
+                    val cfChallenge = isCfChallengeBody(result.body, result.contentType)
                     val cooldownEx = enterRateLimitCooldown(
                         path = "/uploads.json",
                         retryAfterSeconds = result.retryAfterSeconds,
@@ -4073,8 +4088,8 @@ class TopicRepository(
 
     suspend fun searchEditorSuggestions(query: EditorCompletionRequest): List<EditorSuggestion> {
         require(query.marker == '@' || query.marker == '#')
-        // 逐字输入补全绝不阻塞主链路或强闯冷却：遇冷却、正在静默过盾或区域等待 > 2.5s 时立刻退让回本地结果。
-        if (isRateLimitCoolingDown() || isSilentRevalidating()) {
+        // 逐字输入补全绝不阻塞主链路或强闯冷却：遇冷却、正在恢复安全凭据或区域等待 > 2.5s 时立刻退让回本地结果。
+        if (isRateLimitCoolingDown() || isClearanceRecovering(sessionStore)) {
             throw RateLimitException(rateLimitRemainingMs().coerceAtLeast(1_000L))
         }
         val zoneWait = org.linuxdo.android.net.ZoneRequestLedger.nextZoneApiWaitMs(
@@ -4238,7 +4253,7 @@ class TopicRepository(
                 beforeAttempt()
                 awaitZoneApiBudget(present = true, isSubsite = !mainSite)
                 // 每次实际发送（含重试）都重新经过冷却/探针/恢复期闸门，缓存的 CSRF 不能绕过。
-                val ticket = if (mainSite) acquireWriteTicket { sessionStore?.sessionGeneration ?: -1L } else null
+                val ticket = if (mainSite) acquireWriteTicket(sessionStore = sessionStore) { sessionStore?.sessionGeneration ?: -1L } else null
                 var status = -1
                 try {
                     checkWriteSession(expectedUserId, expectedGeneration)
@@ -4259,7 +4274,7 @@ class TopicRepository(
                 diagnostics.recordStatus(transportProvider().name, result.status, path)
                 if (result.status == 429) {
                     val cfChallenge = ChallengeDetector.isChallenge429(result.status, result.cfMitigated, result.body) ||
-                        isCfChallengeBody(result.body)
+                        isCfChallengeBody(result.body, result.contentType)
                     if (cfChallenge) {
                         // 速率型挑战：凭据仍有效。仅在携带过期值时换新值重放，或当前无凭据(sent=-)时静默补签一次，否则递增冷却。
                         // 服务端已给出等待时间时不换值重放、不补签，直接按截止时间冷却。
@@ -4274,7 +4289,7 @@ class TopicRepository(
                             if (result.sentClearanceFp == "-" &&
                                 !isRateLimitCoolingDown() &&
                                 SystemClock.elapsedRealtime() >= getRevalidateBlockedUntil &&
-                                silentRevalidateForGet(path, result.sentClearanceFp, invalidateBeforeAcquire = false)
+                                silentRevalidateForGet(path, result.sentClearanceFp, invalidateBeforeAcquire = false) != null
                             ) {
                                 revalidated = true
                                 csrfRefreshed = true
@@ -4325,7 +4340,7 @@ class TopicRepository(
             } finally {
                 if (result.status == 429 && mainSite) releaseGetProbeForRound(roundSnapshot)
             }
-            if (result.challenged || (result.status == 403 && ChallengeDetector.isChallenge(result.status, "", result.body))) {
+            if (result.challenged || (result.status == 403 && ChallengeDetector.isChallenge(result.status, "", result.body, result.contentType))) {
                 if (requestHost(path) != Config.HOST) {
                     if (!result.clearanceChallengedNoted) {
                         noteRequestClearanceChallenged(result.sentClearanceFp, path, result.sentClearanceGeneration)
@@ -4442,7 +4457,7 @@ class TopicRepository(
                     diagnostics.recordStatus(transportProvider().name, res.status, "/session/current")
                     if (res.status == 429) {
                         status = 429
-                        val cf429 = ChallengeDetector.isChallenge429(res.status, res.cfMitigated, res.body) || isCfChallengeBody(res.body)
+                        val cf429 = ChallengeDetector.isChallenge429(res.status, res.cfMitigated, res.body) || isCfChallengeBody(res.body, res.contentType)
                         if (cf429) {
                             enterChallenge429Cooldown("/session/current.json", res.retryAfterSeconds, res.sentClearanceFp, round, generation, recvAt)
                         } else {
@@ -6113,7 +6128,12 @@ class TopicRepository(
                 currentCoroutineContext().ensureActive()
                 checkSiteSession(userId, generation)
                 val body = response.body?.string().orEmpty()
-                val challenged = ChallengeDetector.isChallenge(response.code, response.header("cf-mitigated"), body) ||
+                val challenged = ChallengeDetector.isChallenge(
+                    response.code,
+                    response.header("cf-mitigated"),
+                    body,
+                    response.header("Content-Type"),
+                ) ||
                     ChallengeDetector.isChallenge429(response.code, response.header("cf-mitigated"), body)
                 if (response.code == 429) {
                     val retryAfter = HttpHeaderUtils.extractRetryAfterSeconds(
@@ -6675,7 +6695,7 @@ class TopicRepository(
                 enterRateLimitCooldown(
                     path = "/session.json",
                     retryAfterSeconds = loginResult.retryAfterSeconds,
-                    cfChallenge = isCfChallengeBody(loginResult.body),
+                    cfChallenge = isCfChallengeBody(loginResult.body, loginResult.contentType),
                     requestRound = postRound,
                     requestGeneration = sessionStore?.sessionGeneration ?: -1L,
                     receivedAtElapsedMs = receivedAt,
@@ -6772,7 +6792,7 @@ class TopicRepository(
                 enterRateLimitCooldown(
                     path = "/u/email-login.json",
                     retryAfterSeconds = result.retryAfterSeconds,
-                    cfChallenge = isCfChallengeBody(result.body),
+                    cfChallenge = isCfChallengeBody(result.body, result.contentType),
                     requestRound = postRound,
                     requestGeneration = sessionStore?.sessionGeneration ?: -1L,
                     receivedAtElapsedMs = receivedAt,
@@ -6809,7 +6829,7 @@ class TopicRepository(
             enterRateLimitCooldown(
                 path = "/session/csrf.json",
                 retryAfterSeconds = result.retryAfterSeconds,
-                cfChallenge = isCfChallengeBody(result.body),
+                cfChallenge = isCfChallengeBody(result.body, result.contentType),
                 requestRound = csrfRound,
                 requestGeneration = sessionStore?.sessionGeneration ?: -1L,
                 receivedAtElapsedMs = receivedAt,
@@ -6868,7 +6888,7 @@ class TopicRepository(
                 enterRateLimitCooldown(
                     path = path,
                     retryAfterSeconds = result.retryAfterSeconds,
-                    cfChallenge = isCfChallengeBody(result.body),
+                    cfChallenge = isCfChallengeBody(result.body, result.contentType),
                     requestRound = postRound,
                     requestGeneration = sessionStore?.sessionGeneration ?: -1L,
                     receivedAtElapsedMs = receivedAt,
@@ -7058,7 +7078,7 @@ class TopicRepository(
                 if (res.status == 429) {
                     fbStatus = 429
                     val cf429 = ChallengeDetector.isChallenge429(res.status, res.cfMitigated, res.body) ||
-                        isCfChallengeBody(res.body)
+                        isCfChallengeBody(res.body, res.contentType)
                     throw if (cf429) {
                         enterChallenge429Cooldown(
                             path = path,
@@ -7119,12 +7139,12 @@ class TopicRepository(
             try {
                 // 服务端已明确给出等待时间时，补签（同样会发请求）和重放都必须等到截止后，这里直接进入冷却。
                 val serverWaitRequired = challenge.isFrom429 && (challenge.retryAfterSeconds ?: 0L) > 0L
-                val silentCleared = !serverWaitRequired && silentRevalidateForGet(
+                val cooldownEpoch = if (serverWaitRequired) null else silentRevalidateForGet(
                     path = path,
                     failedClearanceFp = challenge.failedClearanceFp,
                     invalidateBeforeAcquire = !challenge.isFrom429,
                 )
-                if (!silentCleared) {
+                if (cooldownEpoch == null) {
                     if (challenge.isFrom429) {
                         if (!serverWaitRequired && challenge.failedClearanceFp != "-") {
                             releaseGetProbeForRound(challenge.requestRound)
@@ -7148,28 +7168,24 @@ class TopicRepository(
                 }
                 releaseGetProbeForRound(challenge.requestRound)
                 probeHandedOff = true
+                // 以实际取得凭据的那次补签所在网络为准，换网重试成功后重放仍失败时熔断才能生效
                 return try {
                     pacedGet(path, burst, present, allow429Challenge = false, beforeDispatch = beforeDispatch)
                 } catch (rateLimitAfterRevalidate: RateLimitException) {
                     if (challenge.isFrom429) {
-                        getRevalidateBlockedUntil = maxOf(
-                            getRevalidateBlockedUntil,
-                            SystemClock.elapsedRealtime() + 90_000L,
-                        )
+                        blockGetRevalidate(90_000L, cooldownEpoch)
                     }
                     throw rateLimitAfterRevalidate
                 } catch (retryChallenge: NeedsInteractiveVerification) {
                     releaseGetProbeForRound(retryChallenge.requestRound)
                     // P0-4: CLEARED 后重放立撞 403/503 交互挑战 -> 判定为 cf_clearance 对 OkHttp 通道无效（典型：分应用代理/双栈出口不一致）
                     // 静默过盾进入 60s 熔断，避免后续请求反复空转重载 WebView；仅对前台 GET (present=true) 尝试单次切浏览器栈重放。
-                    getRevalidateBlockedUntil = maxOf(
-                        getRevalidateBlockedUntil,
-                        SystemClock.elapsedRealtime() + CLEARANCE_MISMATCH_COOLDOWN_MS,
-                    )
-                    diagnostics.log(
-                        "静默过盾后重放仍被挑战(sent=${retryChallenge.failedClearanceFp})，判定凭据与 OkHttp 出口不匹配，" +
-                            "熔断静默过盾 ${CLEARANCE_MISMATCH_COOLDOWN_MS / 1_000L}s: $path",
-                    )
+                    if (blockGetRevalidate(CLEARANCE_MISMATCH_COOLDOWN_MS, cooldownEpoch)) {
+                        diagnostics.log(
+                            "静默过盾后重放仍被挑战(sent=${retryChallenge.failedClearanceFp})，判定凭据与 OkHttp 出口不匹配，" +
+                                "熔断静默过盾 ${CLEARANCE_MISMATCH_COOLDOWN_MS / 1_000L}s: $path",
+                        )
+                    }
                     tryFallbackGetWithoutRevalidate(path)?.let { return it }
                     throw retryChallenge
                 }
@@ -7216,46 +7232,47 @@ class TopicRepository(
         path: String,
         failedClearanceFp: String = "-",
         invalidateBeforeAcquire: Boolean = true,
-    ): Boolean {
-        if (requestHost(path) != Config.HOST) return false
-        if (sessionStore?.sessionChanging == true || isRateLimitCoolingDown()) return false
+    ): Long? {
+        if (requestHost(path) != Config.HOST) return null
+        if (sessionStore?.sessionChanging == true || isRateLimitCoolingDown()) return null
         if (SystemClock.elapsedRealtime() < getRevalidateBlockedUntil) {
             diagnostics.logThrottled("get-revalidate", "GET 撞盾: 静默过盾冷却中，直接交由上层处理")
-            return false
+            return null
         }
         val generation = sessionStore?.sessionGeneration
-        var existingFlight: CompletableDeferred<Boolean>? = null
-        var ownedFlight: CompletableDeferred<Boolean>? = null
+        var existingFlight: CompletableDeferred<Long?>? = null
+        var ownedFlight: CompletableDeferred<Long?>? = null
         synchronized(silentRevalidateFlightLock) {
             val active = inFlightSilentRevalidate
             if (active != null && !active.isCompleted) {
                 existingFlight = active
             } else {
-                ownedFlight = CompletableDeferred<Boolean>().also { inFlightSilentRevalidate = it }
+                ownedFlight = CompletableDeferred<Long?>().also { inFlightSilentRevalidate = it }
             }
         }
         if (existingFlight != null) {
-            val sharedCleared = existingFlight!!.await()
+            val sharedEpoch = existingFlight!!.await()
             if (generation != null && generation != sessionStore?.sessionGeneration) {
                 throw CancellationException("会话已切换")
             }
-            if (!sharedCleared) {
+            if (sharedEpoch == null) {
                 diagnostics.logThrottled("get-revalidate", "GET 撞盾: 复用并发静默补签失败结果")
             }
-            return sharedCleared
+            return sharedEpoch
         }
         val deferred = ownedFlight!!
         return try {
-            val cleared = silentRevalidateMutex.withLock {
+            val clearedEpoch = silentRevalidateMutex.withLock {
                 val nowLocked = SystemClock.elapsedRealtime()
                 when {
-                    sessionStore?.sessionChanging == true || isRateLimitCoolingDown() -> false
+                    sessionStore?.sessionChanging == true || isRateLimitCoolingDown() -> null
                     nowLocked < getRevalidateBlockedUntil -> {
                         diagnostics.logThrottled("get-revalidate", "GET 撞盾: 静默过盾冷却中，直接交由上层处理")
-                        false
+                        null
                     }
                     else -> {
-                        val revalidated = transportProvider().revalidate(
+                        var cooldownEpoch = currentGetRevalidateCooldownEpoch()
+                        var revalidated = transportProvider().revalidate(
                             path,
                             failedClearanceFp,
                             requestHost = requestHost(path),
@@ -7264,21 +7281,38 @@ class TopicRepository(
                         if (generation != null && generation != sessionStore?.sessionGeneration) {
                             throw CancellationException("会话已切换")
                         }
+                        val latestEpoch = currentGetRevalidateCooldownEpoch()
+                        if (!revalidated && latestEpoch != cooldownEpoch &&
+                            sessionStore?.sessionChanging != true && !isRateLimitCoolingDown()
+                        ) {
+                            // 失败属于旧网络：在新网络上只重试一次，共用本次结果的请求也等这次结论。
+                            // 旧票是在旧网络被挑战的，不在新网络上重复判废。
+                            diagnostics.log("静默补签期间网络已切换，在新网络上重试一次: $path")
+                            cooldownEpoch = latestEpoch
+                            revalidated = transportProvider().revalidate(
+                                path,
+                                failedClearanceFp,
+                                requestHost = requestHost(path),
+                                invalidateBeforeAcquire = false,
+                            )
+                            if (generation != null && generation != sessionStore?.sessionGeneration) {
+                                throw CancellationException("会话已切换")
+                            }
+                        }
                         if (revalidated) {
                             // 重验证会重新加载首页，Discourse 可能借机换掉 _forum_session
                             clearCachedCsrfToken()
-                        } else {
-                            getRevalidateBlockedUntil = SystemClock.elapsedRealtime() + GET_REVALIDATE_FAILURE_COOLDOWN_MS
+                        } else if (blockGetRevalidate(GET_REVALIDATE_FAILURE_COOLDOWN_MS, cooldownEpoch)) {
                             diagnostics.log("GET 撞盾静默过盾未通过，${GET_REVALIDATE_FAILURE_COOLDOWN_MS / 60_000L} 分钟内不再静默重试: $path")
                         }
-                        revalidated
+                        if (revalidated) cooldownEpoch else null
                     }
                 }
             }
-            deferred.complete(cleared)
-            cleared
+            deferred.complete(clearedEpoch)
+            clearedEpoch
         } catch (t: Throwable) {
-            deferred.complete(false)
+            deferred.complete(null)
             throw t
         } finally {
             synchronized(silentRevalidateFlightLock) {
@@ -7303,16 +7337,16 @@ class TopicRepository(
         ensureRequestAllowed()
         throwIfSiteCoolingDown(host)
         throwIfSubsiteAutoReadBlockedByChallenge(isMainSite = isMainSite, present = present, host = host)
-        awaitGetCooldownOrProbeGate(isMainSite = isMainSite, present = present)
+        awaitGetCooldownOrProbeGate(isMainSite = isMainSite, present = present, sessionStore = sessionStore)
         return getSemaphore.withPermit(highPriority = present) {
             ensureRequestAllowed()
             throwIfSiteCoolingDown(host)
             throwIfSubsiteAutoReadBlockedByChallenge(isMainSite = isMainSite, present = present, host = host)
-            awaitGetCooldownOrProbeGate(isMainSite = isMainSite, present = present)
+            awaitGetCooldownOrProbeGate(isMainSite = isMainSite, present = present, sessionStore = sessionStore)
             var attempt = 0
             var staleReplayed = false
             while (true) {
-                val ticket = acquireGetSlot(isMainSite = isMainSite, present = present) {
+                val ticket = acquireGetSlot(isMainSite = isMainSite, present = present, sessionStore = sessionStore) {
                     sessionStore?.sessionGeneration ?: -1L
                 }
                 var probeSettled = false
@@ -7394,7 +7428,7 @@ class TopicRepository(
                         }
                         result.status == 429 -> {
                             val cfChallenge = ChallengeDetector.isChallenge429(result.status, result.cfMitigated, result.body) ||
-                                isCfChallengeBody(result.body)
+                                isCfChallengeBody(result.body, result.contentType)
                             if (cfChallenge) {
                                 if (retryAllowed && !staleReplayed && isCarriedClearanceStale(result.sentClearanceFp)) {
                                     staleReplayed = true
@@ -7766,6 +7800,10 @@ class TopicRepository(
 
         /** GET 静默过盾失败后的冷却截止时间（elapsedRealtime）。 */
         @Volatile var getRevalidateBlockedUntil = 0L
+            private set
+        private val getRevalidateCooldownLock = Any()
+        /** 外部网络变化的代次：变化前发起的补签失败，不得把冷却写回新网络。 */
+        private var getRevalidateCooldownEpoch = 0L
         const val GET_REVALIDATE_FAILURE_COOLDOWN_MS = 2 * 60_000L
         /** P0-4: 静默过盾成功但新 cf_clearance 对 OkHttp 仍立撞 403（出口/栈不一致）时的熔断时长。 */
         const val CLEARANCE_MISMATCH_COOLDOWN_MS = 60_000L
@@ -7773,7 +7811,7 @@ class TopicRepository(
         /** GET 撞盾静默补签并发合并：同一时刻仅允许一条隐藏 WebView 补签，排队请求共享其结果。 */
         private val silentRevalidateMutex = Mutex()
         private val silentRevalidateFlightLock = Any()
-        private var inFlightSilentRevalidate: CompletableDeferred<Boolean>? = null
+        private var inFlightSilentRevalidate: CompletableDeferred<Long?>? = null
 
         /** 后台静默预取撞盾后的全进程退避截止时间（elapsedRealtime）。 */
         @Volatile var silentPrefetchBackoffUntil = 0L
@@ -8114,6 +8152,39 @@ class TopicRepository(
 
         fun isSilentRevalidating(): Boolean = synchronized(silentRevalidateFlightLock) {
             inFlightSilentRevalidate?.isCompleted == false
+        }
+
+        fun isClearanceRecovering(sessionStore: SessionStore? = null): Boolean =
+            isSilentRevalidating() || sessionStore?.isClearanceRecoveryInProgress() == true
+
+        internal fun currentGetRevalidateCooldownEpoch(): Long =
+            synchronized(getRevalidateCooldownLock) { getRevalidateCooldownEpoch }
+
+        private fun blockGetRevalidate(durationMs: Long, startedEpoch: Long): Boolean {
+            val written = synchronized(getRevalidateCooldownLock) {
+                if (startedEpoch != getRevalidateCooldownEpoch) return@synchronized false
+                getRevalidateBlockedUntil =
+                    maxOf(getRevalidateBlockedUntil, SystemClock.elapsedRealtime() + durationMs)
+                true
+            }
+            if (!written) {
+                org.linuxdo.android.net.NetDiagnostics.log("静默补签失败发生在网络切换前，不写入冷却")
+            }
+            return written
+        }
+
+        /**
+         * [networkChanged] 仅在外部网络或用户网络设置变化时为 true。
+         * 补签自身换 DoH、票据换新只清零：否则补签换线后仍失败时写不进冷却，会反复重试。
+         */
+        fun clearGetRevalidateCooldown(reason: String? = null, networkChanged: Boolean = false) {
+            val prev = synchronized(getRevalidateCooldownLock) {
+                if (networkChanged) getRevalidateCooldownEpoch++
+                getRevalidateBlockedUntil.also { getRevalidateBlockedUntil = 0L }
+            }
+            if (reason != null && prev > SystemClock.elapsedRealtime()) {
+                org.linuxdo.android.net.NetDiagnostics.log("已重置 GET 静默补签冷却 ($reason)")
+            }
         }
 
         fun isRateLimitCoolingDown(): Boolean = rateLimitRemainingMs() > 0L
@@ -8556,10 +8627,8 @@ class TopicRepository(
         }
 
         /** 429 响应体是 CF 质询页（Just a moment）而非 Discourse 的 JSON 限流提示。 */
-        fun isCfChallengeBody(body: String): Boolean {
-            val head = body.take(4_000)
-            return head.contains("challenge-platform") || head.contains("Just a moment", ignoreCase = true)
-        }
+        fun isCfChallengeBody(body: String, contentType: String? = null): Boolean =
+            ChallengeDetector.hasChallengeMarkers(body, contentType)
 
         /** Discourse 源站明确返回业务未登录（而非权限不足或风控）。 */
         private fun isNotLoggedIn403(body: String): Boolean {
@@ -8642,6 +8711,7 @@ class TopicRepository(
             isMainSite: Boolean,
             present: Boolean,
             allowClaimProbe: Boolean = true,
+            sessionStore: SessionStore? = null,
         ): Long {
             val now = SystemClock.elapsedRealtime()
             var oauthQuiet = 0L
@@ -8678,22 +8748,50 @@ class TopicRepository(
                 if (!present) throw RateLimitException(PROBE_WAIT_BACKOFF_MS)
                 return PROBE_WAIT_POLL_MS
             }
-            if (isMainSite && isSilentRevalidating()) {
+            if (isMainSite && isClearanceRecovering(sessionStore)) {
                 if (!present) throw RateLimitException(PROBE_WAIT_BACKOFF_MS)
                 return PROBE_WAIT_POLL_MS
             }
             return 0L
         }
 
+        private fun checkVerificationFreezeTimeout(
+            startedAt: Long,
+            sessionStore: SessionStore?,
+        ): Long {
+            val recoveryBlocking = sessionStore?.isClearanceRecoveryInProgress() == true &&
+                !isSilentRevalidating() &&
+                !isRateLimitCoolingDown()
+            if (!recoveryBlocking) return 0L
+            val now = SystemClock.elapsedRealtime()
+            if (startedAt <= 0L) return now
+            if (now - startedAt >= FOREGROUND_GATE_MAX_WAIT_MS) {
+                throw RateLimitException(
+                    PROBE_WAIT_BACKOFF_MS,
+                    detail = if (sessionStore?.verificationRequired == true) {
+                        "安全验证进行中，请完成验证后重试"
+                    } else {
+                        "安全凭据恢复中，请稍后重试"
+                    },
+                )
+            }
+            return startedAt
+        }
+
         private suspend fun awaitGetCooldownOrProbeGate(
             isMainSite: Boolean,
             present: Boolean,
             allowClaimProbe: Boolean = true,
+            sessionStore: SessionStore? = null,
         ) {
+            var verifyWaitStartedAt = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val waitMs = nextCooldownOrProbeWaitMsLocked(isMainSite, present, allowClaimProbe)
+                val waitMs = nextCooldownOrProbeWaitMsLocked(isMainSite, present, allowClaimProbe, sessionStore)
                 if (waitMs <= 0L) return
+                if (isMainSite && present) {
+                    verifyWaitStartedAt = checkVerificationFreezeTimeout(verifyWaitStartedAt, sessionStore)
+                }
                 delay(waitMs)
             }
         }
@@ -8703,9 +8801,10 @@ class TopicRepository(
             present: Boolean,
             now: Long,
             allowClaimProbe: Boolean = true,
+            sessionStore: SessionStore? = null,
             sessionGenerationProvider: () -> Long,
         ): GetSlotTicket? {
-            if (isMainSite && isSilentRevalidating()) {
+            if (isMainSite && isClearanceRecovering(sessionStore)) {
                 if (!present) throw RateLimitException(PROBE_WAIT_BACKOFF_MS)
                 return null
             }
@@ -8806,12 +8905,13 @@ class TopicRepository(
         }
 
         /** 阅读同步专用闸门：子站授权及 30s 尾窗不再整窗锁死阅读消点，改由 5 槽位区域滑窗平滑控速。 */
-        fun isTimingsGateBusy(): Boolean = synchronized(rateLimitLock) {
-            val now = SystemClock.elapsedRealtime()
-            expireManualProbeLocked(now)
-            now < rateLimitedUntil || rateLimitProbeRequired || now < rateLimitRecoveryUntil ||
-                now < backgroundChallengeQuietUntil
-        }
+        fun isTimingsGateBusy(sessionStore: SessionStore? = null): Boolean =
+            isClearanceRecovering(sessionStore) || synchronized(rateLimitLock) {
+                val now = SystemClock.elapsedRealtime()
+                expireManualProbeLocked(now)
+                now < rateLimitedUntil || rateLimitProbeRequired || now < rateLimitRecoveryUntil ||
+                    now < backgroundChallengeQuietUntil
+            }
 
         /** 到期后允许必要业务读取确认恢复；后台不能抢走用户的手动复核许可。 */
         fun isMainSiteAutomaticProbeReady(): Boolean = synchronized(rateLimitLock) {
@@ -8849,15 +8949,26 @@ class TopicRepository(
          * 主站写请求/上传的冷却与探针闸门。每次实际发送前（含重试）都必须调用：
          * 冷却中短等或抛出 [RateLimitException]，到期后写请求本身可作为唯一探针放行，恢复期内服从单并发与间隔。
          */
-        private suspend fun acquireWriteTicket(sessionGenerationProvider: () -> Long): GetSlotTicket {
+        private suspend fun acquireWriteTicket(
+            sessionStore: SessionStore? = null,
+            sessionGenerationProvider: () -> Long,
+        ): GetSlotTicket {
+            var verifyWaitStartedAt = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val waitMs = nextCooldownOrProbeWaitMsLocked(isMainSite = true, present = true)
+                val waitMs = nextCooldownOrProbeWaitMsLocked(
+                    isMainSite = true,
+                    present = true,
+                    sessionStore = sessionStore,
+                )
                 if (waitMs > 0L) {
+                    verifyWaitStartedAt = checkVerificationFreezeTimeout(verifyWaitStartedAt, sessionStore)
                     delay(waitMs)
                     continue
                 }
-                val ticket = synchronized(rateLimitLock) {
+                val ticket = if (isClearanceRecovering(sessionStore)) {
+                    null
+                } else synchronized(rateLimitLock) {
                     val now = SystemClock.elapsedRealtime()
                     expireManualProbeLocked(now)
                     val earlyManualReady = canClaimEarlyChallengeManualProbeLocked(true, present = true, now, allowClaimProbe = true)
@@ -8870,7 +8981,13 @@ class TopicRepository(
                         }
                         null
                     } else {
-                        claimMainSiteTicketLocked(true, present = true, now, allowClaimProbe = true, sessionGenerationProvider)?.also { claimed ->
+                        claimMainSiteTicketLocked(
+                            true,
+                            present = true,
+                            now,
+                            allowClaimProbe = true,
+                            sessionGenerationProvider,
+                        )?.also { claimed ->
                             if (claimed.isProbe && earlyManualReady) {
                                 manualCooldownProbeRound = claimed.round
                                 lastManualCooldownProbeAt = now
@@ -8879,6 +8996,7 @@ class TopicRepository(
                     }
                 }
                 if (ticket != null) return ticket
+                verifyWaitStartedAt = checkVerificationFreezeTimeout(verifyWaitStartedAt, sessionStore)
                 delay(PROBE_WAIT_POLL_MS)
             }
         }
@@ -8896,7 +9014,7 @@ class TopicRepository(
             statusOf: () -> Int,
             block: suspend (round: Long) -> T,
         ): T {
-            val ticket = acquireWriteTicket { sessionStore?.sessionGeneration ?: -1L }
+            val ticket = acquireWriteTicket(sessionStore = sessionStore) { sessionStore?.sessionGeneration ?: -1L }
             var responseReturned = false
             return try {
                 block(ticket.round).also { responseReturned = true }
@@ -8920,6 +9038,7 @@ class TopicRepository(
                 isMainSite = isMainSite,
                 present = present,
                 allowClaimProbe = true,
+                sessionStore = sessionStore,
             ) { sessionStore?.sessionGeneration ?: -1L }
             var responseReturned = false
             return try {
@@ -9021,6 +9140,7 @@ class TopicRepository(
             isMainSite: Boolean,
             present: Boolean,
             allowClaimProbe: Boolean = true,
+            sessionStore: SessionStore? = null,
             sessionGenerationProvider: () -> Long,
         ): GetSlotTicket = acquireGetPacedSlot(
             highPriority = present,
@@ -9030,6 +9150,7 @@ class TopicRepository(
                     isMainSite = isMainSite,
                     present = present,
                     allowClaimProbe = allowClaimProbe,
+                    sessionStore = sessionStore,
                 )
             },
             tryClaimOnWindowReady = { now ->
@@ -9038,13 +9159,14 @@ class TopicRepository(
                     present = present,
                     now = now,
                     allowClaimProbe = allowClaimProbe,
+                    sessionStore = sessionStore,
                     sessionGenerationProvider = sessionGenerationProvider,
                 )
             },
         )
 
         suspend fun tryAcquireBackgroundGetSlot(sessionStore: SessionStore?): Boolean {
-            if (mainSiteGateWaitMs() > 0L || isSilentRevalidating()) return false
+            if (mainSiteGateWaitMs() > 0L || isClearanceRecovering(sessionStore)) return false
             return getRateLimiterLock.withLock {
                 val now = SystemClock.elapsedRealtime()
                 while (getRequestTimestamps.isNotEmpty() && now - getRequestTimestamps.first() >= GET_WINDOW_MS) {
@@ -9059,6 +9181,7 @@ class TopicRepository(
                         present = false,
                         now = now,
                         allowClaimProbe = false,
+                        sessionStore = sessionStore,
                     ) { sessionStore?.sessionGeneration ?: -1L }
                 }.getOrNull() ?: return@withLock false
                 getRequestTimestamps.addLast(now)

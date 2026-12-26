@@ -27,6 +27,7 @@ data class TransportResult(
     val sentClearanceGeneration: Long = 0L,
     /** SharedHttp 拦截器是否已按本次响应调用过一次 noteClearanceChallenged，避免上层重复累加计数。 */
     val clearanceChallengedNoted: Boolean = false,
+    val contentType: String? = null,
 )
 
 interface Transport {
@@ -253,14 +254,52 @@ object ChallengeDetector {
         "checking your browser",
     )
 
-    fun isChallenge(status: Int, mitigatedHeader: String?, body: String): Boolean {
+    private fun isNonHtmlContentType(contentType: String?): Boolean {
+        val type = contentType?.trim()?.lowercase().orEmpty()
+        return type.isNotEmpty() && !type.contains("text/html") && !type.contains("application/xhtml+xml")
+    }
+
+    fun hasChallengeMarkers(body: String, contentType: String? = null): Boolean {
+        if (isNonHtmlContentType(contentType)) return false
+        // 挑战页专有变量，可能排在大段内联样式之后，单独放宽扫描范围
+        if (body.take(16_000).contains("cf_chl_opt")) return true
+        val head = body.take(4_000)
+        if (head.contains("cf-chl", ignoreCase = true) ||
+            head.contains("/cdn-cgi/challenge-platform/", ignoreCase = true)
+        ) {
+            return true
+        }
+        if (head.contains("challenge-platform", ignoreCase = true) &&
+            head.contains("cloudflare", ignoreCase = true)
+        ) {
+            return true
+        }
+        val hasCloudflareContext = head.contains("cloudflare", ignoreCase = true) ||
+            head.contains("cf-challenge", ignoreCase = true) ||
+            head.contains("cf-wrapper", ignoreCase = true) ||
+            head.contains("turnstile", ignoreCase = true) ||
+            head.contains("ray id", ignoreCase = true)
+        return hasCloudflareContext && (
+            head.contains("Just a moment", ignoreCase = true) ||
+                head.contains("Attention Required", ignoreCase = true)
+            )
+    }
+
+    fun isChallenge(
+        status: Int,
+        mitigatedHeader: String?,
+        body: String,
+        contentType: String? = null,
+    ): Boolean {
         // 429 表示当前会话或出口正在限流。即使带有 CF 头也应进入退让，
         // 不能立即拉起验证页再额外制造首页、CSRF 和通知请求。
         if (status == 429) return false
         // 1. 最权威标志: CF 挑战专用响应头
         if (mitigatedHeader?.contains("challenge", ignoreCase = true) == true) return true
         if (status != 403 && status != 503) return false
-        // 排除普通的 BAD CSRF 与 Discourse 自身 JSON 业务 403 响应（例如无权限访问私有版块/私信，绝非 CF 盾）
+        // 2. 排除明确的 JSON / 纯文本响应（如 Discourse 权限不足 / 限流提示，绝非 CF HTML 挑战页）
+        if (isNonHtmlContentType(contentType)) return false
+        // 3. 排除普通的 BAD CSRF 与无头/缺 Content-Type 通道下的 Discourse JSON 业务 403 响应
         if (body.contains("BAD CSRF", ignoreCase = true)) return false
         val trimmedHead = body.trimStart().take(4_000)
         if (trimmedHead.startsWith("{") &&
@@ -268,10 +307,7 @@ object ChallengeDetector {
         ) {
             return false
         }
-        val head = body.take(4_000)
-        return head.contains("challenge-platform") ||
-            head.contains("Just a moment", ignoreCase = true) ||
-            head.contains("cf-chl", ignoreCase = true)
+        return hasChallengeMarkers(body)
     }
 
     /**
