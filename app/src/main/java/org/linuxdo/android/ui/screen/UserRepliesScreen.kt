@@ -247,7 +247,7 @@ private fun UserReplyCard(
             }
             item.createdAt?.let { timeStr ->
                 Text(
-                    text = RelativeTime.format(timeStr),
+                    text = RelativeTime.format(LocalContext.current, timeStr),
                     style = IosTheme.type.caption,
                     color = IosTheme.colors.tertiaryLabel,
                     maxLines = 1,
@@ -919,7 +919,7 @@ private fun UserSummaryView(
                                     Text("❤️ ${topic.likeCount}", fontSize = 11.5.sp, color = Color(0xFFFF453A))
                                 }
                                 topic.createdAt?.let {
-                                    Text(RelativeTime.format(it), fontSize = 11.5.sp, color = textSecondary)
+                                    Text(RelativeTime.format(LocalContext.current, it), fontSize = 11.5.sp, color = textSecondary)
                                 }
                             }
                         }
@@ -973,7 +973,7 @@ private fun UserSummaryView(
                                     Text("❤️ ${reply.likeCount}", fontSize = 11.5.sp, color = Color(0xFFFF453A))
                                 }
                                 reply.createdAt?.let {
-                                    Text(RelativeTime.format(it), fontSize = 11.5.sp, color = textSecondary)
+                                    Text(RelativeTime.format(LocalContext.current, it), fontSize = 11.5.sp, color = textSecondary)
                                 }
                             }
                         }

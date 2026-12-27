@@ -1,5 +1,6 @@
 package org.linuxdo.android.ui.screen
 
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -345,7 +346,7 @@ private fun HistoryRow(
                     HistoryClockGlyph(IosTheme.colors.tertiaryLabel)
                     Spacer(Modifier.width(3.dp))
                     Text(
-                        text = RelativeTime.format(Instant.ofEpochMilli(entry.lastSeenAt).toString()),
+                        text = RelativeTime.format(LocalContext.current, Instant.ofEpochMilli(entry.lastSeenAt).toString()),
                         style = IosTheme.type.caption.copy(fontSize = 11.sp),
                         color = IosTheme.colors.secondaryLabel,
                     )

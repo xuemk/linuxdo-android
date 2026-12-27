@@ -21,7 +21,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import androidx.annotation.StringRes
 import org.linuxdo.android.Config
+import org.linuxdo.android.R
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val MINI_APP_ID = Regex("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -167,11 +169,11 @@ data class MiniAppLibraryState(
 }
 
 /** 首页顶部支持切换的 4 个 Feed 类别。默认是 Latest。 */
-enum class HomeFeedType(val label: String, val apiPath: String) {
-    Latest("最新", "/latest.json"),
-    Unread("未读", "/unseen.json"),
-    Hot("热门", "/hot.json"),
-    Posted("我的帖子", "/posted.json");
+enum class HomeFeedType(@StringRes val labelRes: Int, val apiPath: String) {
+    Latest(R.string.feed_latest, "/latest.json"),
+    Unread(R.string.feed_unread, "/unseen.json"),
+    Hot(R.string.feed_hot, "/hot.json"),
+    Posted(R.string.feed_my_posts, "/posted.json");
 
     companion object {
         fun fromName(name: String?): HomeFeedType =
@@ -180,14 +182,14 @@ enum class HomeFeedType(val label: String, val apiPath: String) {
 }
 
 /** 话题列表排序方式，与 Discourse API 参数及 FluxDO 对齐。 */
-enum class TopicSortOrder(val label: String, val apiValue: String?) {
-    Default("默认", null),
-    Activity("活跃度", "activity"),
-    Created("创建时间", "created"),
-    Likes("点赞数", "likes"),
-    Views("浏览量", "views"),
-    Posts("回复数", "posts"),
-    Posters("参与者", "posters");
+enum class TopicSortOrder(@StringRes val labelRes: Int, val apiValue: String?) {
+    Default(R.string.sort_default, null),
+    Activity(R.string.sort_activity, "activity"),
+    Created(R.string.sort_created, "created"),
+    Likes(R.string.sort_likes, "likes"),
+    Views(R.string.sort_views, "views"),
+    Posts(R.string.sort_posts, "posts"),
+    Posters(R.string.sort_posters, "posters");
 
     companion object {
         fun fromName(name: String?): TopicSortOrder =
@@ -1957,17 +1959,19 @@ data class TopicSearchHit(
 
 data class TopicSearchPage(val hits: List<TopicSearchHit>, val hasMore: Boolean)
 
-enum class SearchOrder(val label: String, val key: String) {
-    Relevance("相关性", ""), Latest("最新帖子", "latest"), Likes("赞最多", "likes"),
-    Views("浏览最多", "views"), LatestTopic("最新话题", "latest_topic"), Read("最近阅读", "read"),
+enum class SearchOrder(@StringRes val labelRes: Int, val key: String) {
+    Relevance(R.string.search_order_relevance, ""), Latest(R.string.search_order_latest, "latest"),
+    Likes(R.string.search_order_likes, "likes"), Views(R.string.search_order_views, "views"),
+    LatestTopic(R.string.search_order_latest_topic, "latest_topic"), Read(R.string.search_order_read, "read"),
 }
 
 enum class ProfileSection(val label: String) {
     Summary("总结"), Activity("活动"), Notifications("通知"), Messages("消息"), Account("账号与邮箱"),
 }
 
-enum class NotificationFilter(val label: String) {
-    All("全部"), Replies("回复"), Likes("点赞"), Messages("私信");
+enum class NotificationFilter(@StringRes val labelRes: Int) {
+    All(R.string.notification_filter_all), Replies(R.string.notification_filter_replies),
+    Likes(R.string.notification_filter_likes), Messages(R.string.notification_filter_messages);
 
     fun includes(type: Int): Boolean = when (this) {
         All -> true

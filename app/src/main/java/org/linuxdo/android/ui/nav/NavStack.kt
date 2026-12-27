@@ -1,7 +1,9 @@
 package org.linuxdo.android.ui.nav
 
+import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import org.linuxdo.android.R
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.listSaver
 import java.io.Serializable
@@ -42,13 +44,13 @@ sealed interface Route : Serializable {
 }
 
 /** 设置的二级子页。标题同时用作首页品目名与子页导航栏标题。 */
-enum class SettingsPage(val title: String) {
-    Appearance("外观"),
-    Reading("阅读与浏览"),
-    FloatingBall("辅助悬浮球"),
-    LauncherShortcuts("桌面长按菜单"),
-    Notifications("通知与保活"),
-    Network("网络与缓存"),
+enum class SettingsPage(@StringRes val titleRes: Int) {
+    Appearance(R.string.settings_page_appearance),
+    Reading(R.string.settings_page_reading),
+    FloatingBall(R.string.settings_page_floating_ball),
+    LauncherShortcuts(R.string.settings_page_launcher_shortcuts),
+    Notifications(R.string.settings_page_notifications),
+    Network(R.string.settings_page_network),
 }
 
 enum class Pane { Primary, Secondary }
